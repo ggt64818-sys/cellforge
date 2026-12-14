@@ -64,6 +64,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cellforge-input"
+version = "0.1.0"
+dependencies = [
+ "cellforge-memory",
+]
+
+[[package]]
 name = "cellforge-loader"
 version = "0.1.0"
 dependencies = [

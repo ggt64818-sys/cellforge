@@ -1,0 +1,7 @@
+[package]
+name = "cellforge-input"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cellforge-memory = { path = "../cellforge-memory" }
