@@ -1,0 +1,15 @@
+[package]
+name = "cellforge-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cellforge"
+path = "src/main.rs"
+
+[dependencies]
+cellforge-memory = { path = "../cellforge-memory" }
+cellforge-ppu = { path = "../cellforge-ppu" }
+cellforge-loader = { path = "../cellforge-loader" }
+cellforge-lv2 = { path = "../cellforge-lv2" }
+clap.workspace = true
