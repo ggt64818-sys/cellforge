@@ -1,5 +1,7 @@
+pub mod fpu;
 pub mod interpreter;
 pub mod state;
+pub mod vmx;
 
 use cellforge_memory::{MemoryBus, MemoryError};
 pub use interpreter::PpuInterpreter;
