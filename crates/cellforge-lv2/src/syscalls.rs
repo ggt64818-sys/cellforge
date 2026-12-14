@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE, PAGE_SIZE};
 use cellforge_ppu::PpuThreadState;
+use cellforge_rsx::{DisplayBuffer, RSX_VRAM_BASE, RSX_VRAM_INITIAL_SIZE};
 
 use crate::hle::{HleFunction, HLE_SYSCALL_BASE};
 use crate::sync::{Lv2Cond, Lv2Mutex, Lv2Semaphore};
@@ -869,7 +870,112 @@ fn dispatch_hle(
             sys_ppu_thread_exit(kernel, tid, args[0], mem);
             SyscallOutcome::Continue
         }
+        HleFunction::CellGcmInit => {
+            let ret = match kernel.rsx.init_vram(mem) {
+                Ok(()) => CELL_OK,
+                Err(_) => CELL_ENOMEM,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmGetConfiguration => {
+            let ret = hle_gcm_get_config(args[0], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmSetDisplayBuffer => {
+            let buf = DisplayBuffer {
+                offset: args[1] as u32,
+                pitch: args[2] as u32,
+                width: args[3] as u32,
+                height: args[4] as u32,
+            };
+            let ret = match kernel.rsx.set_display_buffer(args[0] as u32, buf) {
+                Ok(()) => CELL_OK,
+                Err(_) => CELL_EINVAL,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmSetFlip => {
+            let ret = match kernel.rsx.flip(mem, args[0] as u32) {
+                Ok(()) => CELL_OK,
+                Err(_) => CELL_EINVAL,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmGetFlipStatus => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] =
+                u64::from(kernel.rsx.flip_status);
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmResetFlipStatus => {
+            kernel.rsx.flip_status = 1;
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmSetWaitFlip => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellPadInit | HleFunction::CellPadEnd => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellPadGetData => {
+            let ret = match kernel.input.write_cell_pad_data(args[0] as usize, mem, args[1]) {
+                Ok(()) => CELL_OK,
+                Err(code) => code,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellPadGetInfo2 => {
+            let ret = hle_pad_get_info2(args[0], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
     }
+}
+
+fn hle_gcm_get_config(out_ptr: u64, mem: &MemoryBus) -> u64 {
+    let Ok(addr) = u32::try_from(out_ptr) else {
+        return CELL_EFAULT;
+    };
+    if addr == 0 || !mem.is_mapped(addr, 24) {
+        return CELL_EFAULT;
+    }
+    let mut buf = [0u8; 24];
+    buf[0..4].copy_from_slice(&RSX_VRAM_BASE.to_be_bytes());
+    buf[4..8].copy_from_slice(&0x0000_0000u32.to_be_bytes()); // ioAddress
+    buf[8..12].copy_from_slice(&RSX_VRAM_INITIAL_SIZE.to_be_bytes());
+    buf[12..16].copy_from_slice(&0x0010_0000u32.to_be_bytes()); // ioSize
+    buf[16..20].copy_from_slice(&650_000_000u32.to_be_bytes()); // memoryFrequency
+    buf[20..24].copy_from_slice(&500_000_000u32.to_be_bytes()); // coreFrequency
+    if mem.write_bytes(addr, &buf).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn hle_pad_get_info2(out_ptr: u64, mem: &MemoryBus) -> u64 {
+    let Ok(addr) = u32::try_from(out_ptr) else {
+        return CELL_EFAULT;
+    };
+    if addr == 0 || !mem.is_mapped(addr, 16) {
+        return CELL_EFAULT;
+    }
+    // CellPadInfo2 header: max_connect=4, now_connect=1, system_info=0, port_status[0]=1
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&4u32.to_be_bytes());
+    buf[4..8].copy_from_slice(&1u32.to_be_bytes());
+    buf[8..12].copy_from_slice(&0u32.to_be_bytes());
+    buf[12..16].copy_from_slice(&1u32.to_be_bytes());
+    if mem.write_bytes(addr, &buf).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
 }
 
 fn sys_fs_open(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
