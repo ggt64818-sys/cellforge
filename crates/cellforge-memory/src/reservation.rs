@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const CACHE_LINE_MASK: u32 = !0x7F;
@@ -21,18 +21,22 @@ impl ReservationTable {
         let line = addr & CACHE_LINE_MASK;
         let mut guard = self.entries.lock().unwrap();
         guard.insert(thread_id, line);
-        self.active_count.store(guard.len(), Ordering::Release);
+        self.active_count.store(guard.len(), Ordering::SeqCst);
     }
 
     pub fn invalidate_range(&self, addr: u32, len: u32) {
-        if len == 0 || self.active_count.load(Ordering::Acquire) == 0 {
+        if len == 0 {
+            return;
+        }
+        fence(Ordering::SeqCst);
+        if self.active_count.load(Ordering::SeqCst) == 0 {
             return;
         }
         let start_line = addr & CACHE_LINE_MASK;
         let end_line = addr.saturating_add(len - 1) & CACHE_LINE_MASK;
         let mut guard = self.entries.lock().unwrap();
         guard.retain(|_, line| *line < start_line || *line > end_line);
-        self.active_count.store(guard.len(), Ordering::Release);
+        self.active_count.store(guard.len(), Ordering::SeqCst);
     }
 
     pub fn try_commit<F>(&self, thread_id: u32, addr: u32, write_fn: F) -> bool
@@ -48,7 +52,7 @@ impl ReservationTable {
         } else {
             guard.remove(&thread_id);
         }
-        self.active_count.store(guard.len(), Ordering::Release);
+        self.active_count.store(guard.len(), Ordering::SeqCst);
         valid
     }
 }

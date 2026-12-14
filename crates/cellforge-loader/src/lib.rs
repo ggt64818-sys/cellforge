@@ -147,9 +147,15 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
             mem.write_bytes(vaddr, &bytes[file_start..file_end])?;
         }
         if mem_size > file_size {
-            let bss_len = (mem_size - file_size) as usize;
-            let zeros = vec![0u8; bss_len];
-            mem.write_bytes(vaddr.wrapping_add(file_size), &zeros)?;
+            const ZERO_CHUNK: [u8; 65536] = [0u8; 65536];
+            let mut remaining = (mem_size - file_size) as usize;
+            let mut cursor = vaddr.wrapping_add(file_size);
+            while remaining > 0 {
+                let step = remaining.min(ZERO_CHUNK.len());
+                mem.write_bytes(cursor, &ZERO_CHUNK[..step])?;
+                cursor = cursor.wrapping_add(step as u32);
+                remaining -= step;
+            }
         }
 
         segments.push(LoadedSegment {
@@ -165,8 +171,10 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
     }
 
     let opd_addr = u32::try_from(e_entry).map_err(|_| LoaderError::InvalidSegment)?;
-    let entry_pc = mem.read_u64(opd_addr)?;
-    let entry_toc = mem.read_u64(opd_addr.wrapping_add(8))?;
+    let mut opd_buf = [0u8; 16];
+    mem.read_bytes(opd_addr, &mut opd_buf)?;
+    let entry_pc = u64::from_be_bytes(opd_buf[0..8].try_into().unwrap());
+    let entry_toc = u64::from_be_bytes(opd_buf[8..16].try_into().unwrap());
 
     Ok(LoadedImage {
         entry_pc,
@@ -221,5 +229,28 @@ mod tests {
             load_elf64(&x86_elf, &mem),
             Err(LoaderError::UnsupportedMachine(62))
         ));
+    }
+
+    #[test]
+    fn test_opd_at_end_of_4gb_does_not_wrap() {
+        let mem = MemoryBus::new().unwrap();
+        // Map page 0 so wraparound to 0x0000_0000 would silently succeed if buggy
+        mem.map_region(0x0000_0000, PAGE_SIZE).unwrap();
+        let mut elf = test_elf::build_ppc64_elf(0xFFFF_0000, &[0x4400_0002], &[]);
+        // Overwrite e_entry (offset 24..32) to 0xFFFF_FFF8 (would wrap +8 -> 0x0000_0000)
+        elf[24..32].copy_from_slice(&0xFFFF_FFF8u64.to_be_bytes());
+        assert!(load_elf64(&elf, &mem).is_err());
+    }
+
+    #[test]
+    fn test_large_bss_segment_uses_chunked_zeroing() {
+        let mem = MemoryBus::new().unwrap();
+        let mut elf = test_elf::build_ppc64_elf(0x0001_0000, &[0x4400_0002], &[]);
+        // Expand p_memsz (phdr at offset 64, p_memsz at +40 => bytes 104..112) to 4 MiB BSS
+        let large_memsz: u64 = 4 * 1024 * 1024;
+        elf[104..112].copy_from_slice(&large_memsz.to_be_bytes());
+        let img = load_elf64(&elf, &mem).unwrap();
+        assert_eq!(img.segments[0].mem_size, large_memsz as u32);
+        assert_eq!(mem.read_u32(0x0001_0000 + 2 * 1024 * 1024).unwrap(), 0);
     }
 }

@@ -49,7 +49,10 @@ pub fn run_elf_bytes(elf_bytes: &[u8], cfg: &RunConfig) -> Result<RunResult, Loa
         }
         let pc_before = state.pc;
         if cfg.trace {
-            let opcode = mem.read_u32(pc_before as u32).unwrap_or(0);
+            let opcode = u32::try_from(pc_before)
+                .ok()
+                .and_then(|a| mem.read_u32(a).ok())
+                .unwrap_or(0);
             eprintln!(
                 "[TRACE step={steps}] PC=0x{pc_before:08X} op=0x{opcode:08X} r3=0x{:X} r11={}",
                 state.gpr[3], state.gpr[11]

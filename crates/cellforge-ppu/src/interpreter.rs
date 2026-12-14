@@ -74,15 +74,20 @@ fn eval_branch_cond(state: &mut PpuThreadState, bo: u32, bi: u32) -> bool {
 }
 
 #[inline]
-fn ea_base(state: &PpuThreadState, ra: usize, disp: i64) -> u32 {
-    let base = if ra == 0 { 0 } else { state.gpr[ra] };
-    base.wrapping_add(disp as u64) as u32
+fn ea_to_u32(addr: u64) -> Result<u32, MemoryError> {
+    u32::try_from(addr).map_err(|_| MemoryError::Unmapped(u32::MAX))
 }
 
 #[inline]
-fn ea_indexed(state: &PpuThreadState, ra: usize, rb: usize) -> u32 {
+fn ea_base(state: &PpuThreadState, ra: usize, disp: i64) -> Result<u32, MemoryError> {
     let base = if ra == 0 { 0 } else { state.gpr[ra] };
-    base.wrapping_add(state.gpr[rb]) as u32
+    ea_to_u32(base.wrapping_add(disp as u64))
+}
+
+#[inline]
+fn ea_indexed(state: &PpuThreadState, ra: usize, rb: usize) -> Result<u32, MemoryError> {
+    let base = if ra == 0 { 0 } else { state.gpr[ra] };
+    ea_to_u32(base.wrapping_add(state.gpr[rb]))
 }
 
 impl PpuBackend for PpuInterpreter {
@@ -92,7 +97,7 @@ impl PpuBackend for PpuInterpreter {
         mem: &MemoryBus,
     ) -> Result<StepOutcome, MemoryError> {
         let pc = state.pc;
-        let insn = mem.read_u32(pc as u32)?;
+        let insn = mem.read_u32(ea_to_u32(pc)?)?;
         let op = bits(insn, 0, 5);
         let next_pc = pc.wrapping_add(4);
 
@@ -239,7 +244,12 @@ impl PpuBackend for PpuInterpreter {
                 let me = bits(insn, 26, 30);
                 let rc = bits(insn, 31, 31) != 0;
                 let rot = (state.gpr[rs] as u32).rotate_left(sh);
-                let res = u64::from(rot & mask32(mb, me));
+                let lo = u64::from(rot & mask32(mb, me));
+                let res = if mb <= me {
+                    lo
+                } else {
+                    (u64::from(rot) << 32) | lo
+                };
                 state.gpr[ra] = res;
                 if rc {
                     update_cr0(state, res);
@@ -341,7 +351,7 @@ impl PpuBackend for PpuInterpreter {
                     }
                     // lwarx
                     20 => {
-                        let addr = ea_indexed(state, ra, rb);
+                        let addr = ea_indexed(state, ra, rb)?;
                         let val = mem.reserve_line(state.thread_id, addr)?;
                         state.gpr[rt] = u64::from(val);
                     }
@@ -405,7 +415,7 @@ impl PpuBackend for PpuInterpreter {
                     }
                     // stwcx.
                     150 => {
-                        let addr = ea_indexed(state, ra, rb);
+                        let addr = ea_indexed(state, ra, rb)?;
                         let ok =
                             mem.store_conditional_u32(state.thread_id, addr, state.gpr[rt] as u32)?;
                         let mut f = if ok { 0b0010 } else { 0b0000 };
@@ -485,7 +495,7 @@ impl PpuBackend for PpuInterpreter {
                         let res = if b == 0 || (a == i32::MIN && b == -1) {
                             0
                         } else {
-                            (a / b) as u32 as u64
+                            i64::from(a / b) as u64
                         };
                         state.gpr[rt] = res;
                         if rc {
@@ -532,7 +542,7 @@ impl PpuBackend for PpuInterpreter {
                 let rt = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
-                let addr = ea_base(state, ra, d);
+                let addr = ea_base(state, ra, d)?;
                 state.gpr[rt] = u64::from(mem.read_u32(addr)?);
                 state.pc = next_pc;
             }
@@ -542,7 +552,7 @@ impl PpuBackend for PpuInterpreter {
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
                 let addr = state.gpr[ra].wrapping_add(d as u64);
-                state.gpr[rt] = u64::from(mem.read_u32(addr as u32)?);
+                state.gpr[rt] = u64::from(mem.read_u32(ea_to_u32(addr)?)?);
                 state.gpr[ra] = addr;
                 state.pc = next_pc;
             }
@@ -551,7 +561,7 @@ impl PpuBackend for PpuInterpreter {
                 let rt = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
-                let addr = ea_base(state, ra, d);
+                let addr = ea_base(state, ra, d)?;
                 state.gpr[rt] = u64::from(mem.read_u8(addr)?);
                 state.pc = next_pc;
             }
@@ -560,7 +570,7 @@ impl PpuBackend for PpuInterpreter {
                 let rs = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
-                let addr = ea_base(state, ra, d);
+                let addr = ea_base(state, ra, d)?;
                 mem.write_u32(addr, state.gpr[rs] as u32)?;
                 state.pc = next_pc;
             }
@@ -570,7 +580,7 @@ impl PpuBackend for PpuInterpreter {
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
                 let addr = state.gpr[ra].wrapping_add(d as u64);
-                mem.write_u32(addr as u32, state.gpr[rs] as u32)?;
+                mem.write_u32(ea_to_u32(addr)?, state.gpr[rs] as u32)?;
                 state.gpr[ra] = addr;
                 state.pc = next_pc;
             }
@@ -579,7 +589,7 @@ impl PpuBackend for PpuInterpreter {
                 let rs = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
-                let addr = ea_base(state, ra, d);
+                let addr = ea_base(state, ra, d)?;
                 mem.write_u8(addr, state.gpr[rs] as u8)?;
                 state.pc = next_pc;
             }
@@ -588,7 +598,7 @@ impl PpuBackend for PpuInterpreter {
                 let rt = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
-                let addr = ea_base(state, ra, d);
+                let addr = ea_base(state, ra, d)?;
                 state.gpr[rt] = u64::from(mem.read_u16(addr)?);
                 state.pc = next_pc;
             }
@@ -597,7 +607,7 @@ impl PpuBackend for PpuInterpreter {
                 let rs = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
-                let addr = ea_base(state, ra, d);
+                let addr = ea_base(state, ra, d)?;
                 mem.write_u16(addr, state.gpr[rs] as u16)?;
                 state.pc = next_pc;
             }
@@ -609,12 +619,12 @@ impl PpuBackend for PpuInterpreter {
                 let xo = bits(insn, 30, 31);
                 match xo {
                     0 => {
-                        let addr = ea_base(state, ra, ds);
+                        let addr = ea_base(state, ra, ds)?;
                         state.gpr[rt] = mem.read_u64(addr)?;
                     }
                     1 => {
                         let addr = state.gpr[ra].wrapping_add(ds as u64);
-                        state.gpr[rt] = mem.read_u64(addr as u32)?;
+                        state.gpr[rt] = mem.read_u64(ea_to_u32(addr)?)?;
                         state.gpr[ra] = addr;
                     }
                     _ => return Ok(StepOutcome::Unimplemented(insn)),
@@ -629,12 +639,12 @@ impl PpuBackend for PpuInterpreter {
                 let xo = bits(insn, 30, 31);
                 match xo {
                     0 => {
-                        let addr = ea_base(state, ra, ds);
+                        let addr = ea_base(state, ra, ds)?;
                         mem.write_u64(addr, state.gpr[rs])?;
                     }
                     1 => {
                         let addr = state.gpr[ra].wrapping_add(ds as u64);
-                        mem.write_u64(addr as u32, state.gpr[rs])?;
+                        mem.write_u64(ea_to_u32(addr)?, state.gpr[rs])?;
                         state.gpr[ra] = addr;
                     }
                     _ => return Ok(StepOutcome::Unimplemented(insn)),
@@ -731,5 +741,50 @@ mod tests {
         assert_eq!(outcome, StepOutcome::Syscall);
         assert_eq!(mem.read_u32(0x2000_0100).unwrap(), 17);
         assert!(state.cr_bit(2)); // CR0[EQ] set on stwcx. success
+    }
+
+    #[test]
+    fn test_rlwinm_wrap_mask_preserves_upper_32_bits() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        // rlwinm r4, r3, 0, 28, 3 (MB=28 > ME=3): lower mask = 0xF000_000F, upper 32 bits = rot
+        let rlwinm = (21u32 << 26) | (3 << 21) | (4 << 16) | (0 << 11) | (28 << 6) | (3 << 1);
+        mem.write_u32(0x2000_0000, rlwinm).unwrap();
+        let mut state = PpuThreadState::new(1);
+        state.pc = 0x2000_0000;
+        state.gpr[3] = 0x0000_0000_1234_5678;
+        let mut interp = PpuInterpreter;
+        interp.step(&mut state, &mem).unwrap();
+        assert_eq!(state.gpr[4], 0x1234_5678_1000_0008);
+    }
+
+    #[test]
+    fn test_divw_record_sets_cr0_lt_for_negative_quotient() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        // divw. r5, r3, r4 (op=31, xo=491, Rc=1)
+        let divw_dot = (31u32 << 26) | (5 << 21) | (3 << 16) | (4 << 11) | (491 << 1) | 1;
+        mem.write_u32(0x2000_0000, divw_dot).unwrap();
+        let mut state = PpuThreadState::new(1);
+        state.pc = 0x2000_0000;
+        state.gpr[3] = (-10i32) as u32 as u64;
+        state.gpr[4] = 3;
+        let mut interp = PpuInterpreter;
+        interp.step(&mut state, &mem).unwrap();
+        assert_eq!(state.gpr[5] as i32, -3);
+        assert!(state.cr_bit(0), "CR0[LT] must be set for negative quotient");
+        assert!(!state.cr_bit(1), "CR0[GT] must be clear for negative quotient");
+    }
+
+    #[test]
+    fn test_high_64bit_ea_does_not_alias_low_4gb() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        mem.write_u32(0x2000_0000, 0x8064_0000).unwrap(); // lwz r3, 0(r4)
+        let mut state = PpuThreadState::new(1);
+        state.pc = 0x2000_0000;
+        state.gpr[4] = 0x0000_0001_2000_0000; // above 4 GiB
+        let mut interp = PpuInterpreter;
+        assert!(interp.step(&mut state, &mem).is_err());
     }
 }

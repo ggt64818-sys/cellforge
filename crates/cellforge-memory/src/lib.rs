@@ -1,8 +1,9 @@
 mod reservation;
 
 use std::ptr;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::slice;
+use std::sync::atomic::{fence, AtomicU8, Ordering};
+use std::sync::RwLock;
 
 use reservation::ReservationTable;
 use thiserror::Error;
@@ -34,7 +35,7 @@ pub enum MemoryError {
 pub struct MemoryBus {
     base: *mut u8,
     pages: Box<[AtomicU8]>,
-    map_lock: Mutex<()>,
+    map_lock: RwLock<()>,
     reservations: ReservationTable,
 }
 
@@ -69,7 +70,7 @@ impl MemoryBus {
         Ok(Self {
             base: base.cast::<u8>(),
             pages,
-            map_lock: Mutex::new(()),
+            map_lock: RwLock::new(()),
             reservations: ReservationTable::new(),
         })
     }
@@ -83,7 +84,7 @@ impl MemoryBus {
             return Err(MemoryError::InvalidRange { addr, len: size });
         }
 
-        let _guard = self.map_lock.lock().unwrap();
+        let _guard = self.map_lock.write().unwrap();
         let start_page = (addr / PAGE_SIZE) as usize;
         let page_count = (size / PAGE_SIZE) as usize;
 
@@ -115,7 +116,7 @@ impl MemoryBus {
             return Err(MemoryError::InvalidRange { addr, len: size });
         }
 
-        let _guard = self.map_lock.lock().unwrap();
+        let _guard = self.map_lock.write().unwrap();
         let start_page = (addr / PAGE_SIZE) as usize;
         let page_count = (size / PAGE_SIZE) as usize;
 
@@ -171,10 +172,16 @@ impl MemoryBus {
             addr,
             len: u32::MAX,
         })?;
+        let _guard = self.map_lock.read().unwrap();
         self.check_range(addr, len)?;
         if !out.is_empty() {
-            unsafe {
-                ptr::copy_nonoverlapping(self.base.add(addr as usize), out.as_mut_ptr(), out.len());
+            // SAFETY: `_guard` prevents concurrent `unmap_region` decommit, `check_range`
+            // verified every covered page is committed, and atomic byte loads avoid data-race UB.
+            let src = unsafe {
+                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), out.len())
+            };
+            for (dst_b, src_b) in out.iter_mut().zip(src.iter()) {
+                *dst_b = src_b.load(Ordering::Relaxed);
             }
         }
         Ok(())
@@ -185,10 +192,16 @@ impl MemoryBus {
             addr,
             len: u32::MAX,
         })?;
+        let _guard = self.map_lock.read().unwrap();
         self.check_range(addr, len)?;
         if !data.is_empty() {
-            unsafe {
-                ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(addr as usize), data.len());
+            // SAFETY: `_guard` prevents concurrent `unmap_region` decommit, `check_range`
+            // verified every covered page is committed, and atomic byte stores avoid data-race UB.
+            let dst = unsafe {
+                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), data.len())
+            };
+            for (dst_b, &src_b) in dst.iter().zip(data.iter()) {
+                dst_b.store(src_b, Ordering::Relaxed);
             }
             self.reservations.invalidate_range(addr, len);
         }
@@ -236,9 +249,22 @@ impl MemoryBus {
     }
 
     pub fn reserve_line(&self, thread_id: u32, addr: u32) -> Result<u32, MemoryError> {
-        let val = self.read_u32(addr)?;
+        if (addr & 3) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: 4 });
+        }
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, 4)?;
+        // Register reservation BEFORE loading so any concurrent write invalidates it.
         self.reservations.reserve(thread_id, addr);
-        Ok(val)
+        fence(Ordering::SeqCst);
+        let src = unsafe { slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), 4) };
+        let bytes = [
+            src[0].load(Ordering::Relaxed),
+            src[1].load(Ordering::Relaxed),
+            src[2].load(Ordering::Relaxed),
+            src[3].load(Ordering::Relaxed),
+        ];
+        Ok(u32::from_be_bytes(bytes))
     }
 
     pub fn store_conditional_u32(
@@ -247,10 +273,19 @@ impl MemoryBus {
         addr: u32,
         val: u32,
     ) -> Result<bool, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: 4 });
+        }
+        let _guard = self.map_lock.read().unwrap();
         self.check_range(addr, 4)?;
         let bytes = val.to_be_bytes();
-        let succeeded = self.reservations.try_commit(thread_id, addr, || unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(addr as usize), 4);
+        let succeeded = self.reservations.try_commit(thread_id, addr, || {
+            let dst = unsafe {
+                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), 4)
+            };
+            for (dst_b, &src_b) in dst.iter().zip(bytes.iter()) {
+                dst_b.store(src_b, Ordering::Relaxed);
+            }
         });
         Ok(succeeded)
     }
@@ -311,5 +346,39 @@ mod tests {
         assert_eq!(mem.reserve_line(1, 0x2000_0080).unwrap(), 42);
         assert!(mem.store_conditional_u32(1, 0x2000_0080, 43).unwrap());
         assert_eq!(mem.read_u32(0x2000_0080).unwrap(), 43);
+    }
+
+    #[test]
+    fn test_ll_sc_rejects_unaligned_address() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        assert!(matches!(
+            mem.reserve_line(1, 0x2000_007E),
+            Err(MemoryError::InvalidRange { addr: 0x2000_007E, len: 4 })
+        ));
+        assert!(matches!(
+            mem.store_conditional_u32(1, 0x2000_007E, 1),
+            Err(MemoryError::InvalidRange { addr: 0x2000_007E, len: 4 })
+        ));
+    }
+
+    #[test]
+    fn test_concurrent_read_write_and_unmap_is_safe() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let mem = Arc::new(MemoryBus::new().unwrap());
+        let reader_mem = Arc::clone(&mem);
+        let handle = thread::spawn(move || {
+            for i in 0..2000u32 {
+                let _ = reader_mem.write_u32(0x2000_0000, i);
+                let _ = reader_mem.read_u32(0x2000_0000);
+            }
+        });
+        for _ in 0..200 {
+            let _ = mem.map_region(0x2000_0000, PAGE_SIZE);
+            let _ = mem.unmap_region(0x2000_0000, PAGE_SIZE);
+        }
+        handle.join().unwrap();
     }
 }
