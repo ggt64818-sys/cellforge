@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/cellforge-memory",
     "crates/cellforge-ppu",
+    "crates/cellforge-loader",
 ]
 
 [workspace.package]

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "cellforge-loader"
+version = "0.1.0"
+dependencies = [
+ "cellforge-memory",
+ "thiserror",
+]
+
+[[package]]
 name = "cellforge-memory"
 version = "0.1.0"
 dependencies = [
