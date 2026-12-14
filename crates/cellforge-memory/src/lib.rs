@@ -1,0 +1,384 @@
+mod reservation;
+
+use std::ptr;
+use std::slice;
+use std::sync::atomic::{fence, AtomicU8, Ordering};
+use std::sync::RwLock;
+
+use reservation::ReservationTable;
+use thiserror::Error;
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::System::Memory::{
+    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS,
+    PAGE_READWRITE,
+};
+
+pub const PAGE_SIZE: u32 = 0x10000;
+pub const NUM_PAGES: usize = 65536;
+pub const MAIN_RAM_BASE: u32 = 0x2000_0000;
+pub const STACK_BASE: u32 = 0xD000_0000;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum MemoryError {
+    #[error("unmapped memory access at 0x{0:08X}")]
+    Unmapped(u32),
+    #[error("memory region already mapped at 0x{0:08X}")]
+    AlreadyMapped(u32),
+    #[error("invalid memory range 0x{addr:08X}..+{len:#X}")]
+    InvalidRange { addr: u32, len: u32 },
+    #[error("out of memory")]
+    OutOfMemory,
+    #[error("Win32 VirtualAlloc/VirtualFree error: {0}")]
+    Win32(u32),
+}
+
+pub struct MemoryBus {
+    base: *mut u8,
+    pages: Box<[AtomicU8]>,
+    map_lock: RwLock<()>,
+    reservations: ReservationTable,
+}
+
+// SAFETY: `base` points to a process-lifetime 4 GiB VirtualAlloc reservation whose
+// committed pages are tracked atomically in `pages` and mutated safely via `MemoryBus`.
+unsafe impl Send for MemoryBus {}
+unsafe impl Sync for MemoryBus {}
+
+impl Drop for MemoryBus {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            unsafe {
+                VirtualFree(self.base.cast(), 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+impl MemoryBus {
+    pub fn new() -> Result<Self, MemoryError> {
+        let base = unsafe { VirtualAlloc(ptr::null(), 1usize << 32, MEM_RESERVE, PAGE_NOACCESS) };
+        if base.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(MemoryError::Win32(err));
+        }
+
+        let pages = (0..NUM_PAGES)
+            .map(|_| AtomicU8::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        Ok(Self {
+            base: base.cast::<u8>(),
+            pages,
+            map_lock: RwLock::new(()),
+            reservations: ReservationTable::new(),
+        })
+    }
+
+    pub fn map_region(&self, addr: u32, size: u32) -> Result<(), MemoryError> {
+        if size == 0 || (addr % PAGE_SIZE) != 0 || (size % PAGE_SIZE) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: size });
+        }
+        let end = u64::from(addr) + u64::from(size);
+        if end > (1u64 << 32) {
+            return Err(MemoryError::InvalidRange { addr, len: size });
+        }
+
+        let _guard = self.map_lock.write().unwrap();
+        let start_page = (addr / PAGE_SIZE) as usize;
+        let page_count = (size / PAGE_SIZE) as usize;
+
+        for idx in start_page..(start_page + page_count) {
+            if self.pages[idx].load(Ordering::Acquire) != 0 {
+                return Err(MemoryError::AlreadyMapped((idx as u32) * PAGE_SIZE));
+            }
+        }
+
+        let ptr = unsafe { self.base.add(addr as usize) };
+        let res = unsafe { VirtualAlloc(ptr.cast(), size as usize, MEM_COMMIT, PAGE_READWRITE) };
+        if res.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(MemoryError::Win32(err));
+        }
+
+        for idx in start_page..(start_page + page_count) {
+            self.pages[idx].store(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn unmap_region(&self, addr: u32, size: u32) -> Result<(), MemoryError> {
+        if size == 0 || (addr % PAGE_SIZE) != 0 || (size % PAGE_SIZE) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: size });
+        }
+        let end = u64::from(addr) + u64::from(size);
+        if end > (1u64 << 32) {
+            return Err(MemoryError::InvalidRange { addr, len: size });
+        }
+
+        let _guard = self.map_lock.write().unwrap();
+        let start_page = (addr / PAGE_SIZE) as usize;
+        let page_count = (size / PAGE_SIZE) as usize;
+
+        for idx in start_page..(start_page + page_count) {
+            if self.pages[idx].load(Ordering::Acquire) == 0 {
+                return Err(MemoryError::Unmapped((idx as u32) * PAGE_SIZE));
+            }
+        }
+
+        for idx in start_page..(start_page + page_count) {
+            self.pages[idx].store(0, Ordering::Release);
+        }
+
+        let ptr = unsafe { self.base.add(addr as usize) };
+        let ok = unsafe { VirtualFree(ptr.cast(), size as usize, MEM_DECOMMIT) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(MemoryError::Win32(err));
+        }
+        self.reservations.invalidate_range(addr, size);
+        Ok(())
+    }
+
+    pub fn is_mapped(&self, addr: u32, len: u32) -> bool {
+        self.check_range(addr, len).is_ok()
+    }
+
+    fn check_range(&self, addr: u32, len: u32) -> Result<(), MemoryError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = u64::from(addr) + u64::from(len);
+        if end > (1u64 << 32) {
+            return Err(MemoryError::InvalidRange { addr, len });
+        }
+        let start_page = (addr / PAGE_SIZE) as usize;
+        let end_page = ((end - 1) / u64::from(PAGE_SIZE)) as usize;
+        for idx in start_page..=end_page {
+            if self.pages[idx].load(Ordering::Acquire) == 0 {
+                let fault_addr = if idx == start_page {
+                    addr
+                } else {
+                    (idx as u32) * PAGE_SIZE
+                };
+                return Err(MemoryError::Unmapped(fault_addr));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_bytes(&self, addr: u32, out: &mut [u8]) -> Result<(), MemoryError> {
+        let len = u32::try_from(out.len()).map_err(|_| MemoryError::InvalidRange {
+            addr,
+            len: u32::MAX,
+        })?;
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, len)?;
+        if !out.is_empty() {
+            // SAFETY: `_guard` prevents concurrent `unmap_region` decommit, `check_range`
+            // verified every covered page is committed, and atomic byte loads avoid data-race UB.
+            let src = unsafe {
+                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), out.len())
+            };
+            for (dst_b, src_b) in out.iter_mut().zip(src.iter()) {
+                *dst_b = src_b.load(Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_bytes(&self, addr: u32, data: &[u8]) -> Result<(), MemoryError> {
+        let len = u32::try_from(data.len()).map_err(|_| MemoryError::InvalidRange {
+            addr,
+            len: u32::MAX,
+        })?;
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, len)?;
+        if !data.is_empty() {
+            // SAFETY: `_guard` prevents concurrent `unmap_region` decommit, `check_range`
+            // verified every covered page is committed, and atomic byte stores avoid data-race UB.
+            let dst = unsafe {
+                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), data.len())
+            };
+            for (dst_b, &src_b) in dst.iter().zip(data.iter()) {
+                dst_b.store(src_b, Ordering::Relaxed);
+            }
+            self.reservations.invalidate_range(addr, len);
+        }
+        Ok(())
+    }
+
+    pub fn read_u8(&self, addr: u32) -> Result<u8, MemoryError> {
+        let mut buf = [0u8; 1];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    pub fn read_u16(&self, addr: u32) -> Result<u16, MemoryError> {
+        let mut buf = [0u8; 2];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u16::from_be_bytes(buf))
+    }
+
+    pub fn read_u32(&self, addr: u32) -> Result<u32, MemoryError> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_be_bytes(buf))
+    }
+
+    pub fn read_u64(&self, addr: u32) -> Result<u64, MemoryError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_be_bytes(buf))
+    }
+
+    pub fn write_u8(&self, addr: u32, val: u8) -> Result<(), MemoryError> {
+        self.write_bytes(addr, &[val])
+    }
+
+    pub fn write_u16(&self, addr: u32, val: u16) -> Result<(), MemoryError> {
+        self.write_bytes(addr, &val.to_be_bytes())
+    }
+
+    pub fn write_u32(&self, addr: u32, val: u32) -> Result<(), MemoryError> {
+        self.write_bytes(addr, &val.to_be_bytes())
+    }
+
+    pub fn write_u64(&self, addr: u32, val: u64) -> Result<(), MemoryError> {
+        self.write_bytes(addr, &val.to_be_bytes())
+    }
+
+    pub fn reserve_line(&self, thread_id: u32, addr: u32) -> Result<u32, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: 4 });
+        }
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, 4)?;
+        // Register reservation BEFORE loading so any concurrent write invalidates it.
+        self.reservations.reserve(thread_id, addr);
+        fence(Ordering::SeqCst);
+        let src = unsafe { slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), 4) };
+        let bytes = [
+            src[0].load(Ordering::Relaxed),
+            src[1].load(Ordering::Relaxed),
+            src[2].load(Ordering::Relaxed),
+            src[3].load(Ordering::Relaxed),
+        ];
+        Ok(u32::from_be_bytes(bytes))
+    }
+
+    pub fn store_conditional_u32(
+        &self,
+        thread_id: u32,
+        addr: u32,
+        val: u32,
+    ) -> Result<bool, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: 4 });
+        }
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, 4)?;
+        let bytes = val.to_be_bytes();
+        let succeeded = self.reservations.try_commit(thread_id, addr, || {
+            let dst = unsafe {
+                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), 4)
+            };
+            for (dst_b, &src_b) in dst.iter().zip(bytes.iter()) {
+                dst_b.store(src_b, Ordering::Relaxed);
+            }
+        });
+        Ok(succeeded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unmapped_access_returns_error() {
+        let mem = MemoryBus::new().unwrap();
+        assert!(matches!(
+            mem.read_u32(0x1000_0000),
+            Err(MemoryError::Unmapped(0x1000_0000))
+        ));
+        assert!(matches!(
+            mem.write_u32(0x1000_0000, 0xDEAD_BEEF),
+            Err(MemoryError::Unmapped(0x1000_0000))
+        ));
+    }
+
+    #[test]
+    fn test_cross_page_unmapped_and_big_endian() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        mem.write_u32(0x2000_0000, 0x1234_5678).unwrap();
+        let mut raw = [0u8; 4];
+        mem.read_bytes(0x2000_0000, &mut raw).unwrap();
+        assert_eq!(raw, [0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(mem.read_u32(0x2000_0000).unwrap(), 0x1234_5678);
+
+        let boundary = 0x2000_0000 + PAGE_SIZE - 2;
+        mem.write_u16(boundary, 0xAAAA).unwrap();
+        assert!(matches!(
+            mem.write_u32(boundary, 0x1122_3344),
+            Err(MemoryError::Unmapped(_))
+        ));
+        assert_eq!(mem.read_u16(boundary).unwrap(), 0xAAAA);
+        assert!(matches!(
+            mem.read_u32(boundary),
+            Err(MemoryError::Unmapped(_))
+        ));
+    }
+
+    #[test]
+    fn test_ll_sc_reservation_and_invalidation() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        mem.write_u32(0x2000_0080, 42).unwrap();
+
+        let v = mem.reserve_line(1, 0x2000_0080).unwrap();
+        assert_eq!(v, 42);
+        mem.write_u32(0x2000_0084, 99).unwrap();
+        assert!(!mem.store_conditional_u32(1, 0x2000_0080, 43).unwrap());
+        assert_eq!(mem.read_u32(0x2000_0080).unwrap(), 42);
+
+        assert_eq!(mem.reserve_line(1, 0x2000_0080).unwrap(), 42);
+        assert!(mem.store_conditional_u32(1, 0x2000_0080, 43).unwrap());
+        assert_eq!(mem.read_u32(0x2000_0080).unwrap(), 43);
+    }
+
+    #[test]
+    fn test_ll_sc_rejects_unaligned_address() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        assert!(matches!(
+            mem.reserve_line(1, 0x2000_007E),
+            Err(MemoryError::InvalidRange { addr: 0x2000_007E, len: 4 })
+        ));
+        assert!(matches!(
+            mem.store_conditional_u32(1, 0x2000_007E, 1),
+            Err(MemoryError::InvalidRange { addr: 0x2000_007E, len: 4 })
+        ));
+    }
+
+    #[test]
+    fn test_concurrent_read_write_and_unmap_is_safe() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let mem = Arc::new(MemoryBus::new().unwrap());
+        let reader_mem = Arc::clone(&mem);
+        let handle = thread::spawn(move || {
+            for i in 0..2000u32 {
+                let _ = reader_mem.write_u32(0x2000_0000, i);
+                let _ = reader_mem.read_u32(0x2000_0000);
+            }
+        });
+        for _ in 0..200 {
+            let _ = mem.map_region(0x2000_0000, PAGE_SIZE);
+            let _ = mem.unmap_region(0x2000_0000, PAGE_SIZE);
+        }
+        handle.join().unwrap();
+    }
+}

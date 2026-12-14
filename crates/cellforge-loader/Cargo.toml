@@ -1,0 +1,8 @@
+[package]
+name = "cellforge-loader"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cellforge-memory = { path = "../cellforge-memory" }
+thiserror.workspace = true
