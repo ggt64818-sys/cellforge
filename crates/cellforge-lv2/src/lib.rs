@@ -1,13 +1,17 @@
+pub mod hle;
 pub mod sync;
 mod syscalls;
 pub mod thread;
+pub mod vfs;
 
 use std::collections::HashMap;
 
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE};
 use cellforge_ppu::PpuThreadState;
+pub use hle::{HleFunction, HleRegistry, HLE_STUB_PAGE, HLE_SYSCALL_BASE};
 pub use sync::SyncTable;
 pub use thread::{Lv2Thread, ScheduleState, ThreadManager, ThreadStatus, WaitReason};
+pub use vfs::VfsMountTable;
 
 pub const CELL_OK: u64 = 0;
 pub const CELL_EPERM: u64 = 0x8001_0001;
@@ -35,6 +39,8 @@ pub struct Lv2Kernel {
     pub(crate) allocations: HashMap<u32, u32>,
     pub threads: ThreadManager,
     pub sync: SyncTable,
+    pub vfs: VfsMountTable,
+    pub hle: HleRegistry,
 }
 
 impl Default for Lv2Kernel {
@@ -52,6 +58,8 @@ impl Lv2Kernel {
             allocations: HashMap::new(),
             threads: ThreadManager::new(),
             sync: SyncTable::new(),
+            vfs: VfsMountTable::new(),
+            hle: HleRegistry::new(),
         }
     }
 

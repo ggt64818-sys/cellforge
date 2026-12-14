@@ -2,16 +2,48 @@ const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
 const OPD_SIZE: u32 = 16;
 
-fn encode_addi(rt: u32, ra: u32, si: i16) -> u32 {
+pub fn encode_addi(rt: u32, ra: u32, si: i16) -> u32 {
     (14 << 26) | ((rt & 31) << 21) | ((ra & 31) << 16) | (si as u16 as u32)
 }
 
-fn encode_addis(rt: u32, ra: u32, si: i16) -> u32 {
+pub fn encode_addis(rt: u32, ra: u32, si: i16) -> u32 {
     (15 << 26) | ((rt & 31) << 21) | ((ra & 31) << 16) | (si as u16 as u32)
 }
 
-fn encode_ori(rs: u32, ra: u32, ui: u16) -> u32 {
+pub fn encode_ori(rs: u32, ra: u32, ui: u16) -> u32 {
     (24 << 26) | ((rs & 31) << 21) | ((ra & 31) << 16) | u32::from(ui)
+}
+
+pub fn encode_lwz(rt: u32, ra: u32, d: i16) -> u32 {
+    (32 << 26) | ((rt & 31) << 21) | ((ra & 31) << 16) | (d as u16 as u32)
+}
+
+pub fn encode_stw(rs: u32, ra: u32, d: i16) -> u32 {
+    (36 << 26) | ((rs & 31) << 21) | ((ra & 31) << 16) | (d as u16 as u32)
+}
+
+pub fn encode_ld(rt: u32, ra: u32, ds: i16) -> u32 {
+    (58 << 26) | ((rt & 31) << 21) | ((ra & 31) << 16) | ((ds as u16 as u32) & 0xFFFC)
+}
+
+pub fn encode_std(rs: u32, ra: u32, ds: i16) -> u32 {
+    (62 << 26) | ((rs & 31) << 21) | ((ra & 31) << 16) | ((ds as u16 as u32) & 0xFFFC)
+}
+
+pub fn encode_mtctr(rs: u32) -> u32 {
+    // mtspr 9, rs (SPR=9 => split 5-bit fields: lo=9, hi=0)
+    (31 << 26) | ((rs & 31) << 21) | (9 << 16) | (467 << 1)
+}
+
+pub fn encode_bctrl() -> u32 {
+    // bcctrl 20, 0
+    (19 << 26) | (20 << 21) | (528 << 1) | 1
+}
+
+pub fn encode_li32(rt: u32, val: u32) -> [u32; 2] {
+    let hi = (val >> 16) as u16 as i16;
+    let lo = (val & 0xFFFF) as u16;
+    [encode_addis(rt, 0, hi), encode_ori(rt, rt, lo)]
 }
 
 pub fn build_ppc64_elf(load_vaddr: u32, code: &[u32], rodata: &[u8]) -> Vec<u8> {

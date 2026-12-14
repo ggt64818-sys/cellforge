@@ -3,8 +3,10 @@ use std::collections::VecDeque;
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE, PAGE_SIZE};
 use cellforge_ppu::PpuThreadState;
 
+use crate::hle::{HleFunction, HLE_SYSCALL_BASE};
 use crate::sync::{Lv2Cond, Lv2Mutex, Lv2Semaphore};
 use crate::thread::{ThreadStatus, WaitReason};
+use crate::vfs::{read_guest_cstring, write_cell_fs_stat};
 use crate::{
     Lv2Kernel, SyscallOutcome, CELL_EBUSY, CELL_EFAULT, CELL_EINVAL, CELL_ENOMEM, CELL_EPERM,
     CELL_ESRCH, CELL_OK,
@@ -184,6 +186,49 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             kernel.threads.yield_current();
             SyscallOutcome::Continue
         }
+        // cellFs syscalls (801..=818)
+        801 => {
+            let ret = sys_fs_open(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        802 => {
+            let ret = sys_fs_read(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        803 => {
+            let ret = sys_fs_write(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        804 => {
+            let ret = match kernel.vfs.close(args[0] as u32) {
+                Ok(()) => CELL_OK,
+                Err(code) => code,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        808 => {
+            let ret = sys_fs_stat(kernel, args[0], args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        809 => {
+            let ret = match kernel.vfs.fstat(args[0] as u32) {
+                Ok((mode, size)) => write_cell_fs_stat(mem, args[1], mode, size),
+                Err(code) => code,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        818 => {
+            let ret = sys_fs_lseek(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        n if n >= HLE_SYSCALL_BASE => dispatch_hle(kernel, tid, n, args, mem),
         _ => {
             let mut state = kernel.threads.threads[&tid].state.clone();
             let outcome = dispatch(kernel, &mut state, mem);
@@ -712,4 +757,178 @@ fn sys_tty_write(kernel: &mut Lv2Kernel, state: &PpuThreadState, mem: &MemoryBus
 
     kernel.tty_buffer.push_str(&String::from_utf8_lossy(&data));
     CELL_OK
+}
+
+fn dispatch_hle(
+    kernel: &mut Lv2Kernel,
+    tid: u64,
+    num: u64,
+    args: [u64; 6],
+    mem: &MemoryBus,
+) -> SyscallOutcome {
+    let Some(func) = HleFunction::from_syscall_num(num) else {
+        return SyscallOutcome::Unhandled(num);
+    };
+    match func {
+        HleFunction::CellSysutilCheckCallback => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsOpen => {
+            let ret = sys_fs_open(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsRead => {
+            let ret = sys_fs_read(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsWrite => {
+            let ret = sys_fs_write(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsClose => {
+            let ret = match kernel.vfs.close(args[0] as u32) {
+                Ok(()) => CELL_OK,
+                Err(code) => code,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsLseek => {
+            let ret = sys_fs_lseek(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsStat => {
+            let ret = sys_fs_stat(kernel, args[0], args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysProcessExit => {
+            let code = args[0] as i32;
+            kernel.exit_code = Some(code);
+            SyscallOutcome::ProcessExit(code)
+        }
+        HleFunction::SysPpuThreadExit => {
+            sys_ppu_thread_exit(kernel, tid, args[0], mem);
+            SyscallOutcome::Continue
+        }
+    }
+}
+
+fn sys_fs_open(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
+    let path = match read_guest_cstring(mem, args[0], 1024) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let flags = args[1] as u32;
+    let Ok(out_fd_addr) = u32::try_from(args[2]) else {
+        return CELL_EFAULT;
+    };
+    if out_fd_addr == 0 || !mem.is_mapped(out_fd_addr, 4) {
+        return CELL_EFAULT;
+    }
+    match kernel.vfs.open(&path, flags) {
+        Ok(fd) => {
+            if mem.write_u32(out_fd_addr, fd).is_err() {
+                let _ = kernel.vfs.close(fd);
+                return CELL_EFAULT;
+            }
+            CELL_OK
+        }
+        Err(code) => code,
+    }
+}
+
+fn sys_fs_read(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
+    let fd = args[0] as u32;
+    let Ok(buf_addr) = u32::try_from(args[1]) else {
+        return CELL_EFAULT;
+    };
+    let Ok(nbytes) = u32::try_from(args[2]) else {
+        return CELL_EINVAL;
+    };
+    if nbytes > 0 && !mem.is_mapped(buf_addr, nbytes) {
+        return CELL_EFAULT;
+    }
+    let mut tmp = vec![0u8; nbytes as usize];
+    let nread = match kernel.vfs.read(fd, &mut tmp) {
+        Ok(n) => n,
+        Err(code) => return code,
+    };
+    if nread > 0 && mem.write_bytes(buf_addr, &tmp[..nread]).is_err() {
+        return CELL_EFAULT;
+    }
+    if args[3] != 0 {
+        let Ok(out_addr) = u32::try_from(args[3]) else {
+            return CELL_EFAULT;
+        };
+        if mem.write_u64(out_addr, nread as u64).is_err() {
+            return CELL_EFAULT;
+        }
+    }
+    CELL_OK
+}
+
+fn sys_fs_write(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
+    let fd = args[0] as u32;
+    let Ok(buf_addr) = u32::try_from(args[1]) else {
+        return CELL_EFAULT;
+    };
+    let Ok(nbytes) = u32::try_from(args[2]) else {
+        return CELL_EINVAL;
+    };
+    if nbytes > 0 && !mem.is_mapped(buf_addr, nbytes) {
+        return CELL_EFAULT;
+    }
+    let mut tmp = vec![0u8; nbytes as usize];
+    if nbytes > 0 && mem.read_bytes(buf_addr, &mut tmp).is_err() {
+        return CELL_EFAULT;
+    }
+    let nwritten = match kernel.vfs.write(fd, &tmp) {
+        Ok(n) => n,
+        Err(code) => return code,
+    };
+    if args[3] != 0 {
+        let Ok(out_addr) = u32::try_from(args[3]) else {
+            return CELL_EFAULT;
+        };
+        if mem.write_u64(out_addr, nwritten as u64).is_err() {
+            return CELL_EFAULT;
+        }
+    }
+    CELL_OK
+}
+
+fn sys_fs_lseek(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
+    let fd = args[0] as u32;
+    let offset = args[1] as i64;
+    let whence = args[2] as u32;
+    let pos = match kernel.vfs.lseek(fd, offset, whence) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    if args[3] != 0 {
+        let Ok(out_addr) = u32::try_from(args[3]) else {
+            return CELL_EFAULT;
+        };
+        if mem.write_u64(out_addr, pos).is_err() {
+            return CELL_EFAULT;
+        }
+    }
+    CELL_OK
+}
+
+fn sys_fs_stat(kernel: &Lv2Kernel, path_ptr: u64, out_ptr: u64, mem: &MemoryBus) -> u64 {
+    let path = match read_guest_cstring(mem, path_ptr, 1024) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    match kernel.vfs.stat(&path) {
+        Ok((mode, size)) => write_cell_fs_stat(mem, out_ptr, mode, size),
+        Err(code) => code,
+    }
 }
