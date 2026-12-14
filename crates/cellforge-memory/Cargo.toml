@@ -1,0 +1,8 @@
+[package]
+name = "cellforge-memory"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+windows-sys.workspace = true

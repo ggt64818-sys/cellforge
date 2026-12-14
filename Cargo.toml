@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cellforge-memory",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["CellForge"]
+
+[workspace.dependencies]
+thiserror = "2"
+windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_Foundation"] }
+clap = { version = "4", features = ["derive"] }
