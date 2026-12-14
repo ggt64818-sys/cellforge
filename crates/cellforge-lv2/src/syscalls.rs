@@ -1,12 +1,199 @@
+use std::collections::VecDeque;
+
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE, PAGE_SIZE};
 use cellforge_ppu::PpuThreadState;
 
-use crate::{Lv2Kernel, SyscallOutcome, CELL_EFAULT, CELL_EINVAL, CELL_ENOMEM, CELL_OK};
+use crate::sync::{Lv2Cond, Lv2Mutex, Lv2Semaphore};
+use crate::thread::{ThreadStatus, WaitReason};
+use crate::{
+    Lv2Kernel, SyscallOutcome, CELL_EBUSY, CELL_EFAULT, CELL_EINVAL, CELL_ENOMEM, CELL_EPERM,
+    CELL_ESRCH, CELL_OK,
+};
 
 const SYS_MEMORY_PAGE_SIZE_64K: u64 = 0x200;
 const SYS_MEMORY_PAGE_SIZE_1M: u64 = 0x400;
 const MAIN_RAM_LIMIT: u64 = (MAIN_RAM_BASE as u64) + 0x1000_0000; // 256 MiB XDR RAM
 const MAX_TTY_WRITE: u64 = 1024 * 1024;
+
+pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutcome {
+    let Some(tid) = kernel.threads.current else {
+        return SyscallOutcome::Continue;
+    };
+    let num = kernel.threads.threads[&tid].state.gpr[11];
+    let args = [
+        kernel.threads.threads[&tid].state.gpr[3],
+        kernel.threads.threads[&tid].state.gpr[4],
+        kernel.threads.threads[&tid].state.gpr[5],
+        kernel.threads.threads[&tid].state.gpr[6],
+        kernel.threads.threads[&tid].state.gpr[7],
+        kernel.threads.threads[&tid].state.gpr[8],
+    ];
+
+    match num {
+        // sys_ppu_thread_exit
+        41 => {
+            sys_ppu_thread_exit(kernel, tid, args[0], mem);
+            SyscallOutcome::Continue
+        }
+        // sys_ppu_thread_yield
+        43 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            kernel.threads.yield_current();
+            SyscallOutcome::Continue
+        }
+        // sys_ppu_thread_join
+        44 => {
+            sys_ppu_thread_join(kernel, tid, args[0], args[1], mem);
+            SyscallOutcome::Continue
+        }
+        // sys_ppu_thread_get_id
+        49 => {
+            let ret = if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.write_u64(out_addr, tid).is_ok() {
+                    CELL_OK
+                } else {
+                    CELL_EFAULT
+                }
+            } else {
+                CELL_EFAULT
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_ppu_thread_create
+        52 => {
+            let ret = sys_ppu_thread_create(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_semaphore_create
+        90 => {
+            let ret = sys_semaphore_create(kernel, args[0], args[2] as i32, args[3] as i32, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_semaphore_destroy
+        91 => {
+            let sid = args[0] as u32;
+            let ret = if kernel.sync.semaphores.remove(&sid).is_some() {
+                CELL_OK
+            } else {
+                CELL_ESRCH
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_semaphore_wait
+        92 => {
+            sys_semaphore_wait(kernel, tid, args[0] as u32);
+            SyscallOutcome::Continue
+        }
+        // sys_semaphore_trywait
+        93 => {
+            let sid = args[0] as u32;
+            let ret = if let Some(sem) = kernel.sync.semaphores.get_mut(&sid) {
+                if sem.count > 0 {
+                    sem.count -= 1;
+                    CELL_OK
+                } else {
+                    CELL_EBUSY
+                }
+            } else {
+                CELL_ESRCH
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_semaphore_post
+        94 => {
+            let ret = sys_semaphore_post(kernel, args[0] as u32, args[1] as i32);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mutex_create
+        100 => {
+            let ret = sys_mutex_create(kernel, args[0], args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mutex_destroy
+        101 => {
+            let mid = args[0] as u32;
+            let ret = if kernel.sync.mutexes.remove(&mid).is_some() {
+                CELL_OK
+            } else {
+                CELL_ESRCH
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mutex_lock
+        102 => {
+            sys_mutex_lock(kernel, tid, args[0] as u32);
+            SyscallOutcome::Continue
+        }
+        // sys_mutex_trylock
+        103 => {
+            let ret = sys_mutex_trylock(kernel, tid, args[0] as u32);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mutex_unlock
+        104 => {
+            let ret = sys_mutex_unlock(kernel, tid, args[0] as u32);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_cond_create
+        105 => {
+            let ret = sys_cond_create(kernel, args[0], args[1] as u32, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_cond_destroy
+        106 => {
+            let cid = args[0] as u32;
+            let ret = if kernel.sync.conds.remove(&cid).is_some() {
+                CELL_OK
+            } else {
+                CELL_ESRCH
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_cond_wait
+        107 => {
+            sys_cond_wait(kernel, tid, args[0] as u32);
+            SyscallOutcome::Continue
+        }
+        // sys_cond_signal
+        108 => {
+            let ret = sys_cond_signal(kernel, args[0] as u32, false);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_cond_signal_all
+        109 => {
+            let ret = sys_cond_signal(kernel, args[0] as u32, true);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_timer_usleep
+        141 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            kernel.threads.yield_current();
+            SyscallOutcome::Continue
+        }
+        _ => {
+            let mut state = kernel.threads.threads[&tid].state.clone();
+            let outcome = dispatch(kernel, &mut state, mem);
+            if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                t.state = state;
+            }
+            outcome
+        }
+    }
+}
 
 pub fn dispatch(
     kernel: &mut Lv2Kernel,
@@ -38,6 +225,397 @@ pub fn dispatch(
         }
         other => SyscallOutcome::Unhandled(other),
     }
+}
+
+fn sys_ppu_thread_create(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
+    let Ok(out_tid_addr) = u32::try_from(args[0]) else {
+        return CELL_EFAULT;
+    };
+    let Ok(entry_opd_addr) = u32::try_from(args[1]) else {
+        return CELL_EFAULT;
+    };
+    if out_tid_addr == 0 || !mem.is_mapped(out_tid_addr, 8) {
+        return CELL_EFAULT;
+    }
+
+    let mut opd = [0u8; 16];
+    if mem.read_bytes(entry_opd_addr, &mut opd).is_err() {
+        return CELL_EFAULT;
+    }
+    let entry_pc = u64::from_be_bytes(opd[0..8].try_into().unwrap());
+    let entry_toc = u64::from_be_bytes(opd[8..16].try_into().unwrap());
+    let arg = args[2];
+    let raw_stack = args[4] as u32;
+    let stack_size = if raw_stack == 0 {
+        PAGE_SIZE
+    } else {
+        (raw_stack + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+    };
+    let stack_addr = kernel.threads.alloc_stack_addr(stack_size);
+    if mem.map_region(stack_addr, stack_size).is_err() {
+        return CELL_ENOMEM;
+    }
+
+    let new_tid = kernel
+        .threads
+        .spawn(entry_pc, entry_toc, arg, stack_addr, stack_size);
+    if mem.write_u64(out_tid_addr, new_tid).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn sys_ppu_thread_exit(kernel: &mut Lv2Kernel, tid: u64, status: u64, mem: &MemoryBus) {
+    let waiters = if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+        t.status = ThreadStatus::Exited(status);
+        std::mem::take(&mut t.join_waiters)
+    } else {
+        Vec::new()
+    };
+    if kernel.threads.current == Some(tid) {
+        kernel.threads.current = None;
+    }
+    for (waiter_tid, out_vptr) in waiters {
+        let ret = if out_vptr != 0 {
+            if mem.write_u64(out_vptr, status).is_ok() {
+                CELL_OK
+            } else {
+                CELL_EFAULT
+            }
+        } else {
+            CELL_OK
+        };
+        if let Some(w) = kernel.threads.threads.get_mut(&waiter_tid) {
+            w.state.gpr[3] = ret;
+        }
+        kernel.threads.wake(waiter_tid);
+    }
+}
+
+fn sys_ppu_thread_join(
+    kernel: &mut Lv2Kernel,
+    tid: u64,
+    target_tid: u64,
+    out_vptr_u64: u64,
+    mem: &MemoryBus,
+) {
+    let Ok(out_vptr) = u32::try_from(out_vptr_u64) else {
+        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_EFAULT;
+        return;
+    };
+    let target_status = kernel.threads.threads.get(&target_tid).map(|t| t.status);
+    match target_status {
+        None => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
+        }
+        Some(ThreadStatus::Exited(status)) => {
+            let ret = if out_vptr != 0 {
+                if mem.write_u64(out_vptr, status).is_ok() {
+                    CELL_OK
+                } else {
+                    CELL_EFAULT
+                }
+            } else {
+                CELL_OK
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+        }
+        Some(_) => {
+            kernel
+                .threads
+                .threads
+                .get_mut(&target_tid)
+                .unwrap()
+                .join_waiters
+                .push((tid, out_vptr));
+            kernel.threads.block_current(WaitReason::Join(target_tid));
+        }
+    }
+}
+
+fn sys_mutex_create(
+    kernel: &mut Lv2Kernel,
+    out_ptr: u64,
+    attr_ptr: u64,
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(out_addr) = u32::try_from(out_ptr) else {
+        return CELL_EFAULT;
+    };
+    if out_addr == 0 || !mem.is_mapped(out_addr, 4) {
+        return CELL_EFAULT;
+    }
+    let recursive = if attr_ptr != 0 {
+        u32::try_from(attr_ptr)
+            .ok()
+            .and_then(|a| mem.read_u32(a.wrapping_add(4)).ok())
+            .map(|r| r == 0x10) // SYS_SYNC_RECURSIVE
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let id = kernel.sync.alloc_id();
+    kernel.sync.mutexes.insert(
+        id,
+        Lv2Mutex {
+            owner: None,
+            recursive,
+            lock_count: 0,
+            waiters: VecDeque::new(),
+        },
+    );
+    if mem.write_u32(out_addr, id).is_err() {
+        kernel.sync.mutexes.remove(&id);
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn sys_mutex_lock(kernel: &mut Lv2Kernel, tid: u64, mid: u32) {
+    let Some(mtx) = kernel.sync.mutexes.get_mut(&mid) else {
+        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
+        return;
+    };
+    match mtx.owner {
+        None => {
+            mtx.owner = Some(tid);
+            mtx.lock_count = 1;
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+        }
+        Some(owner) if owner == tid => {
+            if mtx.recursive {
+                mtx.lock_count += 1;
+                kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            } else {
+                // Non-recursive self-lock blocks (deadlock in PS3 LV2)
+                mtx.waiters.push_back(tid);
+                kernel.threads.block_current(WaitReason::Mutex(mid));
+            }
+        }
+        Some(_) => {
+            mtx.waiters.push_back(tid);
+            kernel.threads.block_current(WaitReason::Mutex(mid));
+        }
+    }
+}
+
+fn sys_mutex_trylock(kernel: &mut Lv2Kernel, tid: u64, mid: u32) -> u64 {
+    let Some(mtx) = kernel.sync.mutexes.get_mut(&mid) else {
+        return CELL_ESRCH;
+    };
+    match mtx.owner {
+        None => {
+            mtx.owner = Some(tid);
+            mtx.lock_count = 1;
+            CELL_OK
+        }
+        Some(owner) if owner == tid && mtx.recursive => {
+            mtx.lock_count += 1;
+            CELL_OK
+        }
+        Some(_) => CELL_EBUSY,
+    }
+}
+
+fn release_mutex_internal(kernel: &mut Lv2Kernel, tid: u64, mid: u32) -> Result<(), u64> {
+    let next_owner = {
+        let Some(mtx) = kernel.sync.mutexes.get_mut(&mid) else {
+            return Err(CELL_ESRCH);
+        };
+        if mtx.owner != Some(tid) {
+            return Err(CELL_EPERM);
+        }
+        if mtx.lock_count > 1 {
+            mtx.lock_count -= 1;
+            return Ok(());
+        }
+        if let Some(waiter) = mtx.waiters.pop_front() {
+            mtx.owner = Some(waiter);
+            mtx.lock_count = 1;
+            Some(waiter)
+        } else {
+            mtx.owner = None;
+            mtx.lock_count = 0;
+            None
+        }
+    };
+    if let Some(waiter) = next_owner {
+        if let Some(w) = kernel.threads.threads.get_mut(&waiter) {
+            w.state.gpr[3] = CELL_OK;
+        }
+        kernel.threads.wake(waiter);
+    }
+    Ok(())
+}
+
+fn sys_mutex_unlock(kernel: &mut Lv2Kernel, tid: u64, mid: u32) -> u64 {
+    match release_mutex_internal(kernel, tid, mid) {
+        Ok(()) => CELL_OK,
+        Err(code) => code,
+    }
+}
+
+fn sys_cond_create(kernel: &mut Lv2Kernel, out_ptr: u64, mid: u32, mem: &MemoryBus) -> u64 {
+    if !kernel.sync.mutexes.contains_key(&mid) {
+        return CELL_ESRCH;
+    }
+    let Ok(out_addr) = u32::try_from(out_ptr) else {
+        return CELL_EFAULT;
+    };
+    if out_addr == 0 || !mem.is_mapped(out_addr, 4) {
+        return CELL_EFAULT;
+    }
+    let id = kernel.sync.alloc_id();
+    kernel.sync.conds.insert(
+        id,
+        Lv2Cond {
+            mutex_id: mid,
+            waiters: VecDeque::new(),
+        },
+    );
+    if mem.write_u32(out_addr, id).is_err() {
+        kernel.sync.conds.remove(&id);
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn sys_cond_wait(kernel: &mut Lv2Kernel, tid: u64, cid: u32) {
+    let Some(mid) = kernel.sync.conds.get(&cid).map(|c| c.mutex_id) else {
+        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
+        return;
+    };
+    if let Err(code) = release_mutex_internal(kernel, tid, mid) {
+        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = code;
+        return;
+    }
+    kernel.sync.conds.get_mut(&cid).unwrap().waiters.push_back(tid);
+    kernel.threads.block_current(WaitReason::Cond {
+        cond_id: cid,
+        mutex_id: mid,
+    });
+}
+
+fn sys_cond_signal(kernel: &mut Lv2Kernel, cid: u32, all: bool) -> u64 {
+    let (mid, woken) = {
+        let Some(cond) = kernel.sync.conds.get_mut(&cid) else {
+            return CELL_ESRCH;
+        };
+        let mut list = Vec::new();
+        if all {
+            while let Some(w) = cond.waiters.pop_front() {
+                list.push(w);
+            }
+        } else if let Some(w) = cond.waiters.pop_front() {
+            list.push(w);
+        }
+        (cond.mutex_id, list)
+    };
+
+    for waiter in woken {
+        let acquired = if let Some(mtx) = kernel.sync.mutexes.get_mut(&mid) {
+            if mtx.owner.is_none() {
+                mtx.owner = Some(waiter);
+                mtx.lock_count = 1;
+                true
+            } else {
+                mtx.waiters.push_back(waiter);
+                false
+            }
+        } else {
+            true
+        };
+
+        if acquired {
+            if let Some(w) = kernel.threads.threads.get_mut(&waiter) {
+                w.state.gpr[3] = CELL_OK;
+            }
+            kernel.threads.wake(waiter);
+        } else if let Some(w) = kernel.threads.threads.get_mut(&waiter) {
+            w.status = ThreadStatus::Blocked(WaitReason::Mutex(mid));
+        }
+    }
+    CELL_OK
+}
+
+fn sys_semaphore_create(
+    kernel: &mut Lv2Kernel,
+    out_ptr: u64,
+    initial: i32,
+    max_val: i32,
+    mem: &MemoryBus,
+) -> u64 {
+    if initial < 0 || max_val <= 0 || initial > max_val {
+        return CELL_EINVAL;
+    }
+    let Ok(out_addr) = u32::try_from(out_ptr) else {
+        return CELL_EFAULT;
+    };
+    if out_addr == 0 || !mem.is_mapped(out_addr, 4) {
+        return CELL_EFAULT;
+    }
+    let id = kernel.sync.alloc_id();
+    kernel.sync.semaphores.insert(
+        id,
+        Lv2Semaphore {
+            count: initial,
+            max_count: max_val,
+            waiters: VecDeque::new(),
+        },
+    );
+    if mem.write_u32(out_addr, id).is_err() {
+        kernel.sync.semaphores.remove(&id);
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn sys_semaphore_wait(kernel: &mut Lv2Kernel, tid: u64, sid: u32) {
+    let Some(sem) = kernel.sync.semaphores.get_mut(&sid) else {
+        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
+        return;
+    };
+    if sem.count > 0 {
+        sem.count -= 1;
+        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+    } else {
+        sem.waiters.push_back(tid);
+        kernel.threads.block_current(WaitReason::Semaphore(sid));
+    }
+}
+
+fn sys_semaphore_post(kernel: &mut Lv2Kernel, sid: u32, count: i32) -> u64 {
+    if count <= 0 {
+        return CELL_EINVAL;
+    }
+    let mut to_wake = Vec::new();
+    {
+        let Some(sem) = kernel.sync.semaphores.get_mut(&sid) else {
+            return CELL_ESRCH;
+        };
+        let mut remaining = count;
+        while remaining > 0 {
+            if let Some(waiter) = sem.waiters.pop_front() {
+                to_wake.push(waiter);
+                remaining -= 1;
+            } else {
+                break;
+            }
+        }
+        if remaining > 0 {
+            if sem.count.saturating_add(remaining) > sem.max_count {
+                return CELL_EBUSY;
+            }
+            sem.count += remaining;
+        }
+    }
+    for waiter in to_wake {
+        if let Some(w) = kernel.threads.threads.get_mut(&waiter) {
+            w.state.gpr[3] = CELL_OK;
+        }
+        kernel.threads.wake(waiter);
+    }
+    CELL_OK
 }
 
 fn sys_memory_allocate(

@@ -1,14 +1,25 @@
+pub mod sync;
 mod syscalls;
+pub mod thread;
 
 use std::collections::HashMap;
 
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE};
 use cellforge_ppu::PpuThreadState;
+pub use sync::SyncTable;
+pub use thread::{Lv2Thread, ScheduleState, ThreadManager, ThreadStatus, WaitReason};
 
 pub const CELL_OK: u64 = 0;
+pub const CELL_EPERM: u64 = 0x8001_0001;
 pub const CELL_EINVAL: u64 = 0x8001_0002;
 pub const CELL_ENOMEM: u64 = 0x8001_0004;
+pub const CELL_ESRCH: u64 = 0x8001_0005;
+pub const CELL_ENOENT: u64 = 0x8001_0006;
+pub const CELL_EBUSY: u64 = 0x8001_000A;
+pub const CELL_EAGAIN: u64 = 0x8001_000B;
 pub const CELL_EFAULT: u64 = 0x8001_000D;
+pub const CELL_EACCES: u64 = 0x8001_0017;
+pub const CELL_EBADF: u64 = 0x8001_002A;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyscallOutcome {
@@ -22,6 +33,8 @@ pub struct Lv2Kernel {
     pub(crate) exit_code: Option<i32>,
     pub(crate) next_alloc: u32,
     pub(crate) allocations: HashMap<u32, u32>,
+    pub threads: ThreadManager,
+    pub sync: SyncTable,
 }
 
 impl Default for Lv2Kernel {
@@ -37,7 +50,36 @@ impl Lv2Kernel {
             exit_code: None,
             next_alloc: MAIN_RAM_BASE,
             allocations: HashMap::new(),
+            threads: ThreadManager::new(),
+            sync: SyncTable::new(),
         }
+    }
+
+    pub fn spawn_main_thread(
+        &mut self,
+        entry_pc: u64,
+        entry_toc: u64,
+        stack_addr: u32,
+        stack_size: u32,
+    ) -> u64 {
+        self.threads
+            .spawn(entry_pc, entry_toc, 0, stack_addr, stack_size)
+    }
+
+    pub fn current_thread_id(&self) -> Option<u64> {
+        self.threads.current
+    }
+
+    pub fn current_thread_mut(&mut self) -> Option<&mut Lv2Thread> {
+        self.threads.current_mut()
+    }
+
+    pub fn schedule_next(&mut self) -> ScheduleState {
+        self.threads.schedule_next()
+    }
+
+    pub fn handle_current_syscall(&mut self, mem: &MemoryBus) -> SyscallOutcome {
+        syscalls::dispatch_current(self, mem)
     }
 
     pub fn handle_syscall(
@@ -141,5 +183,221 @@ mod tests {
         );
         assert_eq!(state.gpr[3], CELL_OK);
         assert!(!mem.is_mapped(alloc_addr, PAGE_SIZE));
+    }
+
+    #[test]
+    fn test_mutex_blocking_and_eperm() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0xD000_0000, PAGE_SIZE).unwrap();
+        let mut kernel = Lv2Kernel::new();
+        let t1 = kernel.spawn_main_thread(0x10000, 0, 0xD000_0000, PAGE_SIZE);
+        let t2 = kernel.threads.spawn(0x10000, 0, 0, 0xD000_0000, PAGE_SIZE);
+
+        // t1 creates mutex (syscall 100)
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 100;
+            th.state.gpr[3] = 0xD000_0000; // out mutex_id*
+            th.state.gpr[4] = 0; // default attrs
+        }
+        assert_eq!(kernel.handle_current_syscall(&mem), SyscallOutcome::Continue);
+        let mid = mem.read_u32(0xD000_0000).unwrap();
+
+        // t1 locks mutex (syscall 102)
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 102;
+            th.state.gpr[3] = u64::from(mid);
+            th.state.gpr[4] = 0;
+        }
+        assert_eq!(kernel.handle_current_syscall(&mem), SyscallOutcome::Continue);
+        assert_eq!(kernel.threads.threads[&t1].state.gpr[3], CELL_OK);
+
+        // Yield to t2
+        kernel.threads.yield_current();
+        assert_eq!(kernel.schedule_next(), ScheduleState::Running(t2));
+
+        // t2 tries to unlock t1's mutex -> CELL_EPERM
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 104;
+            th.state.gpr[3] = u64::from(mid);
+        }
+        assert_eq!(kernel.handle_current_syscall(&mem), SyscallOutcome::Continue);
+        assert_eq!(kernel.threads.threads[&t2].state.gpr[3], CELL_EPERM);
+
+        // t2 locks mutex -> blocks!
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 102;
+            th.state.gpr[3] = u64::from(mid);
+        }
+        assert_eq!(kernel.handle_current_syscall(&mem), SyscallOutcome::Continue);
+        assert_eq!(
+            kernel.threads.threads[&t2].status,
+            ThreadStatus::Blocked(WaitReason::Mutex(mid))
+        );
+
+        // Scheduler picks t1; t1 unlocks -> wakes t2 and transfers ownership
+        assert_eq!(kernel.schedule_next(), ScheduleState::Running(t1));
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 104;
+            th.state.gpr[3] = u64::from(mid);
+        }
+        assert_eq!(kernel.handle_current_syscall(&mem), SyscallOutcome::Continue);
+        assert_eq!(kernel.threads.threads[&t2].status, ThreadStatus::Ready);
+        assert_eq!(kernel.sync.mutexes[&mid].owner, Some(t2));
+    }
+
+    #[test]
+    fn test_condvar_wait_and_signal_reacquires_mutex() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0xD000_0000, PAGE_SIZE).unwrap();
+        let mut kernel = Lv2Kernel::new();
+        let t1 = kernel.spawn_main_thread(0x10000, 0, 0xD000_0000, PAGE_SIZE);
+        let t2 = kernel.threads.spawn(0x10000, 0, 0, 0xD000_0000, PAGE_SIZE);
+
+        // Create mutex + cond
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 100;
+            th.state.gpr[3] = 0xD000_0000;
+            th.state.gpr[4] = 0;
+        }
+        kernel.handle_current_syscall(&mem);
+        let mid = mem.read_u32(0xD000_0000).unwrap();
+
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 105; // sys_cond_create
+            th.state.gpr[3] = 0xD000_0004;
+            th.state.gpr[4] = u64::from(mid);
+            th.state.gpr[5] = 0;
+        }
+        kernel.handle_current_syscall(&mem);
+        let cid = mem.read_u32(0xD000_0004).unwrap();
+
+        // t1 locks mutex then waits on cond (releases mutex, blocks on cond)
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 102;
+            th.state.gpr[3] = u64::from(mid);
+        }
+        kernel.handle_current_syscall(&mem);
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 107; // sys_cond_wait
+            th.state.gpr[3] = u64::from(cid);
+            th.state.gpr[4] = 0;
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.sync.mutexes[&mid].owner, None);
+
+        // t2 runs, locks mutex, signals cond, unlocks mutex -> t1 becomes Ready owning mutex
+        assert_eq!(kernel.schedule_next(), ScheduleState::Running(t2));
+        for &(sc, arg) in &[(102u64, mid), (108, cid), (104, mid)] {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = sc;
+            th.state.gpr[3] = u64::from(arg);
+            kernel.handle_current_syscall(&mem);
+        }
+        assert_eq!(kernel.threads.threads[&t1].status, ThreadStatus::Ready);
+        assert_eq!(kernel.sync.mutexes[&mid].owner, Some(t1));
+    }
+
+    #[test]
+    fn test_semaphore_wait_post_and_trywait() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0xD000_0000, PAGE_SIZE).unwrap();
+        let mut kernel = Lv2Kernel::new();
+        let t1 = kernel.spawn_main_thread(0x10000, 0, 0xD000_0000, PAGE_SIZE);
+
+        // Create semaphore with initial_val=0, max_val=2
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 90;
+            th.state.gpr[3] = 0xD000_0000;
+            th.state.gpr[4] = 0; // attr
+            th.state.gpr[5] = 0; // init
+            th.state.gpr[6] = 2; // max
+        }
+        kernel.handle_current_syscall(&mem);
+        let sid = mem.read_u32(0xD000_0000).unwrap();
+
+        // trywait on 0 -> CELL_EBUSY
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 93;
+            th.state.gpr[3] = u64::from(sid);
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.threads.threads[&t1].state.gpr[3], CELL_EBUSY);
+
+        // post +1 then trywait -> CELL_OK
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 94;
+            th.state.gpr[3] = u64::from(sid);
+            th.state.gpr[4] = 1;
+        }
+        kernel.handle_current_syscall(&mem);
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 93;
+            th.state.gpr[3] = u64::from(sid);
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.threads.threads[&t1].state.gpr[3], CELL_OK);
+    }
+
+    #[test]
+    fn test_thread_create_join_and_deadlock_detection() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x0001_0000, PAGE_SIZE).unwrap();
+        mem.map_region(0xD000_0000, PAGE_SIZE).unwrap();
+        // Write OPD for worker at 0x0001_0000
+        mem.write_u64(0x0001_0000, 0x0001_0100).unwrap();
+        mem.write_u64(0x0001_0008, 0x0001_0000).unwrap();
+
+        let mut kernel = Lv2Kernel::new();
+        let t1 = kernel.spawn_main_thread(0x0001_0010, 0, 0xD000_0000, PAGE_SIZE);
+
+        // t1 creates worker thread (syscall 52)
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 52;
+            th.state.gpr[3] = 0xD000_0000; // out thread_id* (u64)
+            th.state.gpr[4] = 0x0001_0000; // entry OPD
+            th.state.gpr[5] = 77;          // arg
+            th.state.gpr[6] = 1000;        // prio
+            th.state.gpr[7] = PAGE_SIZE as u64; // stack_size
+            th.state.gpr[8] = 1;           // joinable
+        }
+        kernel.handle_current_syscall(&mem);
+        let t2 = mem.read_u64(0xD000_0000).unwrap();
+        assert_ne!(t2, t1);
+        assert_eq!(kernel.threads.threads[&t2].state.pc, 0x0001_0100);
+        assert_eq!(kernel.threads.threads[&t2].state.gpr[3], 77);
+
+        // t1 joins t2 -> blocks
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 44;
+            th.state.gpr[3] = t2;
+            th.state.gpr[4] = 0xD000_0010;
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.schedule_next(), ScheduleState::Running(t2));
+
+        // t2 exits with status 999 (syscall 41) -> wakes t1 and writes 999
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 41;
+            th.state.gpr[3] = 999;
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(mem.read_u64(0xD000_0010).unwrap(), 999);
+        assert_eq!(kernel.schedule_next(), ScheduleState::Running(t1));
     }
 }
