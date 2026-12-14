@@ -7,14 +7,14 @@ use cellforge_memory::MemoryBus;
 
 use crate::{CELL_EACCES, CELL_EBADF, CELL_EFAULT, CELL_EINVAL, CELL_ENOENT, CELL_OK};
 
-// PS3 cellFs open flags
-pub const CELL_FS_O_RDONLY: u32 = 0x0000;
-pub const CELL_FS_O_WRONLY: u32 = 0x0001;
-pub const CELL_FS_O_RDWR: u32 = 0x0002;
-pub const CELL_FS_O_ACCMODE: u32 = 0x0003;
-pub const CELL_FS_O_CREAT: u32 = 0x0100;
-pub const CELL_FS_O_TRUNC: u32 = 0x0400;
-pub const CELL_FS_O_APPEND: u32 = 0x0800;
+// PS3 cellFs open flags (POSIX octal values)
+pub const CELL_FS_O_RDONLY: u32 = 0o0000;
+pub const CELL_FS_O_WRONLY: u32 = 0o0001;
+pub const CELL_FS_O_RDWR: u32 = 0o0002;
+pub const CELL_FS_O_ACCMODE: u32 = 0o0003;
+pub const CELL_FS_O_CREAT: u32 = 0o0100; // 0x0040
+pub const CELL_FS_O_TRUNC: u32 = 0o1000; // 0x0200
+pub const CELL_FS_O_APPEND: u32 = 0o2000; // 0x0400
 
 pub const CELL_FS_SEEK_SET: u32 = 0;
 pub const CELL_FS_SEEK_CUR: u32 = 1;
@@ -77,7 +77,7 @@ impl VfsMountTable {
                         }
                     }
                     other => {
-                        if other.contains(':') {
+                        if other.contains(':') || is_windows_reserved_device(other) {
                             return Err(CELL_EACCES);
                         }
                         rel_parts.push(other);
@@ -85,16 +85,38 @@ impl VfsMountTable {
                 }
             }
             let mut full = root.clone();
-            for part in rel_parts {
+            for part in &rel_parts {
                 full.push(part);
+            }
+            // Symlink/NTFS junction escape check against canonicalized host_root when root exists
+            if let Ok(canon_root) = std::fs::canonicalize(root) {
+                let mut probe = full.as_path();
+                while !probe.exists() {
+                    match probe.parent() {
+                        Some(p) => probe = p,
+                        None => break,
+                    }
+                }
+                if let Ok(canon_probe) = std::fs::canonicalize(probe) {
+                    if !canon_probe.starts_with(&canon_root) {
+                        return Err(CELL_EACCES);
+                    }
+                }
             }
             return Ok(full);
         }
         Err(CELL_ENOENT)
     }
 
+    pub fn has_fd(&self, fd: u32) -> bool {
+        self.fds.contains_key(&fd)
+    }
+
     pub fn open(&mut self, guest_path: &str, flags: u32) -> Result<u32, u64> {
         let host_path = self.resolve(guest_path)?;
+        if self.mounts.iter().any(|(_, root)| root == &host_path) {
+            return Err(CELL_EACCES);
+        }
         let acc = flags & CELL_FS_O_ACCMODE;
         let read = acc == CELL_FS_O_RDONLY || acc == CELL_FS_O_RDWR;
         let write = acc == CELL_FS_O_WRONLY || acc == CELL_FS_O_RDWR;
@@ -168,6 +190,37 @@ impl VfsMountTable {
     }
 }
 
+fn is_windows_reserved_device(component: &str) -> bool {
+    let trimmed = component.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn read_guest_cstring(mem: &MemoryBus, ptr: u64, max_len: usize) -> Result<String, u64> {
     let addr = u32::try_from(ptr).map_err(|_| CELL_EFAULT)?;
     if addr == 0 {
@@ -226,6 +279,11 @@ mod tests {
             vfs.resolve("/dev_hdd0/game/./save/../data.bin"),
             Ok(root.join("game").join("data.bin"))
         );
+        assert_eq!(vfs.resolve("/dev_hdd0/CON"), Err(CELL_EACCES));
+        assert_eq!(vfs.resolve("/dev_hdd0/nul.txt"), Err(CELL_EACCES));
+        assert_eq!(CELL_FS_O_CREAT, 0x0040);
+        assert_eq!(CELL_FS_O_TRUNC, 0x0200);
+        assert_eq!(CELL_FS_O_APPEND, 0x0400);
     }
 
     #[test]

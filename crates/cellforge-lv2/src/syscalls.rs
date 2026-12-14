@@ -77,10 +77,13 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         // sys_semaphore_destroy
         91 => {
             let sid = args[0] as u32;
-            let ret = if kernel.sync.semaphores.remove(&sid).is_some() {
-                CELL_OK
-            } else {
-                CELL_ESRCH
+            let ret = match kernel.sync.semaphores.get(&sid) {
+                None => CELL_ESRCH,
+                Some(sem) if !sem.waiters.is_empty() => CELL_EBUSY,
+                Some(_) => {
+                    kernel.sync.semaphores.remove(&sid);
+                    CELL_OK
+                }
             };
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
@@ -121,10 +124,14 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         // sys_mutex_destroy
         101 => {
             let mid = args[0] as u32;
-            let ret = if kernel.sync.mutexes.remove(&mid).is_some() {
-                CELL_OK
-            } else {
-                CELL_ESRCH
+            let has_cond = kernel.sync.conds.values().any(|c| c.mutex_id == mid);
+            let ret = match kernel.sync.mutexes.get(&mid) {
+                None => CELL_ESRCH,
+                Some(m) if m.owner.is_some() || !m.waiters.is_empty() || has_cond => CELL_EBUSY,
+                Some(_) => {
+                    kernel.sync.mutexes.remove(&mid);
+                    CELL_OK
+                }
             };
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
@@ -155,10 +162,13 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         // sys_cond_destroy
         106 => {
             let cid = args[0] as u32;
-            let ret = if kernel.sync.conds.remove(&cid).is_some() {
-                CELL_OK
-            } else {
-                CELL_ESRCH
+            let ret = match kernel.sync.conds.get(&cid) {
+                None => CELL_ESRCH,
+                Some(c) if !c.waiters.is_empty() => CELL_EBUSY,
+                Some(_) => {
+                    kernel.sync.conds.remove(&cid);
+                    CELL_OK
+                }
             };
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
@@ -290,20 +300,33 @@ fn sys_ppu_thread_create(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus
     let entry_pc = u64::from_be_bytes(opd[0..8].try_into().unwrap());
     let entry_toc = u64::from_be_bytes(opd[8..16].try_into().unwrap());
     let arg = args[2];
-    let raw_stack = args[4] as u32;
+    let Ok(raw_stack) = u32::try_from(args[4]) else {
+        return CELL_EINVAL;
+    };
     let stack_size = if raw_stack == 0 {
         PAGE_SIZE
     } else {
-        (raw_stack + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+        let Some(aligned) = raw_stack
+            .checked_add(PAGE_SIZE - 1)
+            .map(|v| v & !(PAGE_SIZE - 1))
+        else {
+            return CELL_EINVAL;
+        };
+        if aligned > 0x0400_0000 {
+            return CELL_EINVAL; // Cap single thread stack at 64 MiB
+        }
+        aligned
     };
-    let stack_addr = kernel.threads.alloc_stack_addr(stack_size);
+    let Some(stack_addr) = kernel.threads.alloc_stack_addr(stack_size) else {
+        return CELL_ENOMEM;
+    };
     if mem.map_region(stack_addr, stack_size).is_err() {
         return CELL_ENOMEM;
     }
 
     let new_tid = kernel
         .threads
-        .spawn(entry_pc, entry_toc, arg, stack_addr, stack_size);
+        .spawn_with_stack_ownership(entry_pc, entry_toc, arg, stack_addr, stack_size, true);
     if mem.write_u64(out_tid_addr, new_tid).is_err() {
         return CELL_EFAULT;
     }
@@ -311,12 +334,21 @@ fn sys_ppu_thread_create(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus
 }
 
 fn sys_ppu_thread_exit(kernel: &mut Lv2Kernel, tid: u64, status: u64, mem: &MemoryBus) {
-    let waiters = if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+    let (waiters, stack_to_free) = if let Some(t) = kernel.threads.threads.get_mut(&tid) {
         t.status = ThreadStatus::Exited(status);
-        std::mem::take(&mut t.join_waiters)
+        let stack = if t.owns_stack {
+            t.owns_stack = false;
+            Some((t.stack_addr, t.stack_size))
+        } else {
+            None
+        };
+        (std::mem::take(&mut t.join_waiters), stack)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
+    if let Some((addr, size)) = stack_to_free {
+        let _ = mem.unmap_region(addr, size);
+    }
     if kernel.threads.current == Some(tid) {
         kernel.threads.current = None;
     }
@@ -530,6 +562,20 @@ fn sys_cond_wait(kernel: &mut Lv2Kernel, tid: u64, cid: u32) {
         kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
         return;
     };
+    // Fully release the mutex (including recursive lock_count) and restore on wake
+    let saved_lock_count = {
+        let Some(mtx) = kernel.sync.mutexes.get_mut(&mid) else {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
+            return;
+        };
+        if mtx.owner != Some(tid) {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_EPERM;
+            return;
+        }
+        let saved = mtx.lock_count.max(1);
+        mtx.lock_count = 1;
+        saved
+    };
     if let Err(code) = release_mutex_internal(kernel, tid, mid) {
         kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = code;
         return;
@@ -538,6 +584,7 @@ fn sys_cond_wait(kernel: &mut Lv2Kernel, tid: u64, cid: u32) {
     kernel.threads.block_current(WaitReason::Cond {
         cond_id: cid,
         mutex_id: mid,
+        saved_lock_count,
     });
 }
 
@@ -558,17 +605,23 @@ fn sys_cond_signal(kernel: &mut Lv2Kernel, cid: u32, all: bool) -> u64 {
     };
 
     for waiter in woken {
+        let saved_count = match kernel.threads.threads.get(&waiter).map(|t| t.status) {
+            Some(ThreadStatus::Blocked(WaitReason::Cond {
+                saved_lock_count, ..
+            })) => saved_lock_count,
+            _ => 1,
+        };
         let acquired = if let Some(mtx) = kernel.sync.mutexes.get_mut(&mid) {
             if mtx.owner.is_none() {
                 mtx.owner = Some(waiter);
-                mtx.lock_count = 1;
+                mtx.lock_count = saved_count;
                 true
             } else {
                 mtx.waiters.push_back(waiter);
                 false
             }
         } else {
-            true
+            false
         };
 
         if acquired {
@@ -638,21 +691,21 @@ fn sys_semaphore_post(kernel: &mut Lv2Kernel, sid: u32, count: i32) -> u64 {
         let Some(sem) = kernel.sync.semaphores.get_mut(&sid) else {
             return CELL_ESRCH;
         };
-        let mut remaining = count;
-        while remaining > 0 {
+        let wake_count = (count as usize).min(sem.waiters.len());
+        let surplus = count - (wake_count as i32);
+        // Validate capacity BEFORE popping any waiters so CELL_EBUSY never loses waiters
+        let Some(new_count) = sem.count.checked_add(surplus) else {
+            return CELL_EBUSY;
+        };
+        if new_count > sem.max_count {
+            return CELL_EBUSY;
+        }
+        for _ in 0..wake_count {
             if let Some(waiter) = sem.waiters.pop_front() {
                 to_wake.push(waiter);
-                remaining -= 1;
-            } else {
-                break;
             }
         }
-        if remaining > 0 {
-            if sem.count.saturating_add(remaining) > sem.max_count {
-                return CELL_EBUSY;
-            }
-            sem.count += remaining;
-        }
+        sem.count = new_count;
     }
     for waiter in to_wake {
         if let Some(w) = kernel.threads.threads.get_mut(&waiter) {
@@ -851,22 +904,48 @@ fn sys_fs_read(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
     let Ok(nbytes) = u32::try_from(args[2]) else {
         return CELL_EINVAL;
     };
+    let out_addr = if args[3] != 0 {
+        let Ok(a) = u32::try_from(args[3]) else {
+            return CELL_EFAULT;
+        };
+        if !mem.is_mapped(a, 8) {
+            return CELL_EFAULT;
+        }
+        Some(a)
+    } else {
+        None
+    };
     if nbytes > 0 && !mem.is_mapped(buf_addr, nbytes) {
         return CELL_EFAULT;
     }
-    let mut tmp = vec![0u8; nbytes as usize];
-    let nread = match kernel.vfs.read(fd, &mut tmp) {
-        Ok(n) => n,
-        Err(code) => return code,
-    };
-    if nread > 0 && mem.write_bytes(buf_addr, &tmp[..nread]).is_err() {
-        return CELL_EFAULT;
+    if !kernel.vfs.has_fd(fd) {
+        return crate::CELL_EBADF;
     }
-    if args[3] != 0 {
-        let Ok(out_addr) = u32::try_from(args[3]) else {
-            return CELL_EFAULT;
+    let mut chunk = [0u8; 65536];
+    let mut total: u64 = 0;
+    let mut remaining = nbytes as usize;
+    let mut cursor = buf_addr;
+    while remaining > 0 {
+        let step = remaining.min(chunk.len());
+        let n = match kernel.vfs.read(fd, &mut chunk[..step]) {
+            Ok(n) => n,
+            Err(code) => return code,
         };
-        if mem.write_u64(out_addr, nread as u64).is_err() {
+        if n == 0 {
+            break;
+        }
+        if mem.write_bytes(cursor, &chunk[..n]).is_err() {
+            return CELL_EFAULT;
+        }
+        cursor = cursor.wrapping_add(n as u32);
+        total += n as u64;
+        remaining -= n;
+        if n < step {
+            break;
+        }
+    }
+    if let Some(a) = out_addr {
+        if mem.write_u64(a, total).is_err() {
             return CELL_EFAULT;
         }
     }
@@ -881,22 +960,45 @@ fn sys_fs_write(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 
     let Ok(nbytes) = u32::try_from(args[2]) else {
         return CELL_EINVAL;
     };
+    let out_addr = if args[3] != 0 {
+        let Ok(a) = u32::try_from(args[3]) else {
+            return CELL_EFAULT;
+        };
+        if !mem.is_mapped(a, 8) {
+            return CELL_EFAULT;
+        }
+        Some(a)
+    } else {
+        None
+    };
     if nbytes > 0 && !mem.is_mapped(buf_addr, nbytes) {
         return CELL_EFAULT;
     }
-    let mut tmp = vec![0u8; nbytes as usize];
-    if nbytes > 0 && mem.read_bytes(buf_addr, &mut tmp).is_err() {
-        return CELL_EFAULT;
+    if !kernel.vfs.has_fd(fd) {
+        return crate::CELL_EBADF;
     }
-    let nwritten = match kernel.vfs.write(fd, &tmp) {
-        Ok(n) => n,
-        Err(code) => return code,
-    };
-    if args[3] != 0 {
-        let Ok(out_addr) = u32::try_from(args[3]) else {
+    let mut chunk = [0u8; 65536];
+    let mut total: u64 = 0;
+    let mut remaining = nbytes as usize;
+    let mut cursor = buf_addr;
+    while remaining > 0 {
+        let step = remaining.min(chunk.len());
+        if mem.read_bytes(cursor, &mut chunk[..step]).is_err() {
             return CELL_EFAULT;
+        }
+        let n = match kernel.vfs.write(fd, &chunk[..step]) {
+            Ok(n) => n,
+            Err(code) => return code,
         };
-        if mem.write_u64(out_addr, nwritten as u64).is_err() {
+        cursor = cursor.wrapping_add(n as u32);
+        total += n as u64;
+        remaining -= n;
+        if n < step {
+            break;
+        }
+    }
+    if let Some(a) = out_addr {
+        if mem.write_u64(a, total).is_err() {
             return CELL_EFAULT;
         }
     }

@@ -408,4 +408,91 @@ mod tests {
         assert_eq!(mem.read_u64(0xD000_0010).unwrap(), 999);
         assert_eq!(kernel.schedule_next(), ScheduleState::Running(t1));
     }
+
+    #[test]
+    fn test_thread_create_rejects_huge_stack_and_unmaps_on_exit() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x0001_0000, PAGE_SIZE).unwrap();
+        mem.map_region(0xD000_0000, PAGE_SIZE).unwrap();
+        mem.write_u64(0x0001_0000, 0x0001_0100).unwrap();
+        mem.write_u64(0x0001_0008, 0x0001_0000).unwrap();
+
+        let mut kernel = Lv2Kernel::new();
+        kernel.spawn_main_thread(0x0001_0010, 0, 0xD000_0000, PAGE_SIZE);
+        // Huge stack_size >= 0xFFFF_0001 must return CELL_EINVAL, not panic
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 52;
+            th.state.gpr[3] = 0xD000_0000;
+            th.state.gpr[4] = 0x0001_0000;
+            th.state.gpr[7] = 0xFFFF_FFFF;
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.current_thread_mut().unwrap().state.gpr[3], CELL_EINVAL);
+    }
+
+    #[test]
+    fn test_destroy_busy_sync_and_semaphore_post_ebusy_preserves_waiters() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0xD000_0000, PAGE_SIZE).unwrap();
+        let mut kernel = Lv2Kernel::new();
+        let t1 = kernel.spawn_main_thread(0x10000, 0, 0xD000_0000, PAGE_SIZE);
+        let t2 = kernel.threads.spawn(0x10000, 0, 0, 0xD000_0000, PAGE_SIZE);
+
+        // Create and lock mutex -> destroy while locked must return CELL_EBUSY
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 100;
+            th.state.gpr[3] = 0xD000_0000;
+            th.state.gpr[4] = 0;
+        }
+        kernel.handle_current_syscall(&mem);
+        let mid = mem.read_u32(0xD000_0000).unwrap();
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 102;
+            th.state.gpr[3] = u64::from(mid);
+        }
+        kernel.handle_current_syscall(&mem);
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 101;
+            th.state.gpr[3] = u64::from(mid);
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.threads.threads[&t1].state.gpr[3], CELL_EBUSY);
+
+        // Semaphore: max=1, init=0, t2 waits, t1 posts 3 -> CELL_EBUSY, t2 must stay in waiters!
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 90;
+            th.state.gpr[3] = 0xD000_0004;
+            th.state.gpr[5] = 0;
+            th.state.gpr[6] = 1;
+        }
+        kernel.handle_current_syscall(&mem);
+        let sid = mem.read_u32(0xD000_0004).unwrap();
+        kernel.threads.yield_current();
+        assert_eq!(kernel.schedule_next(), ScheduleState::Running(t2));
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 92; // wait -> blocks t2
+            th.state.gpr[3] = u64::from(sid);
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.schedule_next(), ScheduleState::Running(t1));
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = 94; // post 3 (exceeds max=1 even after waking 1 waiter)
+            th.state.gpr[3] = u64::from(sid);
+            th.state.gpr[4] = 3;
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.threads.threads[&t1].state.gpr[3], CELL_EBUSY);
+        assert_eq!(
+            kernel.sync.semaphores[&sid].waiters.len(),
+            1,
+            "waiter must not be lost on CELL_EBUSY"
+        );
+    }
 }

@@ -527,7 +527,7 @@ impl PpuBackend for PpuInterpreter {
                     75 => {
                         let a = i64::from(state.gpr[ra] as i32);
                         let b = i64::from(state.gpr[rb] as i32);
-                        let res = ((a * b) >> 32) as u32 as u64;
+                        let res = ((a * b) >> 32) as u64;
                         state.gpr[rt] = res;
                         if rc {
                             update_cr0(state, res);
@@ -1124,5 +1124,23 @@ mod tests {
                 StepOutcome::Unimplemented(insn)
             );
         }
+    }
+
+    #[test]
+    fn test_mulhw_record_sets_cr0_lt_for_negative_product() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        // mulhw. r5, r3, r4 (op=31, xo=75, Rc=1)
+        let mulhw_dot = (31u32 << 26) | (5 << 21) | (3 << 16) | (4 << 11) | (75 << 1) | 1;
+        mem.write_u32(0x2000_0000, mulhw_dot).unwrap();
+        let mut state = PpuThreadState::new(1);
+        state.pc = 0x2000_0000;
+        state.gpr[3] = (-0x4000_0000i32) as u32 as u64;
+        state.gpr[4] = 8;
+        let mut interp = PpuInterpreter;
+        interp.step(&mut state, &mem).unwrap();
+        assert_eq!(state.gpr[5] as i32, -2);
+        assert!(state.cr_bit(0), "CR0[LT] must be set for negative mulhw.");
+        assert!(!state.cr_bit(1), "CR0[GT] must be clear for negative mulhw.");
     }
 }

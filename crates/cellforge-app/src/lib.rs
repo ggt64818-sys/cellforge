@@ -370,12 +370,12 @@ mod tests {
         code.extend_from_slice(&encode_li32(12, check_cb_addr));
         code.push(encode_mtctr(12));
         code.push(encode_bctrl());
-        // 2. Open "/dev_hdd0/hi.txt" with O_RDWR|O_CREAT|O_TRUNC (0x502)
+        // 2. Open "/dev_hdd0/hi.txt" with O_RDWR|O_CREAT|O_TRUNC (0x0242)
         let patch_path_idx = code.len();
         code.push(0);
         code.push(0);
         code.push(encode_addi(11, 0, 801)); // sys_fs_open
-        code.push(encode_addi(4, 0, 0x0502));
+        code.push(encode_addi(4, 0, 0x0242));
         code.push(encode_addi(5, 1, 0)); // out fd*
         code.push(0x4400_0002);
         // 3. Write "OK" (2 bytes) to fd

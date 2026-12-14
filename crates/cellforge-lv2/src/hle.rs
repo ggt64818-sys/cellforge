@@ -68,7 +68,7 @@ impl HleRegistry {
             ("cellFs", 0xECDC_F2AB, HleFunction::CellFsWrite),
             ("cellFs", 0x2CB5_1F0D, HleFunction::CellFsClose),
             ("cellFs", 0xA397_D042, HleFunction::CellFsLseek),
-            ("cellFs", 0x7DE6_DDEE, HleFunction::CellFsStat),
+            ("cellFs", 0x7DE6_DCED, HleFunction::CellFsStat),
             ("sysPrxForUser", 0xE6F2_C1E7, HleFunction::SysProcessExit),
             ("sysPrxForUser", 0xAFF0_80A4, HleFunction::SysPpuThreadExit),
         ];

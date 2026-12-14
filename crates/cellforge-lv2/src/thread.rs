@@ -6,7 +6,11 @@ use cellforge_ppu::PpuThreadState;
 pub enum WaitReason {
     Join(u64),
     Mutex(u32),
-    Cond { cond_id: u32, mutex_id: u32 },
+    Cond {
+        cond_id: u32,
+        mutex_id: u32,
+        saved_lock_count: u32,
+    },
     Semaphore(u32),
 }
 
@@ -31,6 +35,7 @@ pub struct Lv2Thread {
     pub status: ThreadStatus,
     pub stack_addr: u32,
     pub stack_size: u32,
+    pub owns_stack: bool,
     pub join_waiters: Vec<(u64, u32)>, // (waiter_tid, out_vptr_u64)
 }
 
@@ -59,10 +64,14 @@ impl ThreadManager {
         }
     }
 
-    pub fn alloc_stack_addr(&mut self, size: u32) -> u32 {
+    pub fn alloc_stack_addr(&mut self, size: u32) -> Option<u32> {
         let addr = self.next_stack_addr;
-        self.next_stack_addr = self.next_stack_addr.wrapping_add(size);
-        addr
+        let end = u64::from(addr).checked_add(u64::from(size))?;
+        if end > 0xFFFF_0000 {
+            return None;
+        }
+        self.next_stack_addr = end as u32;
+        Some(addr)
     }
 
     pub fn spawn(
@@ -73,11 +82,23 @@ impl ThreadManager {
         stack_addr: u32,
         stack_size: u32,
     ) -> u64 {
+        self.spawn_with_stack_ownership(entry_pc, entry_toc, arg, stack_addr, stack_size, false)
+    }
+
+    pub fn spawn_with_stack_ownership(
+        &mut self,
+        entry_pc: u64,
+        entry_toc: u64,
+        arg: u64,
+        stack_addr: u32,
+        stack_size: u32,
+        owns_stack: bool,
+    ) -> u64 {
         let tid = self.next_tid;
         self.next_tid += 1;
         let mut state = PpuThreadState::new(tid as u32);
         state.pc = entry_pc;
-        state.gpr[1] = u64::from(stack_addr + stack_size - 0x100);
+        state.gpr[1] = (u64::from(stack_addr) + u64::from(stack_size)).saturating_sub(0x100);
         state.gpr[2] = entry_toc;
         state.gpr[3] = arg;
 
@@ -87,6 +108,7 @@ impl ThreadManager {
             status: ThreadStatus::Ready,
             stack_addr,
             stack_size,
+            owns_stack,
             join_waiters: Vec::new(),
         };
         self.threads.insert(tid, thread);
