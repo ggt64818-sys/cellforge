@@ -33,6 +33,10 @@ struct Cli {
     #[arg(long, default_value_t = 1_000_000)]
     max_steps: u64,
 
+    /// Stop cleanly in headless mode after N RSX display flips
+    #[arg(long)]
+    max_flips: Option<u64>,
+
     /// Host directory mounted at /dev_hdd0
     #[arg(long)]
     hdd0: Option<PathBuf>,
@@ -82,6 +86,35 @@ fn main() -> ExitCode {
             Ok(()) => return ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("cellforge: GUI/Vulkan error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(target_flips) = cli.max_flips {
+        match cellforge_app::EmulatorSession::new(&elf_bytes, &cfg) {
+            Ok(mut session) => {
+                let mut flips = 0u64;
+                while flips < target_flips && session.steps < cfg.max_steps {
+                    if session.step_until_flip_or_budget(cfg.max_steps - session.steps).is_some() {
+                        flips += 1;
+                    } else if session.halted.is_some() {
+                        break;
+                    }
+                }
+                print!("{}", session.tty_output());
+                eprintln!(
+                    "[CELLFORGE] Completed {flips}/{target_flips} flips in {} steps",
+                    session.steps
+                );
+                return if flips >= target_flips {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            Err(err) => {
+                eprintln!("cellforge: ELF load error: {err}");
                 return ExitCode::FAILURE;
             }
         }

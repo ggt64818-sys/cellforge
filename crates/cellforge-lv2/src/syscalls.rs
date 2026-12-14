@@ -890,7 +890,7 @@ fn dispatch_hle(
                 width: args[3] as u32,
                 height: args[4] as u32,
             };
-            let ret = match kernel.rsx.set_display_buffer(args[0] as u32, buf) {
+            let ret = match kernel.rsx.set_display_buffer(u32::from(args[0] as u8), buf) {
                 Ok(()) => CELL_OK,
                 Err(_) => CELL_EINVAL,
             };
@@ -898,7 +898,7 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellGcmSetFlip => {
-            let ret = match kernel.rsx.flip(mem, args[0] as u32) {
+            let ret = match kernel.rsx.flip(mem, u32::from(args[0] as u8)) {
                 Ok(()) => CELL_OK,
                 Err(_) => CELL_EINVAL,
             };
@@ -924,7 +924,8 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellPadGetData => {
-            let ret = match kernel.input.write_cell_pad_data(args[0] as usize, mem, args[1]) {
+            let port = (args[0] as u32) as usize;
+            let ret = match kernel.input.write_cell_pad_data(port, mem, args[1]) {
                 Ok(()) => CELL_OK,
                 Err(code) => code,
             };
@@ -932,7 +933,7 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellPadGetInfo2 => {
-            let ret = hle_pad_get_info2(args[0], mem);
+            let ret = hle_pad_get_info2(kernel, args[0], mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
@@ -959,19 +960,25 @@ fn hle_gcm_get_config(out_ptr: u64, mem: &MemoryBus) -> u64 {
     CELL_OK
 }
 
-fn hle_pad_get_info2(out_ptr: u64, mem: &MemoryBus) -> u64 {
+fn hle_pad_get_info2(kernel: &Lv2Kernel, out_ptr: u64, mem: &MemoryBus) -> u64 {
     let Ok(addr) = u32::try_from(out_ptr) else {
         return CELL_EFAULT;
     };
-    if addr == 0 || !mem.is_mapped(addr, 16) {
+    if addr == 0 || !mem.is_mapped(addr, 124) {
         return CELL_EFAULT;
     }
-    // CellPadInfo2 header: max_connect=4, now_connect=1, system_info=0, port_status[0]=1
-    let mut buf = [0u8; 16];
+    // CellPadInfo2 (124 bytes BE): max_connect(u32), now_connect(u32), system_info(u32),
+    // port_status[7](u32), port_setting[7](u32), device_capability[7](u32), device_type[7](u32)
+    let mut buf = [0u8; 124];
     buf[0..4].copy_from_slice(&4u32.to_be_bytes());
-    buf[4..8].copy_from_slice(&1u32.to_be_bytes());
-    buf[8..12].copy_from_slice(&0u32.to_be_bytes());
-    buf[12..16].copy_from_slice(&1u32.to_be_bytes());
+    buf[4..8].copy_from_slice(&kernel.input.connected_count().to_be_bytes());
+    for port in 0..4 {
+        let st = kernel.input.get_state(port);
+        if st.connected {
+            let off = 12 + port * 4;
+            buf[off..off + 4].copy_from_slice(&1u32.to_be_bytes());
+        }
+    }
     if mem.write_bytes(addr, &buf).is_err() {
         return CELL_EFAULT;
     }

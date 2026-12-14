@@ -63,10 +63,16 @@ pub fn process_fifo(
         let mut method = cmd & 0x0003_FFFC;
 
         for _ in 0..count {
+            if get == put || executed >= max_cmds {
+                rsx.stats.fifo_commands += executed as u64;
+                return get;
+            }
             let Ok(arg) = mem.read_u32(get) else {
+                rsx.stats.fifo_commands += executed as u64;
                 return get;
             };
             get = get.wrapping_add(4);
+            executed += 1;
             execute_method(rsx, mem, method, arg);
             if !non_inc {
                 method = method.wrapping_add(4);
@@ -110,7 +116,17 @@ fn clear_surface_color(rsx: &RsxEngine, mem: &MemoryBus) {
     let w = rsx.surface_clip_w.min(1920);
     let h = rsx.surface_clip_h.min(1080);
     let pitch = rsx.surface_color_pitch;
-    if w == 0 || h == 0 || pitch < w.saturating_mul(4) {
+    let x_bytes = rsx.surface_clip_x.saturating_mul(4);
+    let w_bytes = w.saturating_mul(4);
+    if w == 0 || h == 0 || x_bytes.saturating_add(w_bytes) > pitch {
+        return;
+    }
+    let Some(end_vram_off) = u64::from(rsx.surface_color_offset).checked_add(
+        u64::from(rsx.surface_clip_y.saturating_add(h)).saturating_mul(u64::from(pitch)),
+    ) else {
+        return;
+    };
+    if end_vram_off > u64::from(crate::RSX_VRAM_APERTURE_SIZE) {
         return;
     }
     let Some(base) = RSX_VRAM_BASE.checked_add(rsx.surface_color_offset) else {

@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use cellforge_memory::MemoryBus;
 
 pub const CELL_EFAULT: u64 = 0x8001_000D;
+pub const CELL_PAD_ERROR_NO_DEVICE: u64 = 0x8012_1104;
+pub const CELL_PAD_ERROR_INVALID_PARAMETER: u64 = 0x8012_1107;
 
 pub mod buttons {
     // digital1 (button[2])
@@ -95,6 +97,24 @@ impl InputManager {
         self.ports.lock().unwrap()[port]
     }
 
+    pub fn connected_count(&self) -> u32 {
+        self.ports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.connected)
+            .count() as u32
+    }
+
+    pub fn clear_all_buttons(&self, port: usize) {
+        if port >= 4 {
+            return;
+        }
+        let mut guard = self.ports.lock().unwrap();
+        guard[port].digital1 = 0;
+        guard[port].digital2 = 0;
+    }
+
     /// Serializes PS3 Big-Endian `CellPadData`: `len: i32` (4 bytes) + `button: [u16; 64]` (128 bytes).
     pub fn write_cell_pad_data(
         &self,
@@ -102,20 +122,24 @@ impl InputManager {
         mem: &MemoryBus,
         out_ptr: u64,
     ) -> Result<(), u64> {
+        if port >= 4 {
+            return Err(CELL_PAD_ERROR_INVALID_PARAMETER);
+        }
         let addr = u32::try_from(out_ptr).map_err(|_| CELL_EFAULT)?;
         if addr == 0 || !mem.is_mapped(addr, 132) {
             return Err(CELL_EFAULT);
         }
         let st = self.get_state(port);
+        if !st.connected {
+            return Err(CELL_PAD_ERROR_NO_DEVICE);
+        }
         let mut buf = [0u8; 132];
-        let len: i32 = if st.connected { 8 } else { 0 };
+        let len: i32 = 8;
         buf[0..4].copy_from_slice(&len.to_be_bytes());
-        if st.connected {
-            let words: [u16; 8] = [0, 0, st.digital1, st.digital2, st.rx, st.ry, st.lx, st.ly];
-            for (i, w) in words.iter().enumerate() {
-                let off = 4 + i * 2;
-                buf[off..off + 2].copy_from_slice(&w.to_be_bytes());
-            }
+        let words: [u16; 8] = [0, 0, st.digital1, st.digital2, st.rx, st.ry, st.lx, st.ly];
+        for (i, w) in words.iter().enumerate() {
+            let off = 4 + i * 2;
+            buf[off..off + 2].copy_from_slice(&w.to_be_bytes());
         }
         mem.write_bytes(addr, &buf).map_err(|_| CELL_EFAULT)
     }
@@ -146,10 +170,18 @@ mod tests {
         ); // button[3]
         assert_eq!(mem.read_u16(0x2000_0100 + 4 + 8).unwrap(), 0x80); // rx center
 
-        // Unmapped output pointer returns CELL_EFAULT
+        // Unmapped output pointer returns CELL_EFAULT; invalid/disconnected ports return PS3 error codes
         assert_eq!(
             input.write_cell_pad_data(0, &mem, 0x5000_0000),
             Err(CELL_EFAULT)
+        );
+        assert_eq!(
+            input.write_cell_pad_data(9, &mem, 0x2000_0100),
+            Err(CELL_PAD_ERROR_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            input.write_cell_pad_data(1, &mem, 0x2000_0100),
+            Err(CELL_PAD_ERROR_NO_DEVICE)
         );
     }
 }

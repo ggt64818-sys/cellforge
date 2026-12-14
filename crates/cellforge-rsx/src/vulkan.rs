@@ -97,7 +97,7 @@ pub struct VulkanRenderer {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
+    render_finished: Vec<vk::Semaphore>,
     in_flight: vk::Fence,
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -216,7 +216,11 @@ impl VulkanRenderer {
             let command_buffer = device.allocate_command_buffers(&alloc_info)?[0];
 
             let image_available = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-            let render_finished = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+            let mut render_finished = Vec::with_capacity(swapchain_views.len());
+            for _ in 0..swapchain_views.len() {
+                render_finished
+                    .push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+            }
             let in_flight = device.create_fence(
                 &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
                 None,
@@ -320,13 +324,13 @@ impl VulkanRenderer {
             return Ok(());
         }
         unsafe {
+            let caps = self
+                .surface_loader
+                .get_physical_device_surface_capabilities(self.physical_device, self.surface)?;
+            if caps.current_extent.width == 0 || caps.current_extent.height == 0 {
+                return Ok(());
+            }
             self.device.device_wait_idle()?;
-            for fb in self.framebuffers.drain(..) {
-                self.device.destroy_framebuffer(fb, None);
-            }
-            for view in self.swapchain_views.drain(..) {
-                self.device.destroy_image_view(view, None);
-            }
             let old = self.swapchain;
             let (sc, fmt, ext, views) = Self::create_swapchain_objects(
                 &self.surface_loader,
@@ -338,17 +342,33 @@ impl VulkanRenderer {
                 height,
                 old,
             )?;
+            let new_fbs = Self::create_framebuffers(&self.device, self.render_pass, &views, ext)?;
+            let mut new_sems = Vec::with_capacity(views.len());
+            for _ in 0..views.len() {
+                new_sems.push(
+                    self.device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?,
+                );
+            }
+
+            // Only destroy old resources after all new objects succeed
+            for fb in self.framebuffers.drain(..) {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for view in self.swapchain_views.drain(..) {
+                self.device.destroy_image_view(view, None);
+            }
+            for sem in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(sem, None);
+            }
             self.swapchain_loader.destroy_swapchain(old, None);
+
             self.swapchain = sc;
             self.swapchain_format = fmt;
             self.swapchain_extent = ext;
             self.swapchain_views = views;
-            self.framebuffers = Self::create_framebuffers(
-                &self.device,
-                self.render_pass,
-                &self.swapchain_views,
-                self.swapchain_extent,
-            )?;
+            self.framebuffers = new_fbs;
+            self.render_finished = new_sems;
         }
         Ok(())
     }
@@ -376,11 +396,13 @@ impl VulkanRenderer {
             );
             let image_index = match acquire {
                 Ok((idx, _)) => idx,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(()),
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    let _ = self.resize(self.swapchain_extent.width, self.swapchain_extent.height);
+                    return Ok(());
+                }
                 Err(e) => return Err(VulkanError::Vk(e)),
             };
 
-            self.device.reset_fences(&[self.in_flight])?;
             self.device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())?;
 
@@ -572,13 +594,15 @@ impl VulkanRenderer {
 
             let wait_sems = [self.image_available];
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let sig_sems = [self.render_finished];
+            let sig_sems = [self.render_finished[image_index as usize]];
             let cmd_bufs = [self.command_buffer];
             let submit_info = vk::SubmitInfo::default()
                 .wait_semaphores(&wait_sems)
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(&cmd_bufs)
                 .signal_semaphores(&sig_sems);
+            // Reset fence immediately before submit so earlier errors never deadlock future frames
+            self.device.reset_fences(&[self.in_flight])?;
             self.device
                 .queue_submit(self.queue, &[submit_info], self.in_flight)?;
 
@@ -588,7 +612,7 @@ impl VulkanRenderer {
                 .wait_semaphores(&sig_sems)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            let _ = self.swapchain_loader.queue_present(self.queue, &present_info);
+            let present_res = self.swapchain_loader.queue_present(self.queue, &present_info);
 
             // Wait before freeing temporary frame egui buffers
             if let Some((vb, vbm, ib, ibm)) = egui_buffers {
@@ -597,6 +621,13 @@ impl VulkanRenderer {
                 self.device.free_memory(vbm, None);
                 self.device.destroy_buffer(ib, None);
                 self.device.free_memory(ibm, None);
+            }
+
+            if matches!(
+                present_res,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Ok(true)
+            ) {
+                let _ = self.resize(self.swapchain_extent.width, self.swapchain_extent.height);
             }
         }
         Ok(())
@@ -615,7 +646,7 @@ impl VulkanRenderer {
             self.rsx_texture = Some(tex);
         }
         let img = self.rsx_texture.as_ref().unwrap().image;
-        self.upload_rgba_to_image(img, 0, 0, frame.width, frame.height, &frame.rgba)
+        self.upload_rgba_to_image(img, 0, 0, frame.width, frame.height, &frame.rgba, false)
     }
 
     unsafe fn apply_egui_textures_delta(
@@ -633,17 +664,24 @@ impl VulkanRenderer {
                     (f.width() as u32, f.height() as u32, bytes)
                 }
             };
+            if w == 0 || h == 0 {
+                continue;
+            }
             if let Some([x, y]) = img_delta.pos {
+                let (ux, uy) = (x as u32, y as u32);
                 if let Some(tex) = self.egui_textures.get(id) {
-                    let img = tex.image;
-                    self.upload_rgba_to_image(img, x as u32, y as u32, w, h, &rgba)?;
+                    if ux.saturating_add(w) <= tex.width && uy.saturating_add(h) <= tex.height {
+                        let img = tex.image;
+                        // Preserve existing atlas pixels by transitioning from SHADER_READ_ONLY_OPTIMAL
+                        self.upload_rgba_to_image(img, ux, uy, w, h, &rgba, true)?;
+                    }
                 }
             } else {
                 if let Some(old) = self.egui_textures.remove(id) {
                     self.destroy_texture(old);
                 }
                 let tex = self.create_texture(w, h)?;
-                self.upload_rgba_to_image(tex.image, 0, 0, w, h, &rgba)?;
+                self.upload_rgba_to_image(tex.image, 0, 0, w, h, &rgba, false)?;
                 self.egui_textures.insert(*id, tex);
             }
         }
@@ -733,6 +771,7 @@ impl VulkanRenderer {
         self.device.free_memory(tex.memory, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn upload_rgba_to_image(
         &self,
         image: vk::Image,
@@ -741,7 +780,11 @@ impl VulkanRenderer {
         w: u32,
         h: u32,
         rgba: &[u8],
+        preserve_existing: bool,
     ) -> Result<(), VulkanError> {
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         let (staging, staging_mem) = Self::create_host_buffer(
             &self.instance,
             self.physical_device,
@@ -766,15 +809,29 @@ impl VulkanRenderer {
             base_array_layer: 0,
             layer_count: 1,
         };
+        let (old_layout, src_stage, src_access) = if preserve_existing {
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ,
+            )
+        } else {
+            (
+                vk::ImageLayout::UNDEFINED,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+            )
+        };
         let to_dst = vk::ImageMemoryBarrier::default()
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            .old_layout(old_layout)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .image(image)
             .subresource_range(range)
+            .src_access_mask(src_access)
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
         self.device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            src_stage,
             vk::PipelineStageFlags::TRANSFER,
             vk::DependencyFlags::empty(),
             &[],
@@ -976,9 +1033,16 @@ impl VulkanRenderer {
         let subpass = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&color_ref)];
+        let dep = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
         let rp_info = vk::RenderPassCreateInfo::default()
             .attachments(&color_att)
-            .subpasses(&subpass);
+            .subpasses(&subpass)
+            .dependencies(&dep);
         Ok(device.create_render_pass(&rp_info, None)?)
     }
 
@@ -1211,7 +1275,9 @@ impl Drop for VulkanRenderer {
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device.destroy_fence(self.in_flight, None);
-            self.device.destroy_semaphore(self.render_finished, None);
+            for sem in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(sem, None);
+            }
             self.device.destroy_semaphore(self.image_available, None);
             self.device.destroy_command_pool(self.command_pool, None);
             for fb in self.framebuffers.drain(..) {

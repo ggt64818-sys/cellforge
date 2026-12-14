@@ -6,8 +6,8 @@ use cellforge_memory::{MemoryBus, MemoryError};
 use thiserror::Error;
 
 pub const RSX_VRAM_BASE: u32 = 0xC000_0000;
+pub const RSX_VRAM_APERTURE_SIZE: u32 = 256 * 1024 * 1024; // 256 MiB RSX VRAM aperture (0xC000_0000..0xD000_0000)
 pub const RSX_VRAM_INITIAL_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB committed for 2D / early 3D
-pub const RSX_CTRL_BASE: u32 = 0xC000_0000;
 
 #[derive(Debug, Error)]
 pub enum RsxError {
@@ -124,12 +124,11 @@ impl RsxEngine {
         }
 
         let total_bytes = u64::from(buf.pitch).saturating_mul(u64::from(buf.height));
-        let start_addr = u64::from(RSX_VRAM_BASE).saturating_add(u64::from(buf.offset));
-        if total_bytes > u64::from(u32::MAX) || start_addr.saturating_add(total_bytes) > (1u64 << 32)
-        {
+        let end_vram_off = u64::from(buf.offset).saturating_add(total_bytes);
+        if end_vram_off > u64::from(RSX_VRAM_APERTURE_SIZE) {
             return Err(RsxError::OutOfBounds);
         }
-        let start_u32 = start_addr as u32;
+        let start_u32 = RSX_VRAM_BASE + buf.offset;
         if !mem.is_mapped(start_u32, total_bytes as u32) {
             return Err(RsxError::OutOfBounds);
         }
@@ -245,6 +244,20 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(rsx.flip(&mem, 0), Err(RsxError::OutOfBounds)));
+        // Offset reaching into PPU stack (0xD000_0000) must also be rejected even if mapped!
+        mem.map_region(0xD000_0000, cellforge_memory::PAGE_SIZE)
+            .unwrap();
+        rsx.set_display_buffer(
+            1,
+            DisplayBuffer {
+                offset: 0x1000_0000,
+                pitch: 64 * 4,
+                width: 64,
+                height: 16,
+            },
+        )
+        .unwrap();
+        assert!(matches!(rsx.flip(&mem, 1), Err(RsxError::OutOfBounds)));
     }
 
     #[test]

@@ -119,9 +119,17 @@ impl ApplicationHandler for AppWindow {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.session.input().clear_all_buttons(0);
+            }
             WindowEvent::Resized(new_size) => {
-                if let Some(r) = &mut self.renderer {
-                    let _ = r.resize(new_size.width, new_size.height);
+                if new_size.width == 0 || new_size.height == 0 {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Poll);
+                    if let Some(r) = &mut self.renderer {
+                        let _ = r.resize(new_size.width, new_size.height);
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -176,6 +184,11 @@ impl ApplicationHandler for AppWindow {
                 let rsx_stats = self.session.rsx_stats();
                 let pad = self.session.input().get_state(0);
                 let ppu_snap = self.session.current_ppu_state().cloned();
+                let halted_str = self
+                    .session
+                    .halted
+                    .as_ref()
+                    .map(|h| format!("HALTED: {h:?}"));
                 let gpu_name = self
                     .renderer
                     .as_ref()
@@ -204,6 +217,9 @@ impl ApplicationHandler for AppWindow {
                                 "Pad0: d1=0x{:04X} d2=0x{:04X}",
                                 pad.digital1, pad.digital2
                             ));
+                            if let Some(h) = &halted_str {
+                                ui.colored_label(egui::Color32::LIGHT_RED, h);
+                            }
                             ui.separator();
                             if let Some(st) = &ppu_snap {
                                 ui.monospace(format!(
