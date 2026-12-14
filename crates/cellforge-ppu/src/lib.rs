@@ -1,3 +1,4 @@
+pub mod fpu;
 pub mod interpreter;
 pub mod state;
 
