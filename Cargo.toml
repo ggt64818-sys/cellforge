@@ -4,6 +4,7 @@ members = [
     "crates/cellforge-memory",
     "crates/cellforge-ppu",
     "crates/cellforge-loader",
+    "crates/cellforge-lv2",
 ]
 
 [workspace.package]

@@ -1,0 +1,8 @@
+[package]
+name = "cellforge-lv2"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cellforge-memory = { path = "../cellforge-memory" }
+cellforge-ppu = { path = "../cellforge-ppu" }

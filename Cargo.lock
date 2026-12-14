@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cellforge-lv2"
+version = "0.1.0"
+dependencies = [
+ "cellforge-memory",
+ "cellforge-ppu",
+]
+
+[[package]]
 name = "cellforge-memory"
 version = "0.1.0"
 dependencies = [
