@@ -4,6 +4,8 @@ members = [
     "crates/cellforge-memory",
     "crates/cellforge-ppu",
     "crates/cellforge-loader",
+    "crates/cellforge-input",
+    "crates/cellforge-rsx",
     "crates/cellforge-lv2",
     "crates/cellforge-app",
 ]
@@ -18,3 +20,8 @@ authors = ["CellForge"]
 thiserror = "2"
 windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_Foundation"] }
 clap = { version = "4", features = ["derive"] }
+ash = "0.38"
+ash-window = "0.13"
+raw-window-handle = "0.6"
+winit = "0.30"
+egui = "0.29"

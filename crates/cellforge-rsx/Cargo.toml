@@ -1,0 +1,12 @@
+[package]
+name = "cellforge-rsx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cellforge-memory = { path = "../cellforge-memory" }
+thiserror.workspace = true
+ash.workspace = true
+ash-window.workspace = true
+raw-window-handle.workspace = true
+egui.workspace = true

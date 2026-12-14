@@ -16,6 +16,17 @@ pub enum HleFunction {
     CellFsStat = 6,
     SysProcessExit = 7,
     SysPpuThreadExit = 8,
+    CellGcmInit = 9,
+    CellGcmGetConfiguration = 10,
+    CellGcmSetDisplayBuffer = 11,
+    CellGcmSetFlip = 12,
+    CellGcmGetFlipStatus = 13,
+    CellGcmResetFlipStatus = 14,
+    CellGcmSetWaitFlip = 15,
+    CellPadInit = 16,
+    CellPadEnd = 17,
+    CellPadGetData = 18,
+    CellPadGetInfo2 = 19,
 }
 
 impl HleFunction {
@@ -33,6 +44,17 @@ impl HleFunction {
             6 => Some(Self::CellFsStat),
             7 => Some(Self::SysProcessExit),
             8 => Some(Self::SysPpuThreadExit),
+            9 => Some(Self::CellGcmInit),
+            10 => Some(Self::CellGcmGetConfiguration),
+            11 => Some(Self::CellGcmSetDisplayBuffer),
+            12 => Some(Self::CellGcmSetFlip),
+            13 => Some(Self::CellGcmGetFlipStatus),
+            14 => Some(Self::CellGcmResetFlipStatus),
+            15 => Some(Self::CellGcmSetWaitFlip),
+            16 => Some(Self::CellPadInit),
+            17 => Some(Self::CellPadEnd),
+            18 => Some(Self::CellPadGetData),
+            19 => Some(Self::CellPadGetInfo2),
             _ => None,
         }
     }
@@ -71,6 +93,17 @@ impl HleRegistry {
             ("cellFs", 0x7DE6_DCED, HleFunction::CellFsStat),
             ("sysPrxForUser", 0xE6F2_C1E7, HleFunction::SysProcessExit),
             ("sysPrxForUser", 0xAFF0_80A4, HleFunction::SysPpuThreadExit),
+            ("cellGcmSys", 0x15BA_E46B, HleFunction::CellGcmInit),
+            ("cellGcmSys", 0xE315_A0B2, HleFunction::CellGcmGetConfiguration),
+            ("cellGcmSys", 0xA53D_12AE, HleFunction::CellGcmSetDisplayBuffer),
+            ("cellGcmSys", 0xDC09_357E, HleFunction::CellGcmSetFlip),
+            ("cellGcmSys", 0x72A5_77CE, HleFunction::CellGcmGetFlipStatus),
+            ("cellGcmSys", 0xB2E7_61D4, HleFunction::CellGcmResetFlipStatus),
+            ("cellGcmSys", 0x983F_B9AA, HleFunction::CellGcmSetWaitFlip),
+            ("sys_io", 0x1CF9_8800, HleFunction::CellPadInit),
+            ("sys_io", 0x4D9B_75D5, HleFunction::CellPadEnd),
+            ("sys_io", 0x8B72_CDA1, HleFunction::CellPadGetData),
+            ("sys_io", 0xA703_A51D, HleFunction::CellPadGetInfo2),
         ];
         for &(module, nid, func) in defaults {
             self.install_stub(mem, module, nid, func)?;

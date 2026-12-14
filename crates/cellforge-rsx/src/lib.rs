@@ -1,0 +1,274 @@
+pub mod fifo;
+pub mod spirv;
+pub mod vulkan;
+
+use cellforge_memory::{MemoryBus, MemoryError};
+use thiserror::Error;
+
+pub const RSX_VRAM_BASE: u32 = 0xC000_0000;
+pub const RSX_VRAM_APERTURE_SIZE: u32 = 256 * 1024 * 1024; // 256 MiB RSX VRAM aperture (0xC000_0000..0xD000_0000)
+pub const RSX_VRAM_INITIAL_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB committed for 2D / early 3D
+
+#[derive(Debug, Error)]
+pub enum RsxError {
+    #[error("invalid display buffer id {0}")]
+    InvalidBufferId(u32),
+    #[error("display buffer {0} not configured")]
+    BufferNotConfigured(u32),
+    #[error("display buffer out of mapped VRAM bounds")]
+    OutOfBounds,
+    #[error("memory error: {0}")]
+    Memory(#[from] MemoryError),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DisplayBuffer {
+    pub offset: u32,
+    pub pitch: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresentedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub flip_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RsxStats {
+    pub flip_count: u64,
+    pub fifo_commands: u64,
+}
+
+pub struct RsxEngine {
+    pub vram_initialized: bool,
+    pub display_buffers: [Option<DisplayBuffer>; 8],
+    pub flip_status: u32,
+    pub latest_frame: Option<PresentedFrame>,
+    pub stats: RsxStats,
+    pub surface_clip_x: u32,
+    pub surface_clip_y: u32,
+    pub surface_clip_w: u32,
+    pub surface_clip_h: u32,
+    pub surface_color_offset: u32,
+    pub surface_color_pitch: u32,
+    pub clear_color_argb: u32,
+}
+
+impl Default for RsxEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RsxEngine {
+    pub fn new() -> Self {
+        Self {
+            vram_initialized: false,
+            display_buffers: [None; 8],
+            flip_status: 0,
+            latest_frame: None,
+            stats: RsxStats::default(),
+            surface_clip_x: 0,
+            surface_clip_y: 0,
+            surface_clip_w: 0,
+            surface_clip_h: 0,
+            surface_color_offset: 0,
+            surface_color_pitch: 0,
+            clear_color_argb: 0xFF00_0000,
+        }
+    }
+
+    pub fn init_vram(&mut self, mem: &MemoryBus) -> Result<(), RsxError> {
+        if !self.vram_initialized {
+            if !mem.is_mapped(RSX_VRAM_BASE, RSX_VRAM_INITIAL_SIZE) {
+                mem.map_region(RSX_VRAM_BASE, RSX_VRAM_INITIAL_SIZE)?;
+            }
+            self.vram_initialized = true;
+        }
+        Ok(())
+    }
+
+    pub fn set_display_buffer(&mut self, id: u32, buf: DisplayBuffer) -> Result<(), RsxError> {
+        let slot = self
+            .display_buffers
+            .get_mut(id as usize)
+            .ok_or(RsxError::InvalidBufferId(id))?;
+        *slot = Some(buf);
+        Ok(())
+    }
+
+    pub fn process_fifo(&mut self, mem: &MemoryBus, get: u32, put: u32, max_cmds: usize) -> u32 {
+        fifo::process_fifo(self, mem, get, put, max_cmds)
+    }
+
+    /// Reads the selected PS3 ARGB8 display buffer from RSX VRAM and converts it to RGBA8 for Vulkan.
+    pub fn flip(&mut self, mem: &MemoryBus, buffer_id: u32) -> Result<(), RsxError> {
+        let buf = self
+            .display_buffers
+            .get(buffer_id as usize)
+            .copied()
+            .flatten()
+            .ok_or(RsxError::BufferNotConfigured(buffer_id))?;
+
+        if buf.width == 0
+            || buf.height == 0
+            || buf.width > 3840
+            || buf.height > 2160
+            || buf.pitch < buf.width.saturating_mul(4)
+        {
+            return Err(RsxError::OutOfBounds);
+        }
+
+        let total_bytes = u64::from(buf.pitch).saturating_mul(u64::from(buf.height));
+        let end_vram_off = u64::from(buf.offset).saturating_add(total_bytes);
+        if end_vram_off > u64::from(RSX_VRAM_APERTURE_SIZE) {
+            return Err(RsxError::OutOfBounds);
+        }
+        let start_u32 = RSX_VRAM_BASE + buf.offset;
+        if !mem.is_mapped(start_u32, total_bytes as u32) {
+            return Err(RsxError::OutOfBounds);
+        }
+
+        let mut rgba = vec![0u8; (buf.width as usize) * (buf.height as usize) * 4];
+        let mut row_buf = vec![0u8; (buf.width as usize) * 4];
+        for y in 0..buf.height {
+            let row_addr = start_u32 + y * buf.pitch;
+            mem.read_bytes(row_addr, &mut row_buf)?;
+            let dst_row = &mut rgba[(y as usize) * (buf.width as usize) * 4
+                ..((y + 1) as usize) * (buf.width as usize) * 4];
+            // PS3 GCM ARGB8 (Big-Endian bytes: [A, R, G, B]) -> Vulkan RGBA8 ([R, G, B, A])
+            for (src_px, dst_px) in row_buf.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                dst_px[0] = src_px[1]; // R
+                dst_px[1] = src_px[2]; // G
+                dst_px[2] = src_px[3]; // B
+                dst_px[3] = 0xFF;      // Opaque display scanout
+            }
+        }
+
+        self.stats.flip_count += 1;
+        self.flip_status = 0;
+        self.latest_frame = Some(PresentedFrame {
+            width: buf.width,
+            height: buf.height,
+            rgba,
+            flip_count: self.stats.flip_count,
+        });
+        Ok(())
+    }
+
+    pub fn take_latest_frame(&mut self) -> Option<PresentedFrame> {
+        self.latest_frame.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rsx_fifo_clear_and_flip_rgba_conversion() {
+        let mem = MemoryBus::new().unwrap();
+        let mut rsx = RsxEngine::new();
+        rsx.init_vram(&mem).unwrap();
+
+        let fb_off: u32 = 0x0010_0000;
+        rsx.set_display_buffer(
+            0,
+            DisplayBuffer {
+                offset: fb_off,
+                pitch: 64 * 4,
+                width: 64,
+                height: 32,
+            },
+        )
+        .unwrap();
+
+        // Build NV40 FIFO at 0xC001_0000: set surface offset, pitch, clip, clear color (0xFF112233), clear!
+        let fifo_base = RSX_VRAM_BASE + 0x0001_0000;
+        let cmds: [u32; 12] = [
+            (1 << 18) | fifo::NV4097_SET_SURFACE_COLOR_AOFFSET,
+            fb_off,
+            (1 << 18) | fifo::NV4097_SET_SURFACE_COLOR_APITCH,
+            64 * 4,
+            (1 << 18) | fifo::NV4097_SET_SURFACE_CLIP_HORIZONTAL,
+            64 << 16,
+            (1 << 18) | fifo::NV4097_SET_SURFACE_CLIP_VERTICAL,
+            32 << 16,
+            (1 << 18) | fifo::NV4097_SET_COLOR_CLEAR_VALUE,
+            0xFF11_2233,
+            (1 << 18) | fifo::NV4097_CLEAR_SURFACE,
+            0xF0,
+        ];
+        for (i, w) in cmds.iter().enumerate() {
+            mem.write_u32(fifo_base + (i as u32) * 4, *w).unwrap();
+        }
+        let end_get = rsx.process_fifo(&mem, fifo_base, fifo_base + (cmds.len() as u32) * 4, 100);
+        assert_eq!(end_get, fifo_base + (cmds.len() as u32) * 4);
+
+        rsx.flip(&mem, 0).unwrap();
+        let frame = rsx.take_latest_frame().unwrap();
+        assert_eq!(frame.width, 64);
+        assert_eq!(frame.height, 32);
+        assert_eq!(&frame.rgba[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+    }
+
+    #[test]
+    fn test_rsx_fifo_handles_out_of_bounds_and_loop_guard() {
+        let mem = MemoryBus::new().unwrap();
+        let mut rsx = RsxEngine::new();
+        rsx.init_vram(&mem).unwrap();
+        // Self-jump FIFO packet at 0xC001_0000 -> must terminate at max_cmds
+        let fifo_base = RSX_VRAM_BASE + 0x0001_0000;
+        mem.write_u32(fifo_base, 0x2000_0000 | 0x0001_0000).unwrap();
+        rsx.process_fifo(&mem, fifo_base, fifo_base + 4, 32);
+        assert_eq!(rsx.stats.fifo_commands, 32);
+    }
+
+    #[test]
+    fn test_rsx_flip_rejects_out_of_bounds_display_buffer() {
+        let mem = MemoryBus::new().unwrap();
+        let mut rsx = RsxEngine::new();
+        rsx.init_vram(&mem).unwrap();
+        rsx.set_display_buffer(
+            0,
+            DisplayBuffer {
+                offset: 0x0800_0000, // unmapped (only 16 MiB mapped)
+                pitch: 1280 * 4,
+                width: 1280,
+                height: 720,
+            },
+        )
+        .unwrap();
+        assert!(matches!(rsx.flip(&mem, 0), Err(RsxError::OutOfBounds)));
+        // Offset reaching into PPU stack (0xD000_0000) must also be rejected even if mapped!
+        mem.map_region(0xD000_0000, cellforge_memory::PAGE_SIZE)
+            .unwrap();
+        rsx.set_display_buffer(
+            1,
+            DisplayBuffer {
+                offset: 0x1000_0000,
+                pitch: 64 * 4,
+                width: 64,
+                height: 16,
+            },
+        )
+        .unwrap();
+        assert!(matches!(rsx.flip(&mem, 1), Err(RsxError::OutOfBounds)));
+    }
+
+    #[test]
+    fn test_spirv_modules_have_valid_headers_and_structure() {
+        for spv in [
+            spirv::build_blit_vert_spv(),
+            spirv::build_blit_frag_spv(),
+            spirv::build_egui_vert_spv(),
+            spirv::build_egui_frag_spv(),
+        ] {
+            spirv::validate_spv_structure(&spv).unwrap();
+        }
+    }
+}

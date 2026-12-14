@@ -6,8 +6,10 @@ pub mod vfs;
 
 use std::collections::HashMap;
 
+use cellforge_input::InputManager;
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE};
 use cellforge_ppu::PpuThreadState;
+use cellforge_rsx::RsxEngine;
 pub use hle::{HleFunction, HleRegistry, HLE_STUB_PAGE, HLE_SYSCALL_BASE};
 pub use sync::SyncTable;
 pub use thread::{Lv2Thread, ScheduleState, ThreadManager, ThreadStatus, WaitReason};
@@ -41,6 +43,8 @@ pub struct Lv2Kernel {
     pub sync: SyncTable,
     pub vfs: VfsMountTable,
     pub hle: HleRegistry,
+    pub rsx: RsxEngine,
+    pub input: InputManager,
 }
 
 impl Default for Lv2Kernel {
@@ -60,6 +64,8 @@ impl Lv2Kernel {
             sync: SyncTable::new(),
             vfs: VfsMountTable::new(),
             hle: HleRegistry::new(),
+            rsx: RsxEngine::new(),
+            input: InputManager::new(),
         }
     }
 
@@ -493,6 +499,39 @@ mod tests {
             kernel.sync.semaphores[&sid].waiters.len(),
             1,
             "waiter must not be lost on CELL_EBUSY"
+        );
+    }
+
+    #[test]
+    fn test_gcm_and_pad_hle_stubs_work() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0xD000_0000, PAGE_SIZE).unwrap();
+        let mut kernel = Lv2Kernel::new();
+        kernel.hle.install_default_stubs(&mem).unwrap();
+        kernel.spawn_main_thread(0x10000, 0, 0xD000_0000, PAGE_SIZE);
+
+        // Call CellGcmInit
+        kernel.current_thread_mut().unwrap().state.gpr[11] =
+            HLE_SYSCALL_BASE + HleFunction::CellGcmInit as u64;
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.current_thread_mut().unwrap().state.gpr[3], CELL_OK);
+        assert!(kernel.rsx.vram_initialized);
+
+        // Call CellPadGetData with DPAD_RIGHT pressed
+        kernel
+            .input
+            .set_button(0, false, cellforge_input::buttons::CELL_PAD_CTRL_RIGHT, true);
+        {
+            let th = kernel.current_thread_mut().unwrap();
+            th.state.gpr[11] = HLE_SYSCALL_BASE + HleFunction::CellPadGetData as u64;
+            th.state.gpr[3] = 0;
+            th.state.gpr[4] = 0xD000_0000;
+        }
+        kernel.handle_current_syscall(&mem);
+        assert_eq!(kernel.current_thread_mut().unwrap().state.gpr[3], CELL_OK);
+        assert_eq!(
+            mem.read_u16(0xD000_0008).unwrap(),
+            cellforge_input::buttons::CELL_PAD_CTRL_RIGHT
         );
     }
 }
