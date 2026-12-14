@@ -2,26 +2,34 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use cellforge_app::{run_elf_bytes, HaltReason, RunConfig};
+use cellforge_app::{gui, run_elf_bytes, HaltReason, RunConfig};
 use cellforge_loader::test_elf;
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "cellforge", about = "CellForge PlayStation 3 Emulator (Phase 1)")]
+#[command(name = "cellforge", about = "CellForge PlayStation 3 Emulator (Phase 2)")]
 struct Cli {
     /// Path to a decrypted Big-Endian PPC64 PS3 ELF file
-    #[arg(conflicts_with = "demo")]
+    #[arg(conflicts_with_all = ["demo", "demo_2d"])]
     elf: Option<PathBuf>,
 
-    /// Run built-in synthetic PS3 PPU Hello World ELF
-    #[arg(long)]
+    /// Run built-in synthetic PS3 PPU Hello World ELF (headless)
+    #[arg(long, conflicts_with = "demo_2d")]
     demo: bool,
+
+    /// Run built-in interactive 2D PS3 graphics & cellPad demo in a Vulkan window
+    #[arg(long)]
+    demo_2d: bool,
+
+    /// Force headless execution (no Vulkan window)
+    #[arg(long)]
+    headless: bool,
 
     /// Print PPU instruction and LV2 syscall trace to stderr
     #[arg(long)]
     trace: bool,
 
-    /// Maximum number of PPU instructions to execute before halting
+    /// Maximum number of PPU instructions to execute before halting (headless mode)
     #[arg(long, default_value_t = 1_000_000)]
     max_steps: u64,
 
@@ -37,18 +45,20 @@ struct Cli {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let elf_bytes = if cli.demo {
-        test_elf::build_hello_world_elf()
+    let (elf_bytes, default_windowed) = if cli.demo {
+        (test_elf::build_hello_world_elf(), false)
+    } else if cli.demo_2d {
+        (test_elf::build_demo_2d_elf(), true)
     } else if let Some(path) = cli.elf {
         match fs::read(&path) {
-            Ok(bytes) => bytes,
+            Ok(bytes) => (bytes, !cli.headless),
             Err(err) => {
                 eprintln!("cellforge: failed to read '{}': {err}", path.display());
                 return ExitCode::FAILURE;
             }
         }
     } else {
-        eprintln!("cellforge: pass an ELF file path or --demo");
+        eprintln!("cellforge: pass an ELF file path, --demo, or --demo-2d");
         return ExitCode::FAILURE;
     };
 
@@ -66,6 +76,16 @@ fn main() -> ExitCode {
         mounts,
         ..Default::default()
     };
+
+    if default_windowed && !cli.headless {
+        match gui::run_windowed(&elf_bytes, &cfg) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("cellforge: GUI/Vulkan error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     match run_elf_bytes(&elf_bytes, &cfg) {
         Ok(res) => {
