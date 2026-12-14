@@ -1,5 +1,6 @@
 pub mod fifo;
 pub mod spirv;
+pub mod vulkan;
 
 use cellforge_memory::{MemoryBus, MemoryError};
 use thiserror::Error;
