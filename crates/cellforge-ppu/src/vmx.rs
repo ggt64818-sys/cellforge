@@ -1,0 +1,603 @@
+use cellforge_memory::{MemoryBus, MemoryError};
+
+use crate::{PpuThreadState, StepOutcome};
+
+#[inline]
+fn bits(val: u32, start: u32, end: u32) -> u32 {
+    let width = end - start + 1;
+    let shift = 31 - end;
+    let mask = if width == 32 {
+        u32::MAX
+    } else {
+        (1u32 << width) - 1
+    };
+    (val >> shift) & mask
+}
+
+#[inline]
+fn ea_to_u32(addr: u64) -> Result<u32, MemoryError> {
+    u32::try_from(addr).map_err(|_| MemoryError::Unmapped(u32::MAX))
+}
+
+#[inline]
+fn vr_to_bytes(v: [u32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, w) in v.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    out
+}
+
+#[inline]
+fn bytes_to_vr(b: [u8; 16]) -> [u32; 4] {
+    [
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+        u32::from_be_bytes([b[8], b[9], b[10], b[11]]),
+        u32::from_be_bytes([b[12], b[13], b[14], b[15]]),
+    ]
+}
+
+#[inline]
+fn vr_to_f32(v: [u32; 4]) -> [f32; 4] {
+    [
+        f32::from_bits(v[0]),
+        f32::from_bits(v[1]),
+        f32::from_bits(v[2]),
+        f32::from_bits(v[3]),
+    ]
+}
+
+#[inline]
+fn f32_to_vr(f: [f32; 4]) -> [u32; 4] {
+    [f[0].to_bits(), f[1].to_bits(), f[2].to_bits(), f[3].to_bits()]
+}
+
+#[inline]
+fn sign_extend5(v: u32) -> i32 {
+    ((v << 27) as i32) >> 27
+}
+
+#[inline]
+fn set_cr6_vec_cmp(state: &mut PpuThreadState, res: [u32; 4]) {
+    let all_true = res.iter().all(|&w| w == u32::MAX);
+    let all_false = res.iter().all(|&w| w == 0);
+    let field = if all_true {
+        0b1000
+    } else if all_false {
+        0b0010
+    } else {
+        0b0000
+    };
+    state.set_cr_field(6, field);
+}
+
+pub fn exec_mem(
+    insn: u32,
+    xo: u32,
+    state: &mut PpuThreadState,
+    mem: &MemoryBus,
+) -> Result<StepOutcome, MemoryError> {
+    let vr = bits(insn, 6, 10) as usize;
+    let ra = bits(insn, 11, 15) as usize;
+    let rb = bits(insn, 16, 20) as usize;
+    let base = if ra == 0 { 0 } else { state.gpr[ra] };
+    let ea64 = base.wrapping_add(state.gpr[rb]);
+    let ea = ea_to_u32(ea64)?;
+    let aligned_ea = ea & !0xF;
+
+    match xo {
+        // lvsl
+        6 => {
+            let sh = (ea & 0xF) as u8;
+            let mut b = [0u8; 16];
+            for (i, slot) in b.iter_mut().enumerate() {
+                *slot = sh + (i as u8);
+            }
+            state.vr[vr] = bytes_to_vr(b);
+        }
+        // lvsr
+        38 => {
+            let sh = 16u8 - ((ea & 0xF) as u8);
+            let mut b = [0u8; 16];
+            for (i, slot) in b.iter_mut().enumerate() {
+                *slot = sh + (i as u8);
+            }
+            state.vr[vr] = bytes_to_vr(b);
+        }
+        // lvx
+        103 => {
+            let mut buf = [0u8; 16];
+            mem.read_bytes(aligned_ea, &mut buf)?;
+            state.vr[vr] = bytes_to_vr(buf);
+        }
+        // stvx
+        231 => {
+            let buf = vr_to_bytes(state.vr[vr]);
+            mem.write_bytes(aligned_ea, &buf)?;
+        }
+        _ => return Ok(StepOutcome::Unimplemented(insn)),
+    }
+    Ok(StepOutcome::Continue)
+}
+
+pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
+    let vd = bits(insn, 6, 10) as usize;
+    let va = bits(insn, 11, 15) as usize;
+    let vb = bits(insn, 16, 20) as usize;
+    let vc = bits(insn, 21, 25) as usize;
+    let xo6 = bits(insn, 26, 31);
+
+    // VA-form instructions (6-bit opcode in bits 26..31)
+    match xo6 {
+        // vsel
+        42 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let c = state.vr[vc];
+            state.vr[vd] = [
+                (a[0] & !c[0]) | (b[0] & c[0]),
+                (a[1] & !c[1]) | (b[1] & c[1]),
+                (a[2] & !c[2]) | (b[2] & c[2]),
+                (a[3] & !c[3]) | (b[3] & c[3]),
+            ];
+            return StepOutcome::Continue;
+        }
+        // vperm
+        43 => {
+            let ab_a = vr_to_bytes(state.vr[va]);
+            let ab_b = vr_to_bytes(state.vr[vb]);
+            let sel = vr_to_bytes(state.vr[vc]);
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                let idx = (sel[i] & 0x1F) as usize;
+                out[i] = if idx < 16 { ab_a[idx] } else { ab_b[idx - 16] };
+            }
+            state.vr[vd] = bytes_to_vr(out);
+            return StepOutcome::Continue;
+        }
+        // vmaddfp: vD = (vA * vC) + vB
+        46 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            let c = vr_to_f32(state.vr[vc]);
+            state.vr[vd] = f32_to_vr([
+                a[0].mul_add(c[0], b[0]),
+                a[1].mul_add(c[1], b[1]),
+                a[2].mul_add(c[2], b[2]),
+                a[3].mul_add(c[3], b[3]),
+            ]);
+            return StepOutcome::Continue;
+        }
+        // vnmsubfp: vD = -((vA * vC) - vB)
+        47 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            let c = vr_to_f32(state.vr[vc]);
+            state.vr[vd] = f32_to_vr([
+                -(a[0].mul_add(c[0], -b[0])),
+                -(a[1].mul_add(c[1], -b[1])),
+                -(a[2].mul_add(c[2], -b[2])),
+                -(a[3].mul_add(c[3], -b[3])),
+            ]);
+            return StepOutcome::Continue;
+        }
+        _ => {}
+    }
+
+    // VXR-form (vector compares with optional Rc bit at bit 21)
+    let xo10 = bits(insn, 22, 31);
+    let vxr_rc = bits(insn, 21, 21) != 0;
+    match xo10 {
+        // vcmpequw / vcmpequw.
+        134 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let res = [
+                if a[0] == b[0] { u32::MAX } else { 0 },
+                if a[1] == b[1] { u32::MAX } else { 0 },
+                if a[2] == b[2] { u32::MAX } else { 0 },
+                if a[3] == b[3] { u32::MAX } else { 0 },
+            ];
+            state.vr[vd] = res;
+            if vxr_rc {
+                set_cr6_vec_cmp(state, res);
+            }
+            return StepOutcome::Continue;
+        }
+        // vcmpeqfp / vcmpeqfp.
+        198 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            let res = [
+                if a[0] == b[0] { u32::MAX } else { 0 },
+                if a[1] == b[1] { u32::MAX } else { 0 },
+                if a[2] == b[2] { u32::MAX } else { 0 },
+                if a[3] == b[3] { u32::MAX } else { 0 },
+            ];
+            state.vr[vd] = res;
+            if vxr_rc {
+                set_cr6_vec_cmp(state, res);
+            }
+            return StepOutcome::Continue;
+        }
+        // vcmpgefp / vcmpgefp.
+        454 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            let res = [
+                if a[0] >= b[0] { u32::MAX } else { 0 },
+                if a[1] >= b[1] { u32::MAX } else { 0 },
+                if a[2] >= b[2] { u32::MAX } else { 0 },
+                if a[3] >= b[3] { u32::MAX } else { 0 },
+            ];
+            state.vr[vd] = res;
+            if vxr_rc {
+                set_cr6_vec_cmp(state, res);
+            }
+            return StepOutcome::Continue;
+        }
+        // vcmpgtfp / vcmpgtfp.
+        710 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            let res = [
+                if a[0] > b[0] { u32::MAX } else { 0 },
+                if a[1] > b[1] { u32::MAX } else { 0 },
+                if a[2] > b[2] { u32::MAX } else { 0 },
+                if a[3] > b[3] { u32::MAX } else { 0 },
+            ];
+            state.vr[vd] = res;
+            if vxr_rc {
+                set_cr6_vec_cmp(state, res);
+            }
+            return StepOutcome::Continue;
+        }
+        _ => {}
+    }
+
+    // VX-form (11-bit opcode in bits 21..31)
+    let xo11 = bits(insn, 21, 31);
+    match xo11 {
+        // vaddubm
+        0 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = a[i].wrapping_add(b[i]);
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vaddfp
+        10 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = f32_to_vr([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]);
+        }
+        // vadduhm
+        64 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let av = u16::from_be_bytes([a[i * 2], a[i * 2 + 1]]);
+                let bv = u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]);
+                out[i * 2..i * 2 + 2].copy_from_slice(&av.wrapping_add(bv).to_be_bytes());
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vsubfp
+        74 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = f32_to_vr([a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]);
+        }
+        // vadduwm
+        128 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                a[0].wrapping_add(b[0]),
+                a[1].wrapping_add(b[1]),
+                a[2].wrapping_add(b[2]),
+                a[3].wrapping_add(b[3]),
+            ];
+        }
+        // vmrghw
+        140 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [a[0], b[0], a[1], b[1]];
+        }
+        // vrefp
+        266 => {
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = f32_to_vr([1.0 / b[0], 1.0 / b[1], 1.0 / b[2], 1.0 / b[3]]);
+        }
+        // vrsqrtefp
+        330 => {
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = f32_to_vr([
+                1.0 / b[0].sqrt(),
+                1.0 / b[1].sqrt(),
+                1.0 / b[2].sqrt(),
+                1.0 / b[3].sqrt(),
+            ]);
+        }
+        // vslw
+        388 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                a[0] << (b[0] & 31),
+                a[1] << (b[1] & 31),
+                a[2] << (b[2] & 31),
+                a[3] << (b[3] & 31),
+            ];
+        }
+        // vmrglw
+        396 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [a[2], b[2], a[3], b[3]];
+        }
+        // vspltb
+        524 => {
+            let uimm = (va & 0xF) as usize;
+            let b = vr_to_bytes(state.vr[vb]);
+            state.vr[vd] = bytes_to_vr([b[uimm]; 16]);
+        }
+        // vsplth
+        588 => {
+            let uimm = (va & 0x7) as usize;
+            let b = vr_to_bytes(state.vr[vb]);
+            let hi = b[uimm * 2];
+            let lo = b[uimm * 2 + 1];
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                out[i * 2] = hi;
+                out[i * 2 + 1] = lo;
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vsrw
+        644 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                a[0] >> (b[0] & 31),
+                a[1] >> (b[1] & 31),
+                a[2] >> (b[2] & 31),
+                a[3] >> (b[3] & 31),
+            ];
+        }
+        // vspltw
+        652 => {
+            let uimm = (va & 0x3) as usize;
+            let w = state.vr[vb][uimm];
+            state.vr[vd] = [w; 4];
+        }
+        // vcfux
+        778 => {
+            let scale = 2.0f32.powi(-(va as i32));
+            let b = state.vr[vb];
+            state.vr[vd] = f32_to_vr([
+                (b[0] as f32) * scale,
+                (b[1] as f32) * scale,
+                (b[2] as f32) * scale,
+                (b[3] as f32) * scale,
+            ]);
+        }
+        // vspltisb
+        780 => {
+            let s = sign_extend5(va as u32) as i8 as u8;
+            state.vr[vd] = bytes_to_vr([s; 16]);
+        }
+        // vcfsx
+        842 => {
+            let scale = 2.0f32.powi(-(va as i32));
+            let b = state.vr[vb];
+            state.vr[vd] = f32_to_vr([
+                ((b[0] as i32) as f32) * scale,
+                ((b[1] as i32) as f32) * scale,
+                ((b[2] as i32) as f32) * scale,
+                ((b[3] as i32) as f32) * scale,
+            ]);
+        }
+        // vspltish
+        844 => {
+            let s = (sign_extend5(va as u32) as i16).to_be_bytes();
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                out[i * 2] = s[0];
+                out[i * 2 + 1] = s[1];
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vctuxs
+        906 => {
+            let scale = 2.0f32.powi(va as i32);
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = b.map(|x| {
+                let s = x * scale;
+                if s.is_nan() || s <= 0.0 {
+                    0
+                } else if s >= (u32::MAX as f32) {
+                    u32::MAX
+                } else {
+                    s.trunc() as u32
+                }
+            });
+        }
+        // vspltisw
+        908 => {
+            let w = sign_extend5(va as u32) as u32;
+            state.vr[vd] = [w; 4];
+        }
+        // vctsxs
+        970 => {
+            let scale = 2.0f32.powi(va as i32);
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = b.map(|x| {
+                let s = x * scale;
+                let v = if s.is_nan() || s <= (i32::MIN as f32) {
+                    i32::MIN
+                } else if s >= (i32::MAX as f32) {
+                    i32::MAX
+                } else {
+                    s.trunc() as i32
+                };
+                v as u32
+            });
+        }
+        // vand
+        1028 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]];
+        }
+        // vmaxfp
+        1034 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = f32_to_vr([
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]);
+        }
+        // vandc
+        1092 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [a[0] & !b[0], a[1] & !b[1], a[2] & !b[2], a[3] & !b[3]];
+        }
+        // vminfp
+        1098 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            state.vr[vd] = f32_to_vr([
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].min(b[2]),
+                a[3].min(b[3]),
+            ]);
+        }
+        // vsubuwm
+        1152 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                a[0].wrapping_sub(b[0]),
+                a[1].wrapping_sub(b[1]),
+                a[2].wrapping_sub(b[2]),
+                a[3].wrapping_sub(b[3]),
+            ];
+        }
+        // vor
+        1156 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]];
+        }
+        // vxor
+        1220 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]];
+        }
+        // vnor
+        1284 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [!(a[0] | b[0]), !(a[1] | b[1]), !(a[2] | b[2]), !(a[3] | b[3])];
+        }
+        _ => return StepOutcome::Unimplemented(insn),
+    }
+
+    StepOutcome::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PpuBackend, PpuInterpreter};
+    use cellforge_memory::{MemoryBus, PAGE_SIZE};
+
+    #[test]
+    fn test_vmx_alignment_and_dot_product() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        for (i, &v) in [1.0f32, 2.0, 3.0, 4.0].iter().enumerate() {
+            mem.write_u32(0x2000_0100 + (i as u32) * 4, v.to_bits()).unwrap();
+        }
+        for (i, &v) in [5.0f32, 6.0, 7.0, 8.0].iter().enumerate() {
+            mem.write_u32(0x2000_0110 + (i as u32) * 4, v.to_bits()).unwrap();
+        }
+        for (i, &v) in [0.5f32, 0.5, 0.5, 0.5].iter().enumerate() {
+            mem.write_u32(0x2000_0120 + (i as u32) * 4, v.to_bits()).unwrap();
+        }
+
+        let lvx_v1 = (31u32 << 26) | (1 << 21) | (0 << 16) | (3 << 11) | (103 << 1);
+        let lvx_v2 = (31u32 << 26) | (2 << 21) | (0 << 16) | (4 << 11) | (103 << 1);
+        let lvx_v3 = (31u32 << 26) | (3 << 21) | (0 << 16) | (5 << 11) | (103 << 1);
+        let vmaddfp_v4 = (4u32 << 26) | (4 << 21) | (1 << 16) | (3 << 11) | (2 << 6) | 46;
+        let stvx_v4 = (31u32 << 26) | (4 << 21) | (0 << 16) | (6 << 11) | (231 << 1);
+        let sc = 0x4400_0002;
+
+        let prog = [lvx_v1, lvx_v2, lvx_v3, vmaddfp_v4, stvx_v4, sc];
+        for (i, insn) in prog.iter().enumerate() {
+            mem.write_u32(0x2000_0000 + (i as u32) * 4, *insn).unwrap();
+        }
+        let mut state = PpuThreadState::new(1);
+        state.pc = 0x2000_0000;
+        state.gpr[3] = 0x2000_0107;
+        state.gpr[4] = 0x2000_0110;
+        state.gpr[5] = 0x2000_0120;
+        state.gpr[6] = 0x2000_0135;
+
+        let mut interp = PpuInterpreter;
+        let mut outcome = StepOutcome::Continue;
+        for _ in 0..20 {
+            outcome = interp.step(&mut state, &mem).unwrap();
+            if outcome != StepOutcome::Continue {
+                break;
+            }
+        }
+        assert_eq!(outcome, StepOutcome::Syscall);
+        let expected = [5.5f32, 12.5, 21.5, 32.5];
+        for (i, &exp) in expected.iter().enumerate() {
+            let got = f32::from_bits(mem.read_u32(0x2000_0130 + (i as u32) * 4).unwrap());
+            assert_eq!(got, exp);
+        }
+    }
+
+    #[test]
+    fn test_vmx_vperm_and_bitwise() {
+        let mem = MemoryBus::new().unwrap();
+        mem.map_region(0x2000_0000, PAGE_SIZE).unwrap();
+        let vspltisw_v1 = (4u32 << 26) | (1 << 21) | (3 << 16) | 908;
+        let vspltisw_v2 = (4u32 << 26) | (2 << 21) | (4 << 16) | 908;
+        let vadduwm_v3 = (4u32 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | 128;
+        let vxor_v4 = (4u32 << 26) | (4 << 21) | (3 << 16) | (3 << 11) | 1220;
+        let sc = 0x4400_0002;
+        for (i, insn) in [vspltisw_v1, vspltisw_v2, vadduwm_v3, vxor_v4, sc]
+            .iter()
+            .enumerate()
+        {
+            mem.write_u32(0x2000_0000 + (i as u32) * 4, *insn).unwrap();
+        }
+        let mut state = PpuThreadState::new(1);
+        state.pc = 0x2000_0000;
+        let mut interp = PpuInterpreter;
+        for _ in 0..10 {
+            if interp.step(&mut state, &mem).unwrap() != StepOutcome::Continue {
+                break;
+            }
+        }
+        assert_eq!(state.vr[3], [7, 7, 7, 7]);
+        assert_eq!(state.vr[4], [0, 0, 0, 0]);
+    }
+}

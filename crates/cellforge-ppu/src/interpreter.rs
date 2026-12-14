@@ -1,6 +1,6 @@
 use cellforge_memory::{MemoryBus, MemoryError};
 
-use crate::{fpu, PpuBackend, PpuThreadState, StepOutcome};
+use crate::{fpu, vmx, PpuBackend, PpuThreadState, StepOutcome};
 
 pub struct PpuInterpreter;
 
@@ -102,6 +102,14 @@ impl PpuBackend for PpuInterpreter {
         let next_pc = pc.wrapping_add(4);
 
         match op {
+            // VMX / AltiVec (op 4)
+            4 => {
+                let out = vmx::exec_op4(insn, state);
+                if out != StepOutcome::Continue {
+                    return Ok(out);
+                }
+                state.pc = next_pc;
+            }
             // mulli
             7 => {
                 let rt = bits(insn, 6, 10) as usize;
@@ -401,6 +409,14 @@ impl PpuBackend for PpuInterpreter {
                             f |= 0b0001;
                         }
                         state.set_cr_field(bf, f);
+                    }
+                    // VMX loads/stores: lvsl, lvsr, lvx, stvx
+                    6 | 38 | 103 | 231 => {
+                        if let out @ StepOutcome::Unimplemented(_) =
+                            vmx::exec_mem(insn, xo, state, mem)?
+                        {
+                            return Ok(out);
+                        }
                     }
                     // mfcr
                     19 => {
