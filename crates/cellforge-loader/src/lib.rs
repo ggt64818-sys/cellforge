@@ -1,3 +1,4 @@
+pub mod prx;
 pub mod test_elf;
 
 use cellforge_memory::{MemoryBus, MemoryError, PAGE_SIZE};
