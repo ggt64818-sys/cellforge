@@ -293,12 +293,14 @@ dependencies = [
 name = "cellforge-app"
 version = "0.1.0"
 dependencies = [
+ "cellforge-audio",
  "cellforge-input",
  "cellforge-loader",
  "cellforge-lv2",
  "cellforge-memory",
  "cellforge-ppu",
  "cellforge-rsx",
+ "cellforge-spu",
  "clap",
  "egui",
  "winit",
@@ -332,10 +334,12 @@ dependencies = [
 name = "cellforge-lv2"
 version = "0.1.0"
 dependencies = [
+ "cellforge-audio",
  "cellforge-input",
  "cellforge-memory",
  "cellforge-ppu",
  "cellforge-rsx",
+ "cellforge-spu",
 ]
 
 [[package]]

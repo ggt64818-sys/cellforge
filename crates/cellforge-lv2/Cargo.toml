@@ -6,5 +6,7 @@ edition.workspace = true
 [dependencies]
 cellforge-memory = { path = "../cellforge-memory" }
 cellforge-ppu = { path = "../cellforge-ppu" }
+cellforge-spu = { path = "../cellforge-spu" }
 cellforge-input = { path = "../cellforge-input" }
+cellforge-audio = { path = "../cellforge-audio" }
 cellforge-rsx = { path = "../cellforge-rsx" }

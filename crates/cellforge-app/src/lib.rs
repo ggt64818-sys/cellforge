@@ -99,6 +99,10 @@ impl EmulatorSession {
         self.kernel.rsx.stats
     }
 
+    pub fn mix_audio_block(&mut self) -> [f32; cellforge_audio::AUDIO_BLOCK_SAMPLES * 2] {
+        self.kernel.audio.mix_block(&self.mem).unwrap_or([0.0; 512])
+    }
+
     pub fn current_ppu_state(&self) -> Option<&PpuThreadState> {
         let tid = self.kernel.current_thread_id()?;
         self.kernel.threads.threads.get(&tid).map(|t| &t.state)
@@ -512,5 +516,142 @@ mod tests {
         // Old left edge (144, 74) is now erased back to background, and new right edge (176, 74) is cyan!
         assert_eq!(px_at(&frame2, 144, 74), [0x10, 0x18, 0x28, 0xFF]);
         assert_eq!(px_at(&frame2, 176, 74), [0x00, 0xE5, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn test_spu_offload_dma_and_ppu_sync_end_to_end() {
+        use cellforge_loader::test_elf::encode_li_u32;
+        use cellforge_spu::{asm, mfc};
+
+        // SPU program: DMA GET 16 bytes from 0x2000_0000 -> LS 0x1000, add 100 to each word, DMA PUT -> 0x2000_0010, stop
+        let spu_prog = [
+            asm::ila(0x1000, 10),
+            asm::rr(0x10D, 0, mfc::CH_MFC_LSA, 10),
+            asm::ri16(0x082, 0x2000, 11),
+            asm::rr(0x10D, 0, mfc::CH_MFC_EAL, 11),
+            asm::ri16(0x081, 16, 12),
+            asm::rr(0x10D, 0, mfc::CH_MFC_SIZE, 12),
+            asm::ri16(0x081, mfc::MFC_GET_CMD, 13),
+            asm::rr(0x10D, 0, mfc::CH_MFC_CMD, 13),
+            asm::ri16(0x061, 0x1000 >> 2, 1),                // lqa r1, 0x1000
+            (0x1C << 24) | (100 << 14) | (1 << 7) | 2,       // ai r2, r1, 100
+            asm::ri16(0x041, 0x1010 >> 2, 2),                // stqa r2, 0x1010
+            asm::ila(0x1010, 10),
+            asm::rr(0x10D, 0, mfc::CH_MFC_LSA, 10),
+            asm::ri16(0x082, 0x2000, 11),
+            asm::ri16(0x0C1, 0x0010, 11),
+            asm::rr(0x10D, 0, mfc::CH_MFC_EAL, 11),
+            asm::ri16(0x081, 16, 12),
+            asm::rr(0x10D, 0, mfc::CH_MFC_SIZE, 12),
+            asm::ri16(0x081, mfc::MFC_PUT_CMD, 13),
+            asm::rr(0x10D, 0, mfc::CH_MFC_CMD, 13),
+            asm::stop(0),
+        ];
+        let mut spu_bytes = Vec::with_capacity(spu_prog.len() * 4);
+        for w in spu_prog {
+            spu_bytes.extend_from_slice(&w.to_be_bytes());
+        }
+
+        let load_vaddr: u32 = 0x0001_0000;
+        let code_start = load_vaddr + 16;
+        let mut c: Vec<u32> = Vec::new();
+        // 1. Allocate 64KB at 0x2000_0000 via sys_memory_allocate(0x10000, 0x200, &0(r1))
+        c.push(encode_addi(11, 0, 348));
+        c.extend_from_slice(&encode_li_u32(3, 0x10000));
+        c.push(encode_addi(4, 0, 0x200));
+        c.push(encode_addi(5, 1, 0));
+        c.push(0x4400_0002);
+        // 2. Write 42 to 0x2000_0000
+        c.push(encode_lwz(20, 1, 0)); // r20 = 0x2000_0000
+        c.push(encode_addi(21, 0, 42));
+        c.push(encode_stw(21, 20, 0));
+        // 3. sys_spu_thread_initialize(&4(r1), spu_img_addr, spu_bytes.len(), 0)
+        let patch_spu_img = c.len();
+        c.push(0);
+        c.push(0);
+        c.push(encode_addi(11, 0, 172));
+        c.push(encode_addi(3, 1, 4));
+        c.push(encode_addi(5, 0, spu_bytes.len() as i16));
+        c.push(encode_addi(6, 0, 0));
+        c.push(0x4400_0002);
+        // 4. sys_spu_thread_group_start(spu_id, 1000)
+        c.push(encode_addi(11, 0, 173));
+        c.push(encode_lwz(3, 1, 4));
+        c.push(encode_addi(4, 0, 1000));
+        c.push(0x4400_0002);
+        // 5. Read result from 0x2000_0010 (should be 42 + 100 = 142!) and exit(result)
+        c.push(encode_lwz(3, 20, 16));
+        c.push(encode_addi(11, 0, 3));
+        c.push(0x4400_0002);
+
+        let spu_img_addr = code_start + (c.len() as u32) * 4;
+        let [s_hi, s_lo] = encode_li32(4, spu_img_addr);
+        c[patch_spu_img] = s_hi;
+        c[patch_spu_img + 1] = s_lo;
+
+        let elf = test_elf::build_ppc64_elf(load_vaddr, &c, &spu_bytes);
+        let res = run_elf_bytes(&elf, &RunConfig::default()).unwrap();
+        assert_eq!(res.halt_reason, HaltReason::ProcessExit(142));
+        assert_eq!(res.exit_code, Some(142));
+    }
+
+    #[test]
+    fn test_cell_audio_hle_and_mix_block_end_to_end() {
+        use cellforge_loader::test_elf::encode_li_u32;
+
+        // Discover HLE stub addresses for cellAudio
+        let tmp_mem = MemoryBus::new().unwrap();
+        let mut reg = HleRegistry::new();
+        reg.install_default_stubs(&tmp_mem).unwrap();
+        let a_init = reg.lookup_stub_addr("cellAudio", 0x0B16_8F92).unwrap();
+        let a_open = reg.lookup_stub_addr("cellAudio", 0xCD7B_C431).unwrap();
+        let a_start = reg.lookup_stub_addr("cellAudio", 0x89BE_28F2).unwrap();
+        let a_cfg = reg.lookup_stub_addr("cellAudio", 0x74A6_6AF0).unwrap();
+
+        let mut c: Vec<u32> = Vec::new();
+        let call = |code: &mut Vec<u32>, addr: u32| {
+            code.extend_from_slice(&encode_li_u32(12, addr));
+            code.push(encode_mtctr(12));
+            code.push(encode_bctrl());
+        };
+
+        // 1. cellAudioInit()
+        call(&mut c, a_init);
+        // 2. Write CellAudioPortParam at 0(r1): nChannel=2 (u64@0), nBlock=8 (u64@8), attr=0 (u64@16), level=1.0f32 (u32@24)
+        c.push(encode_addi(10, 0, 2));
+        c.push(encode_std(10, 1, 0));
+        c.push(encode_addi(10, 0, 8));
+        c.push(encode_std(10, 1, 8));
+        c.push(encode_addi(10, 0, 0));
+        c.push(encode_std(10, 1, 16));
+        c.extend_from_slice(&encode_li_u32(10, 1.0f32.to_bits()));
+        c.push(encode_stw(10, 1, 24));
+        // 3. cellAudioPortOpen(&0(r1), &32(r1))
+        c.push(encode_addi(3, 1, 0));
+        c.push(encode_addi(4, 1, 32));
+        call(&mut c, a_open);
+        // 4. cellAudioPortStart(port)
+        c.push(encode_lwz(3, 1, 32));
+        call(&mut c, a_start);
+        // 5. cellAudioGetPortConfig(port, &48(r1)) -> portAddr is u32 at 48+28 = 76(r1)
+        c.push(encode_lwz(3, 1, 32));
+        c.push(encode_addi(4, 1, 48));
+        call(&mut c, a_cfg);
+        // 6. Write 0.75f32 into portAddr[0] (left channel sample 0)
+        c.push(encode_lwz(20, 1, 76));
+        c.extend_from_slice(&encode_li_u32(21, 0.75f32.to_bits()));
+        c.push(encode_stw(21, 20, 0));
+        // 7. Exit(0)
+        c.push(encode_addi(11, 0, 3));
+        c.push(encode_addi(3, 0, 0));
+        c.push(0x4400_0002);
+
+        let elf = test_elf::build_ppc64_elf(0x0001_0000, &c, &[]);
+        let mut session = EmulatorSession::new(&elf, &RunConfig::default()).unwrap();
+        while session.step_one().is_none() {}
+        assert_eq!(session.halted, Some(HaltReason::ProcessExit(0)));
+
+        let mixed = session.mix_audio_block();
+        assert!((mixed[0] - 0.75).abs() < 1e-5, "got {}", mixed[0]);
     }
 }

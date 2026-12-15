@@ -10,8 +10,10 @@ path = "src/main.rs"
 [dependencies]
 cellforge-memory = { path = "../cellforge-memory" }
 cellforge-ppu = { path = "../cellforge-ppu" }
+cellforge-spu = { path = "../cellforge-spu" }
 cellforge-loader = { path = "../cellforge-loader" }
 cellforge-input = { path = "../cellforge-input" }
+cellforge-audio = { path = "../cellforge-audio" }
 cellforge-rsx = { path = "../cellforge-rsx" }
 cellforge-lv2 = { path = "../cellforge-lv2" }
 clap.workspace = true

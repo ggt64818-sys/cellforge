@@ -27,6 +27,14 @@ pub enum HleFunction {
     CellPadEnd = 17,
     CellPadGetData = 18,
     CellPadGetInfo2 = 19,
+    CellAudioInit = 20,
+    CellAudioQuit = 21,
+    CellAudioPortOpen = 22,
+    CellAudioPortStart = 23,
+    CellAudioPortStop = 24,
+    CellAudioPortClose = 25,
+    CellAudioGetPortConfig = 26,
+    CellSysutilGetSystemParamInt = 27,
 }
 
 impl HleFunction {
@@ -55,6 +63,14 @@ impl HleFunction {
             17 => Some(Self::CellPadEnd),
             18 => Some(Self::CellPadGetData),
             19 => Some(Self::CellPadGetInfo2),
+            20 => Some(Self::CellAudioInit),
+            21 => Some(Self::CellAudioQuit),
+            22 => Some(Self::CellAudioPortOpen),
+            23 => Some(Self::CellAudioPortStart),
+            24 => Some(Self::CellAudioPortStop),
+            25 => Some(Self::CellAudioPortClose),
+            26 => Some(Self::CellAudioGetPortConfig),
+            27 => Some(Self::CellSysutilGetSystemParamInt),
             _ => None,
         }
     }
@@ -104,6 +120,14 @@ impl HleRegistry {
             ("sys_io", 0x4D9B_75D5, HleFunction::CellPadEnd),
             ("sys_io", 0x8B72_CDA1, HleFunction::CellPadGetData),
             ("sys_io", 0xA703_A51D, HleFunction::CellPadGetInfo2),
+            ("cellAudio", 0x0B16_8F92, HleFunction::CellAudioInit),
+            ("cellAudio", 0x4129_FE2D, HleFunction::CellAudioQuit),
+            ("cellAudio", 0xCD7B_C431, HleFunction::CellAudioPortOpen),
+            ("cellAudio", 0x89BE_28F2, HleFunction::CellAudioPortStart),
+            ("cellAudio", 0x5B1E_2C73, HleFunction::CellAudioPortStop),
+            ("cellAudio", 0x4109_D08C, HleFunction::CellAudioPortClose),
+            ("cellAudio", 0x74A6_6AF0, HleFunction::CellAudioGetPortConfig),
+            ("cellSysutil", 0x40E8_95D3, HleFunction::CellSysutilGetSystemParamInt),
         ];
         for &(module, nid, func) in defaults {
             self.install_stub(mem, module, nid, func)?;
