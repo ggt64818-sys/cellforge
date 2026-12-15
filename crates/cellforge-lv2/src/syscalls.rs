@@ -1077,14 +1077,24 @@ fn hle_audio_port_open(
     let Ok(n_block) = mem.read_u64(p_addr + 8) else {
         return CELL_EFAULT;
     };
-    let level = mem
-        .read_u32(p_addr + 24)
-        .map(f32::from_bits)
-        .unwrap_or(1.0);
-    match kernel
-        .audio
-        .port_open(mem, n_channel as u32, n_block as u32, level)
-    {
+    let Ok(attr) = mem.read_u64(p_addr + 16) else {
+        return CELL_EFAULT;
+    };
+    let Ok(ch_u32) = u32::try_from(n_channel) else {
+        return CELL_EINVAL;
+    };
+    let Ok(blk_u32) = u32::try_from(n_block) else {
+        return CELL_EINVAL;
+    };
+    // PS3 CELL_AUDIO_PORTATTR_INITLEVEL = 0x1000; otherwise level defaults to 1.0
+    let level = if (attr & 0x1000) != 0 {
+        mem.read_u32(p_addr + 24)
+            .map(f32::from_bits)
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    match kernel.audio.port_open(mem, ch_u32, blk_u32, level) {
         Ok(port) => {
             if mem.write_u32(o_addr, port).is_err() {
                 let _ = kernel.audio.port_close(port);

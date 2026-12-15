@@ -10,8 +10,14 @@ pub const CELL_GCM_PRIMITIVE_QUADS: u32 = 8;
 // Standard GL/NV40 blend factors
 pub const NV40_BLEND_ZERO: u32 = 0x0000;
 pub const NV40_BLEND_ONE: u32 = 0x0001;
+pub const NV40_BLEND_SRC_COLOR: u32 = 0x0300;
+pub const NV40_BLEND_ONE_MINUS_SRC_COLOR: u32 = 0x0301;
 pub const NV40_BLEND_SRC_ALPHA: u32 = 0x0302;
 pub const NV40_BLEND_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+pub const NV40_BLEND_DST_ALPHA: u32 = 0x0304;
+pub const NV40_BLEND_ONE_MINUS_DST_ALPHA: u32 = 0x0305;
+pub const NV40_BLEND_DST_COLOR: u32 = 0x0306;
+pub const NV40_BLEND_ONE_MINUS_DST_COLOR: u32 = 0x0307;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RsxVertex {
@@ -124,41 +130,73 @@ fn sample_tex0(tex: &RsxTextureUnit, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4
 }
 
 #[inline]
-fn blend_factor(factor: u32, src_a: f32) -> f32 {
+fn blend_channel(factor: u32, src: [f32; 4], dst: [f32; 4], c: usize) -> f32 {
     match factor & 0xFFFF {
         NV40_BLEND_ZERO => 0.0,
         NV40_BLEND_ONE => 1.0,
-        NV40_BLEND_SRC_ALPHA => src_a,
-        NV40_BLEND_ONE_MINUS_SRC_ALPHA => 1.0 - src_a,
+        NV40_BLEND_SRC_COLOR => src[c],
+        NV40_BLEND_ONE_MINUS_SRC_COLOR => 1.0 - src[c],
+        NV40_BLEND_SRC_ALPHA => src[3],
+        NV40_BLEND_ONE_MINUS_SRC_ALPHA => 1.0 - src[3],
+        NV40_BLEND_DST_ALPHA => dst[3],
+        NV40_BLEND_ONE_MINUS_DST_ALPHA => 1.0 - dst[3],
+        NV40_BLEND_DST_COLOR => dst[c],
+        NV40_BLEND_ONE_MINUS_DST_COLOR => 1.0 - dst[c],
         _ => 1.0,
     }
 }
 
 fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVertex, v2: RsxVertex) {
+    // Reject NaN/Inf vertex coordinates immediately
+    if !v0.pos[0].is_finite()
+        || !v0.pos[1].is_finite()
+        || !v1.pos[0].is_finite()
+        || !v1.pos[1].is_finite()
+        || !v2.pos[0].is_finite()
+        || !v2.pos[1].is_finite()
+    {
+        return;
+    }
+
     let surf_w = rsx.surface_clip_w.min(1920);
     let surf_h = rsx.surface_clip_h.min(1080);
     let pitch = rsx.surface_color_pitch;
-    if surf_w == 0 || surf_h == 0 || pitch < surf_w.saturating_mul(4) {
+    let clip_end_x = u64::from(rsx.surface_clip_x).saturating_add(u64::from(surf_w));
+    let clip_end_y = u64::from(rsx.surface_clip_y).saturating_add(u64::from(surf_h));
+    if surf_w == 0
+        || surf_h == 0
+        || clip_end_x.saturating_mul(4) > u64::from(pitch)
+        || clip_end_x > i32::MAX as u64
+        || clip_end_y > i32::MAX as u64
+    {
         return;
     }
 
     // Active clip bounds (intersection of surface clip and optional scissor)
     let mut clip_min_x = rsx.surface_clip_x as i32;
     let mut clip_min_y = rsx.surface_clip_y as i32;
-    let mut clip_max_x = (rsx.surface_clip_x + surf_w) as i32;
-    let mut clip_max_y = (rsx.surface_clip_y + surf_h) as i32;
+    let mut clip_max_x = clip_end_x as i32;
+    let mut clip_max_y = clip_end_y as i32;
     if rsx.scissor.enabled {
-        clip_min_x = clip_min_x.max(rsx.scissor.x as i32);
-        clip_min_y = clip_min_y.max(rsx.scissor.y as i32);
-        clip_max_x = clip_max_x.min((rsx.scissor.x.saturating_add(rsx.scissor.w)) as i32);
-        clip_max_y = clip_max_y.min((rsx.scissor.y.saturating_add(rsx.scissor.h)) as i32);
+        clip_min_x = clip_min_x.max((rsx.scissor.x as u64).min(i32::MAX as u64) as i32);
+        clip_min_y = clip_min_y.max((rsx.scissor.y as u64).min(i32::MAX as u64) as i32);
+        clip_max_x = clip_max_x.min(
+            u64::from(rsx.scissor.x)
+                .saturating_add(u64::from(rsx.scissor.w))
+                .min(i32::MAX as u64) as i32,
+        );
+        clip_max_y = clip_max_y.min(
+            u64::from(rsx.scissor.y)
+                .saturating_add(u64::from(rsx.scissor.h))
+                .min(i32::MAX as u64) as i32,
+        );
     }
     if clip_min_x >= clip_max_x || clip_min_y >= clip_max_y {
         return;
     }
 
     let area = edge(v0.pos[0], v0.pos[1], v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1]);
-    if area.abs() < 1e-6 {
+    if !area.is_finite() || area.abs() < 1e-6 {
         return;
     }
     // Canonicalize winding to positive area so top-left fill rule prevents double-blending shared edges
@@ -219,11 +257,12 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
                 v0.color[3] * b0 + v1.color[3] * b1 + v2.color[3] * b2,
             ];
             let tc = sample_tex0(&rsx.tex0, mem, u, v);
+            let clamp01 = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
             let mut src = [
-                (vc[0] * tc[0]).clamp(0.0, 1.0),
-                (vc[1] * tc[1]).clamp(0.0, 1.0),
-                (vc[2] * tc[2]).clamp(0.0, 1.0),
-                (vc[3] * tc[3]).clamp(0.0, 1.0),
+                clamp01(vc[0] * tc[0]),
+                clamp01(vc[1] * tc[1]),
+                clamp01(vc[2] * tc[2]),
+                clamp01(vc[3] * tc[3]),
             ];
 
             let vram_off = u64::from(rsx.surface_color_offset)
@@ -243,11 +282,27 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
                         f32::from(db) / 255.0,
                         f32::from(da) / 255.0,
                     ];
-                    let sf = blend_factor(rsx.blend.sfactor, src[3]);
-                    let df = blend_factor(rsx.blend.dfactor, src[3]);
-                    for c in 0..4 {
-                        src[c] = (src[c] * sf + dst[c] * df).clamp(0.0, 1.0);
+                    let s_rgb = rsx.blend.sfactor & 0xFFFF;
+                    let d_rgb = rsx.blend.dfactor & 0xFFFF;
+                    let s_a = if (rsx.blend.sfactor >> 16) != 0 {
+                        rsx.blend.sfactor >> 16
+                    } else {
+                        s_rgb
+                    };
+                    let d_a = if (rsx.blend.dfactor >> 16) != 0 {
+                        rsx.blend.dfactor >> 16
+                    } else {
+                        d_rgb
+                    };
+                    let orig_src = src;
+                    for c in 0..3 {
+                        let sf = blend_channel(s_rgb, orig_src, dst, c);
+                        let df = blend_channel(d_rgb, orig_src, dst, c);
+                        src[c] = clamp01(orig_src[c] * sf + dst[c] * df);
                     }
+                    let sf_a = blend_channel(s_a, orig_src, dst, 3);
+                    let df_a = blend_channel(d_a, orig_src, dst, 3);
+                    src[3] = clamp01(orig_src[3] * sf_a + dst[3] * df_a);
                 }
             }
 

@@ -16,6 +16,9 @@ pub const R_PPC64_ADDR64: u32 = 38;
 #[derive(Debug, Clone)]
 pub struct PrxImportFunction {
     pub nid: u32,
+    /// Guest address of the 32-bit pointer slot in `fstub_table` (`fstub_table + i*4`)
+    pub fstub_slot_addr: u32,
+    /// Initial value read from `fstub_table[i]`
     pub stub_addr: u32,
 }
 
@@ -78,9 +81,19 @@ pub fn parse_prx_imports(
         let mut functions = Vec::with_capacity(num_func);
         for i in 0..num_func {
             let off = (i as u32) * 4;
-            let nid = mem.read_u32(fnid_table.wrapping_add(off))?;
-            let stub_addr = mem.read_u32(fstub_table.wrapping_add(off))?;
-            functions.push(PrxImportFunction { nid, stub_addr });
+            let nid_addr = fnid_table
+                .checked_add(off)
+                .ok_or(MemoryError::InvalidRange { addr: fnid_table, len: 4 })?;
+            let fstub_slot_addr = fstub_table
+                .checked_add(off)
+                .ok_or(MemoryError::InvalidRange { addr: fstub_table, len: 4 })?;
+            let nid = mem.read_u32(nid_addr)?;
+            let stub_addr = mem.read_u32(fstub_slot_addr)?;
+            functions.push(PrxImportFunction {
+                nid,
+                fstub_slot_addr,
+                stub_addr,
+            });
         }
         modules.push(PrxImportModule { name, functions });
         cursor = cursor.wrapping_add(entry_size);
@@ -88,8 +101,8 @@ pub fn parse_prx_imports(
     Ok(modules)
 }
 
-/// Patches each imported function's OPD entry (`stub_addr`) with `{ hle_stub_addr, 0 }`
-/// when resolved by `resolver(module_name, nid)`.
+/// Patches each imported function's `fstub_table` slot (`fstub_slot_addr`) with the resolved
+/// 32-bit HLE target/OPD pointer so `.sceStub.text` trampolines remain intact and dispatch to HLE.
 pub fn link_prx_imports<F>(
     mem: &MemoryBus,
     imports: &[PrxImportModule],
@@ -102,9 +115,7 @@ where
     for module in imports {
         for func in &module.functions {
             if let Some(hle_addr) = resolver(&module.name, func.nid) {
-                // Write 64-bit OPD entry: { entry_pc = hle_addr, toc = 0 }
-                mem.write_u64(func.stub_addr, u64::from(hle_addr))?;
-                mem.write_u64(func.stub_addr.wrapping_add(8), 0)?;
+                mem.write_u32(func.fstub_slot_addr, hle_addr)?;
                 report.resolved += 1;
             } else {
                 report.unresolved.push((module.name.clone(), func.nid));
@@ -136,9 +147,15 @@ pub fn apply_ppc64_relocations(mem: &MemoryBus, relocs: &[Ppc64Reloc]) -> Result
                 mem.write_u16(r.target_addr, ha as u16)?;
             }
             R_PPC64_REL24 => {
-                let delta = (s_plus_a as i64).wrapping_sub(i64::from(r.target_addr)) as u32;
+                let delta = (s_plus_a as i64).wrapping_sub(i64::from(r.target_addr));
+                if (delta & 3) != 0 || !(-0x0200_0000..=0x01FF_FFFC).contains(&delta) {
+                    return Err(MemoryError::InvalidRange {
+                        addr: r.target_addr,
+                        len: 4,
+                    });
+                }
                 let orig = mem.read_u32(r.target_addr)?;
-                let patched = (orig & 0xFC00_0003) | (delta & 0x03FF_FFFC);
+                let patched = (orig & 0xFC00_0003) | ((delta as u32) & 0x03FF_FFFC);
                 mem.write_u32(r.target_addr, patched)?;
             }
             _ => {}
@@ -191,7 +208,8 @@ mod tests {
 
         assert_eq!(report.resolved, 1);
         assert_eq!(report.unresolved, vec![("cellGcmSys".to_owned(), 0xDEAD_BEEF)]);
-        assert_eq!(mem.read_u64(opd0).unwrap(), 0x0F00_00C0);
+        // fstub_table[0] patched with resolved 32-bit HLE pointer without touching opd0/trampoline code
+        assert_eq!(mem.read_u32(fstub_table).unwrap(), 0x0F00_00C0);
     }
 
     #[test]

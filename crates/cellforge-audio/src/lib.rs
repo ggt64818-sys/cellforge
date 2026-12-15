@@ -7,7 +7,8 @@ use cellforge_memory::{MemoryBus, MemoryError, PAGE_SIZE};
 use thiserror::Error;
 
 pub const AUDIO_RAM_BASE: u32 = 0xB000_0000;
-pub const AUDIO_RAM_SIZE: u32 = 4 * 1024 * 1024; // 4 MiB reserved for cellAudio port ring buffers
+pub const AUDIO_PORT_STRIDE: u32 = 512 * 1024; // 512 KiB per port (fits 8ch * 32blk * 256 * 4 = 256 KiB)
+pub const AUDIO_RAM_SIZE: u32 = PAGE_SIZE + (MAX_AUDIO_PORTS as u32) * AUDIO_PORT_STRIDE;
 pub const AUDIO_BLOCK_SAMPLES: usize = 256;
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const MAX_AUDIO_PORTS: usize = 8;
@@ -70,7 +71,6 @@ impl Default for AudioPort {
 pub struct AudioEngine {
     pub initialized: bool,
     ports: [AudioPort; MAX_AUDIO_PORTS],
-    next_buf_offset: u32,
     output_queue: Arc<Mutex<VecDeque<f32>>>,
     _stream: Option<cpal::Stream>,
 }
@@ -86,7 +86,6 @@ impl AudioEngine {
         Self {
             initialized: false,
             ports: std::array::from_fn(|_| AudioPort::default()),
-            next_buf_offset: 0x1000, // First 4 KiB holds read_index u64 slots (8 * 8 bytes)
             output_queue: Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_BLOCK_SAMPLES * 16))),
             _stream: None,
         }
@@ -108,7 +107,7 @@ impl AudioEngine {
         for p in &mut self.ports {
             *p = AudioPort::default();
         }
-        self.next_buf_offset = 0x1000;
+        self.output_queue.lock().unwrap().clear();
     }
 
     /// Starts live Windows WASAPI stereo 48 kHz output via `cpal` (optional; skipped in headless tests).
@@ -164,16 +163,21 @@ impl AudioEngine {
             .ok_or(AudioError::OutOfPorts)?;
 
         let port_size = (AUDIO_BLOCK_SAMPLES as u32) * channels * 4 * blocks;
-        let aligned_size = (port_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let offset = (self.next_buf_offset + 0xFFF) & !0xFFF;
-        if offset.saturating_add(aligned_size) > AUDIO_RAM_SIZE {
-            return Err(AudioError::InvalidParam);
-        }
-        let port_addr = AUDIO_RAM_BASE + offset;
+        let port_addr = AUDIO_RAM_BASE + PAGE_SIZE + (slot as u32) * AUDIO_PORT_STRIDE;
         let read_index_addr = AUDIO_RAM_BASE + (slot as u32) * 8;
         mem.write_u64(read_index_addr, 0)?;
 
-        self.next_buf_offset = offset + aligned_size;
+        // Zero-fill ring buffer on open so reused port slots never leak stale PCM samples
+        const ZERO_CHUNK: [u8; 16384] = [0u8; 16384];
+        let mut remaining = port_size as usize;
+        let mut cursor = port_addr;
+        while remaining > 0 {
+            let step = remaining.min(ZERO_CHUNK.len());
+            mem.write_bytes(cursor, &ZERO_CHUNK[..step])?;
+            cursor += step as u32;
+            remaining -= step;
+        }
+
         self.ports[slot] = AudioPort {
             open: true,
             running: false,
@@ -277,7 +281,11 @@ impl AudioEngine {
         }
 
         for s in &mut mixed {
-            *s = s.clamp(-1.0, 1.0);
+            *s = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
 
         if self._stream.is_some() {

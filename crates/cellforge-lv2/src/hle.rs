@@ -121,11 +121,11 @@ impl HleRegistry {
             ("sys_io", 0x8B72_CDA1, HleFunction::CellPadGetData),
             ("sys_io", 0xA703_A51D, HleFunction::CellPadGetInfo2),
             ("cellAudio", 0x0B16_8F92, HleFunction::CellAudioInit),
-            ("cellAudio", 0x4129_FE2D, HleFunction::CellAudioQuit),
+            ("cellAudio", 0xCA5A_C370, HleFunction::CellAudioQuit),
             ("cellAudio", 0xCD7B_C431, HleFunction::CellAudioPortOpen),
             ("cellAudio", 0x89BE_28F2, HleFunction::CellAudioPortStart),
             ("cellAudio", 0x5B1E_2C73, HleFunction::CellAudioPortStop),
-            ("cellAudio", 0x4109_D08C, HleFunction::CellAudioPortClose),
+            ("cellAudio", 0x4129_FE2D, HleFunction::CellAudioPortClose),
             ("cellAudio", 0x74A6_6AF0, HleFunction::CellAudioGetPortConfig),
             ("cellSysutil", 0x40E8_95D3, HleFunction::CellSysutilGetSystemParamInt),
         ];

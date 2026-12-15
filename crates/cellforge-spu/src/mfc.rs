@@ -89,8 +89,9 @@ fn execute_dma(state: &mut SpuThreadState, mem: &MemoryBus, cmd: u32) -> Result<
             let aligned_lsa = lsa & !0x7F;
             let aligned_ea = ea & !0x7F;
             if aligned_lsa + 128 <= SPU_LS_SIZE {
-                let _ = mem.reserve_line(0x1000 + state.spu_id, aligned_ea)?;
-                mem.read_bytes(aligned_ea, &mut state.ls[aligned_lsa..aligned_lsa + 128])?;
+                let mut line = [0u8; 128];
+                mem.reserve_line_128(0x8000_0000 | state.spu_id, aligned_ea, &mut line)?;
+                state.ls[aligned_lsa..aligned_lsa + 128].copy_from_slice(&line);
                 state.mfc_atomic_stat = 4; // GETLLAR completed
             }
         }
@@ -98,16 +99,9 @@ fn execute_dma(state: &mut SpuThreadState, mem: &MemoryBus, cmd: u32) -> Result<
             let aligned_lsa = lsa & !0x7F;
             let aligned_ea = ea & !0x7F;
             if aligned_lsa + 128 <= SPU_LS_SIZE {
-                let first_w = u32::from_be_bytes(
-                    state.ls[aligned_lsa..aligned_lsa + 4].try_into().unwrap(),
-                );
-                let ok = mem.store_conditional_u32(0x1000 + state.spu_id, aligned_ea, first_w)?;
-                if ok {
-                    mem.write_bytes(aligned_ea + 4, &state.ls[aligned_lsa + 4..aligned_lsa + 128])?;
-                    state.mfc_atomic_stat = 0; // PUTLLC succeeded
-                } else {
-                    state.mfc_atomic_stat = 1; // PUTLLC reservation lost
-                }
+                let line: [u8; 128] = state.ls[aligned_lsa..aligned_lsa + 128].try_into().unwrap();
+                let ok = mem.store_conditional_128(0x8000_0000 | state.spu_id, aligned_ea, &line)?;
+                state.mfc_atomic_stat = if ok { 0 } else { 1 };
             }
         }
         _ => {}
