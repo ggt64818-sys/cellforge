@@ -1,0 +1,9 @@
+[package]
+name = "cellforge-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cellforge-memory = { path = "../cellforge-memory" }
+thiserror.workspace = true
+cpal.workspace = true
