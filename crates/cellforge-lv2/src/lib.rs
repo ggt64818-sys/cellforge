@@ -6,10 +6,12 @@ pub mod vfs;
 
 use std::collections::HashMap;
 
+use cellforge_audio::AudioEngine;
 use cellforge_input::InputManager;
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE};
 use cellforge_ppu::PpuThreadState;
 use cellforge_rsx::RsxEngine;
+use cellforge_spu::SpuThreadState;
 pub use hle::{HleFunction, HleRegistry, HLE_STUB_PAGE, HLE_SYSCALL_BASE};
 pub use sync::SyncTable;
 pub use thread::{Lv2Thread, ScheduleState, ThreadManager, ThreadStatus, WaitReason};
@@ -45,6 +47,9 @@ pub struct Lv2Kernel {
     pub hle: HleRegistry,
     pub rsx: RsxEngine,
     pub input: InputManager,
+    pub audio: AudioEngine,
+    pub spu_threads: HashMap<u32, SpuThreadState>,
+    pub(crate) next_spu_id: u32,
 }
 
 impl Default for Lv2Kernel {
@@ -66,6 +71,9 @@ impl Lv2Kernel {
             hle: HleRegistry::new(),
             rsx: RsxEngine::new(),
             input: InputManager::new(),
+            audio: AudioEngine::new(),
+            spu_threads: HashMap::new(),
+            next_spu_id: 1,
         }
     }
 

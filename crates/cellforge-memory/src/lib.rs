@@ -289,6 +289,48 @@ impl MemoryBus {
         });
         Ok(succeeded)
     }
+
+    /// Atomically reserves a 128-byte cache line and loads all 128 bytes (SPU MFC `GETLLAR`).
+    pub fn reserve_line_128(
+        &self,
+        thread_id: u32,
+        addr: u32,
+        out: &mut [u8; 128],
+    ) -> Result<(), MemoryError> {
+        let aligned = addr & !0x7F;
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(aligned, 128)?;
+        self.reservations.reserve(thread_id, aligned);
+        fence(Ordering::SeqCst);
+        let src = unsafe {
+            slice::from_raw_parts(self.base.add(aligned as usize).cast::<AtomicU8>(), 128)
+        };
+        for (dst_b, src_b) in out.iter_mut().zip(src.iter()) {
+            *dst_b = src_b.load(Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Atomically commits all 128 bytes if `thread_id`'s reservation on `addr & !0x7F` is still valid (SPU MFC `PUTLLC`).
+    pub fn store_conditional_128(
+        &self,
+        thread_id: u32,
+        addr: u32,
+        data: &[u8; 128],
+    ) -> Result<bool, MemoryError> {
+        let aligned = addr & !0x7F;
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(aligned, 128)?;
+        let succeeded = self.reservations.try_commit(thread_id, aligned, || {
+            let dst = unsafe {
+                slice::from_raw_parts(self.base.add(aligned as usize).cast::<AtomicU8>(), 128)
+            };
+            for (dst_b, &src_b) in dst.iter().zip(data.iter()) {
+                dst_b.store(src_b, Ordering::Relaxed);
+            }
+        });
+        Ok(succeeded)
+    }
 }
 
 #[cfg(test)]

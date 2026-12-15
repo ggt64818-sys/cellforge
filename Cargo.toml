@@ -3,8 +3,10 @@ resolver = "2"
 members = [
     "crates/cellforge-memory",
     "crates/cellforge-ppu",
+    "crates/cellforge-spu",
     "crates/cellforge-loader",
     "crates/cellforge-input",
+    "crates/cellforge-audio",
     "crates/cellforge-rsx",
     "crates/cellforge-lv2",
     "crates/cellforge-app",
@@ -25,3 +27,4 @@ ash-window = "0.13"
 raw-window-handle = "0.6"
 winit = "0.30"
 egui = "0.29"
+cpal = "0.15"

@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use cellforge_memory::{MemoryBus, MAIN_RAM_BASE, PAGE_SIZE};
 use cellforge_ppu::PpuThreadState;
 use cellforge_rsx::{DisplayBuffer, RSX_VRAM_BASE, RSX_VRAM_INITIAL_SIZE};
+use cellforge_spu::{SpuBackend, SpuInterpreter, SpuStepOutcome, SpuThreadState, SPU_LS_SIZE};
 
 use crate::hle::{HleFunction, HLE_SYSCALL_BASE};
 use crate::sync::{Lv2Cond, Lv2Mutex, Lv2Semaphore};
@@ -195,6 +196,23 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         141 => {
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             kernel.threads.yield_current();
+            SyscallOutcome::Continue
+        }
+        // sys_spu_initialize (169)
+        169 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_spu_thread_initialize (172): (out_id*, img_ls_addr, img_len, entry_pc)
+        172 => {
+            let ret = sys_spu_thread_initialize(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_spu_thread_group_start (173): (spu_id, max_steps) -> runs SPU thread synchronously
+        173 => {
+            let ret = sys_spu_thread_run(kernel, args[0] as u32, args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
         // cellFs syscalls (801..=818)
@@ -937,7 +955,202 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
+        HleFunction::CellAudioInit => {
+            let ret = match kernel.audio.init(mem) {
+                Ok(()) => CELL_OK,
+                Err(_) => CELL_ENOMEM,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioQuit => {
+            kernel.audio.quit();
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioPortOpen => {
+            let ret = hle_audio_port_open(kernel, args[0], args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioPortStart => {
+            let ret = match kernel.audio.port_start(args[0] as u32) {
+                Ok(()) => CELL_OK,
+                Err(_) => CELL_EINVAL,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioPortStop => {
+            let ret = match kernel.audio.port_stop(args[0] as u32) {
+                Ok(()) => CELL_OK,
+                Err(_) => CELL_EINVAL,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioPortClose => {
+            let ret = match kernel.audio.port_close(args[0] as u32) {
+                Ok(()) => CELL_OK,
+                Err(_) => CELL_EINVAL,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioGetPortConfig => {
+            let ret = hle_audio_get_port_config(kernel, args[0] as u32, args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSysutilGetSystemParamInt => {
+            let ret = hle_sysutil_get_param_int(args[0] as u32, args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
     }
+}
+
+fn sys_spu_thread_initialize(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
+    let Ok(out_id_addr) = u32::try_from(args[0]) else {
+        return CELL_EFAULT;
+    };
+    let Ok(img_addr) = u32::try_from(args[1]) else {
+        return CELL_EFAULT;
+    };
+    let Ok(img_len) = u32::try_from(args[2]) else {
+        return CELL_EINVAL;
+    };
+    let entry_pc = args[3] as u32;
+    if out_id_addr == 0 || !mem.is_mapped(out_id_addr, 4) || (img_len as usize) > SPU_LS_SIZE {
+        return CELL_EFAULT;
+    }
+
+    let id = kernel.next_spu_id;
+    kernel.next_spu_id = kernel.next_spu_id.wrapping_add(1).max(1);
+    let mut spu = SpuThreadState::new(id);
+    spu.pc = entry_pc;
+    if img_len > 0 && mem.read_bytes(img_addr, &mut spu.ls[..img_len as usize]).is_err() {
+        return CELL_EFAULT;
+    }
+    if mem.write_u32(out_id_addr, id).is_err() {
+        return CELL_EFAULT;
+    }
+    kernel.spu_threads.insert(id, spu);
+    CELL_OK
+}
+
+fn sys_spu_thread_run(kernel: &mut Lv2Kernel, spu_id: u32, max_steps: u64, mem: &MemoryBus) -> u64 {
+    let Some(spu) = kernel.spu_threads.get_mut(&spu_id) else {
+        return CELL_ESRCH;
+    };
+    let limit = if max_steps == 0 { 100_000 } else { max_steps };
+    let mut interp = SpuInterpreter;
+    for _ in 0..limit {
+        match interp.step(spu, mem) {
+            Ok(SpuStepOutcome::Continue) => {}
+            Ok(SpuStepOutcome::Stop(_)) => return CELL_OK,
+            Ok(SpuStepOutcome::Unimplemented(_)) => return CELL_EINVAL,
+            Err(_) => return CELL_EFAULT,
+        }
+    }
+    CELL_OK
+}
+
+fn hle_audio_port_open(
+    kernel: &mut Lv2Kernel,
+    param_ptr: u64,
+    out_port_ptr: u64,
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(p_addr) = u32::try_from(param_ptr) else {
+        return CELL_EFAULT;
+    };
+    let Ok(o_addr) = u32::try_from(out_port_ptr) else {
+        return CELL_EFAULT;
+    };
+    if p_addr == 0 || o_addr == 0 || !mem.is_mapped(p_addr, 32) || !mem.is_mapped(o_addr, 4) {
+        return CELL_EFAULT;
+    }
+    let Ok(n_channel) = mem.read_u64(p_addr) else {
+        return CELL_EFAULT;
+    };
+    let Ok(n_block) = mem.read_u64(p_addr + 8) else {
+        return CELL_EFAULT;
+    };
+    let Ok(attr) = mem.read_u64(p_addr + 16) else {
+        return CELL_EFAULT;
+    };
+    let Ok(ch_u32) = u32::try_from(n_channel) else {
+        return CELL_EINVAL;
+    };
+    let Ok(blk_u32) = u32::try_from(n_block) else {
+        return CELL_EINVAL;
+    };
+    // PS3 CELL_AUDIO_PORTATTR_INITLEVEL = 0x1000; otherwise level defaults to 1.0
+    let level = if (attr & 0x1000) != 0 {
+        mem.read_u32(p_addr + 24)
+            .map(f32::from_bits)
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    match kernel.audio.port_open(mem, ch_u32, blk_u32, level) {
+        Ok(port) => {
+            if mem.write_u32(o_addr, port).is_err() {
+                let _ = kernel.audio.port_close(port);
+                return CELL_EFAULT;
+            }
+            CELL_OK
+        }
+        Err(_) => CELL_EINVAL,
+    }
+}
+
+fn hle_audio_get_port_config(
+    kernel: &Lv2Kernel,
+    port: u32,
+    out_cfg_ptr: u64,
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(addr) = u32::try_from(out_cfg_ptr) else {
+        return CELL_EFAULT;
+    };
+    if addr == 0 || !mem.is_mapped(addr, 32) {
+        return CELL_EFAULT;
+    }
+    let Ok(cfg) = kernel.audio.get_port_config(port) else {
+        return CELL_EINVAL;
+    };
+    // CellAudioPortConfig (32 bytes BE): readIndexAddr(u32), status(u32), nChannel(u64), nBlock(u64), portSize(u32), portAddr(u32)
+    let mut buf = [0u8; 32];
+    buf[0..4].copy_from_slice(&cfg.read_index_addr.to_be_bytes());
+    buf[4..8].copy_from_slice(&cfg.status.to_be_bytes());
+    buf[8..16].copy_from_slice(&cfg.n_channel.to_be_bytes());
+    buf[16..24].copy_from_slice(&cfg.n_block.to_be_bytes());
+    buf[24..28].copy_from_slice(&cfg.port_size.to_be_bytes());
+    buf[28..32].copy_from_slice(&cfg.port_addr.to_be_bytes());
+    if mem.write_bytes(addr, &buf).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn hle_sysutil_get_param_int(id: u32, out_ptr: u64, mem: &MemoryBus) -> u64 {
+    let Ok(addr) = u32::try_from(out_ptr) else {
+        return CELL_EFAULT;
+    };
+    if addr == 0 || !mem.is_mapped(addr, 4) {
+        return CELL_EFAULT;
+    }
+    let val: i32 = match id {
+        0x0111 => 1, // CELL_SYSUTIL_SYSTEMPARAM_ID_LANG -> English (1)
+        0x0112 => 1, // ENTER_BUTTON_ASSIGN -> Cross (1)
+        _ => 0,
+    };
+    if mem.write_u32(addr, val as u32).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
 }
 
 fn hle_gcm_get_config(out_ptr: u64, mem: &MemoryBus) -> u64 {
