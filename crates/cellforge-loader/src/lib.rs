@@ -14,6 +14,8 @@ const PT_PROC_PRXPARAM: u32 = 0x6000_0002;
 pub enum LoaderError {
     #[error("invalid ELF magic")]
     InvalidMagic,
+    #[error("encrypted PS3 SELF container ('SCE\\0') detected — please provide a decrypted EBOOT.ELF in USRDIR/")]
+    EncryptedSelf,
     #[error("not a 64-bit big-endian ELF")]
     NotElf64BigEndian,
     #[error("unsupported ELF machine: {0} (expected EM_PPC64 = 21)")]
@@ -99,6 +101,9 @@ fn map_pages_covering(mem: &MemoryBus, vaddr: u32, mem_size: u32) -> Result<(), 
 pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderError> {
     if bytes.len() < ELF64_HEADER_SIZE {
         return Err(LoaderError::TruncatedFile);
+    }
+    if &bytes[0..4] == b"SCE\0" {
+        return Err(LoaderError::EncryptedSelf);
     }
     if &bytes[0..4] != b"\x7FELF" {
         return Err(LoaderError::InvalidMagic);
