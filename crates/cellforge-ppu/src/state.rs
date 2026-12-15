@@ -12,6 +12,7 @@ pub struct PpuThreadState {
     pub lr: u64,
     pub ctr: u64,
     pub pc: u64,
+    pub timebase: u64,
 }
 
 impl PpuThreadState {
@@ -28,6 +29,7 @@ impl PpuThreadState {
             lr: 0,
             ctr: 0,
             pc: 0,
+            timebase: 0,
         }
     }
 

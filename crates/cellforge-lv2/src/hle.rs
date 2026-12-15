@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use cellforge_memory::{MemoryBus, MemoryError, PAGE_SIZE};
 
 pub const HLE_SYSCALL_BASE: u64 = 0x10000;
+pub const HLE_UNRESOLVED_BASE: u64 = 0x20000;
 pub const HLE_STUB_PAGE: u32 = 0x0F00_0000;
+pub const HLE_OPD_PAGE: u32 = 0x0F01_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HleFunction {
@@ -35,11 +37,20 @@ pub enum HleFunction {
     CellAudioPortClose = 25,
     CellAudioGetPortConfig = 26,
     CellSysutilGetSystemParamInt = 27,
+    CellSysmoduleInitialize = 28,
+    CellSysmoduleLoadModule = 29,
+    CellSysmoduleUnloadModule = 30,
+    CellSysmoduleIsLoaded = 31,
+    SysPpuThreadGetId = 32,
+    SysLwmutexCreate = 33,
+    SysLwmutexDestroy = 34,
+    SysLwmutexLock = 35,
+    SysLwmutexUnlock = 36,
 }
 
 impl HleFunction {
     pub fn from_syscall_num(num: u64) -> Option<Self> {
-        if num < HLE_SYSCALL_BASE {
+        if !(HLE_SYSCALL_BASE..HLE_UNRESOLVED_BASE).contains(&num) {
             return None;
         }
         match num - HLE_SYSCALL_BASE {
@@ -71,6 +82,15 @@ impl HleFunction {
             25 => Some(Self::CellAudioPortClose),
             26 => Some(Self::CellAudioGetPortConfig),
             27 => Some(Self::CellSysutilGetSystemParamInt),
+            28 => Some(Self::CellSysmoduleInitialize),
+            29 => Some(Self::CellSysmoduleLoadModule),
+            30 => Some(Self::CellSysmoduleUnloadModule),
+            31 => Some(Self::CellSysmoduleIsLoaded),
+            32 => Some(Self::SysPpuThreadGetId),
+            33 => Some(Self::SysLwmutexCreate),
+            34 => Some(Self::SysLwmutexDestroy),
+            35 => Some(Self::SysLwmutexLock),
+            36 => Some(Self::SysLwmutexUnlock),
             _ => None,
         }
     }
@@ -78,7 +98,10 @@ impl HleFunction {
 
 pub struct HleRegistry {
     nid_to_stub: HashMap<(String, u32), u32>,
+    nid_to_opd: HashMap<(String, u32), u32>,
+    unresolved_names: Vec<(String, u32)>,
     next_stub_addr: u32,
+    next_opd_addr: u32,
 }
 
 impl Default for HleRegistry {
@@ -91,13 +114,19 @@ impl HleRegistry {
     pub fn new() -> Self {
         Self {
             nid_to_stub: HashMap::new(),
+            nid_to_opd: HashMap::new(),
+            unresolved_names: Vec::new(),
             next_stub_addr: HLE_STUB_PAGE,
+            next_opd_addr: HLE_OPD_PAGE,
         }
     }
 
     pub fn install_default_stubs(&mut self, mem: &MemoryBus) -> Result<(), MemoryError> {
         if !mem.is_mapped(HLE_STUB_PAGE, PAGE_SIZE) {
             mem.map_region(HLE_STUB_PAGE, PAGE_SIZE)?;
+        }
+        if !mem.is_mapped(HLE_OPD_PAGE, PAGE_SIZE) {
+            mem.map_region(HLE_OPD_PAGE, PAGE_SIZE)?;
         }
         let defaults: &[(&str, u32, HleFunction)] = &[
             ("cellSysutil", 0x189A_74DA, HleFunction::CellSysutilCheckCallback),
@@ -128,9 +157,25 @@ impl HleRegistry {
             ("cellAudio", 0x4129_FE2D, HleFunction::CellAudioPortClose),
             ("cellAudio", 0x74A6_6AF0, HleFunction::CellAudioGetPortConfig),
             ("cellSysutil", 0x40E8_95D3, HleFunction::CellSysutilGetSystemParamInt),
+            ("cellSysmodule", 0x63CA_D10C, HleFunction::CellSysmoduleInitialize),
+            ("cellSysmodule", 0x3226_7A31, HleFunction::CellSysmoduleLoadModule),
+            ("cellSysmodule", 0x112A_5EE9, HleFunction::CellSysmoduleUnloadModule),
+            ("cellSysmodule", 0x5A59_E258, HleFunction::CellSysmoduleIsLoaded),
+            ("sysPrxForUser", 0x350D_454E, HleFunction::SysPpuThreadGetId),
+            ("sysPrxForUser", 0x2F85_C0EF, HleFunction::SysLwmutexCreate),
+            ("sysPrxForUser", 0xC347_6D0C, HleFunction::SysLwmutexDestroy),
+            ("sysPrxForUser", 0x1573_DC3F, HleFunction::SysLwmutexLock),
+            ("sysPrxForUser", 0x1BC2_00F4, HleFunction::SysLwmutexUnlock),
+            // Real PS3 Sony PRX export name for cellFs* is "sys_fs"
+            ("sys_fs", 0x718B_F5F8, HleFunction::CellFsOpen),
+            ("sys_fs", 0x4D5F_F8E2, HleFunction::CellFsRead),
+            ("sys_fs", 0xECDC_F2AB, HleFunction::CellFsWrite),
+            ("sys_fs", 0x2CB5_1F0D, HleFunction::CellFsClose),
+            ("sys_fs", 0xA397_D042, HleFunction::CellFsLseek),
+            ("sys_fs", 0x7DE6_DCED, HleFunction::CellFsStat),
         ];
         for &(module, nid, func) in defaults {
-            self.install_stub(mem, module, nid, func)?;
+            self.install_stub(mem, module, nid, HLE_SYSCALL_BASE + func as u64)?;
         }
         Ok(())
     }
@@ -140,22 +185,20 @@ impl HleRegistry {
         mem: &MemoryBus,
         module: &str,
         nid: u32,
-        func: HleFunction,
-    ) -> Result<u32, MemoryError> {
+        sc_num_u64: u64,
+    ) -> Result<(u32, u32), MemoryError> {
         let addr = self.next_stub_addr;
+        let opd_addr = self.next_opd_addr;
         self.next_stub_addr += 16;
+        self.next_opd_addr += 8;
 
-        let sc_num = (HLE_SYSCALL_BASE + func as u64) as u32;
+        let sc_num = sc_num_u64 as u32;
         let hi = ((sc_num >> 16) & 0xFFFF) as u32;
         let lo = (sc_num & 0xFFFF) as u32;
 
-        // lis r11, hi  (addis r11, 0, hi)
         let lis_r11 = (15u32 << 26) | (11 << 21) | hi;
-        // ori r11, r11, lo
         let ori_r11 = (24u32 << 26) | (11 << 21) | (11 << 16) | lo;
-        // sc
         let sc = 0x4400_0002u32;
-        // blr
         let blr = 0x4E80_0020u32;
 
         mem.write_u32(addr, lis_r11)?;
@@ -163,12 +206,48 @@ impl HleRegistry {
         mem.write_u32(addr + 8, sc)?;
         mem.write_u32(addr + 12, blr)?;
 
+        // 32-bit PS3 OPD entry `{ u32 entry_pc, u32 toc }` for `.sceStub.text` trampolines
+        mem.write_u32(opd_addr, addr)?;
+        mem.write_u32(opd_addr + 4, 0)?;
+
         self.nid_to_stub.insert((module.to_owned(), nid), addr);
-        Ok(addr)
+        self.nid_to_opd.insert((module.to_owned(), nid), opd_addr);
+        Ok((addr, opd_addr))
     }
 
     pub fn lookup_stub_addr(&self, module: &str, nid: u32) -> Option<u32> {
         self.nid_to_stub.get(&(module.to_owned(), nid)).copied()
+    }
+
+    pub fn lookup_opd_addr(&self, module: &str, nid: u32) -> Option<u32> {
+        self.nid_to_opd.get(&(module.to_owned(), nid)).copied()
+    }
+
+    /// Allocates a diagnostic fallback stub for an unresolved NID so games log the missing
+    /// symbol and continue cleanly instead of jumping to address 0.
+    pub fn register_unresolved_stub(
+        &mut self,
+        mem: &MemoryBus,
+        module: &str,
+        nid: u32,
+    ) -> Result<u32, MemoryError> {
+        if let Some(opd) = self.lookup_opd_addr(module, nid) {
+            return Ok(opd);
+        }
+        let idx = self.unresolved_names.len() as u64;
+        self.unresolved_names.push((module.to_owned(), nid));
+        let (_, opd_addr) = self.install_stub(mem, module, nid, HLE_UNRESOLVED_BASE + idx)?;
+        Ok(opd_addr)
+    }
+
+    pub fn lookup_unresolved(&self, sc_num: u64) -> Option<(&str, u32)> {
+        if sc_num < HLE_UNRESOLVED_BASE {
+            return None;
+        }
+        let idx = (sc_num - HLE_UNRESOLVED_BASE) as usize;
+        self.unresolved_names
+            .get(idx)
+            .map(|(m, n)| (m.as_str(), *n))
     }
 }
 

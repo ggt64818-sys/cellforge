@@ -34,6 +34,20 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
     ];
 
     match num {
+        // sys_process_get_sdk_version (25)
+        25 => {
+            let ret = if let Ok(addr) = u32::try_from(args[1]) {
+                if addr != 0 && mem.write_u32(addr, 0x0045_0001).is_ok() {
+                    CELL_OK
+                } else {
+                    CELL_EFAULT
+                }
+            } else {
+                CELL_EFAULT
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
         // sys_ppu_thread_exit
         41 => {
             sys_ppu_thread_exit(kernel, tid, args[0], mem);
@@ -196,6 +210,28 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         141 => {
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             kernel.threads.yield_current();
+            SyscallOutcome::Continue
+        }
+        // sys_time_get_current_time (145)
+        145 => {
+            let ret = sys_time_get_current_time(args[0], args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_time_get_timebase_frequency (147) -> 79.8 MHz Cell PPU timebase
+        147 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 79_800_000;
+            SyscallOutcome::Continue
+        }
+        // sys_memory_get_user_memory_size (352)
+        352 => {
+            let ret = sys_memory_get_user_memory_size(kernel, args[0], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_memory_get_page_attribute (353)
+        353 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
         // sys_spu_initialize (169)
@@ -838,6 +874,11 @@ fn dispatch_hle(
     args: [u64; 6],
     mem: &MemoryBus,
 ) -> SyscallOutcome {
+    if let Some((module, nid)) = kernel.hle.lookup_unresolved(num) {
+        eprintln!("[HLE-STUB] unresolved {module}::0x{nid:08X} -> returning CELL_OK");
+        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+        return SyscallOutcome::Continue;
+    }
     let Some(func) = HleFunction::from_syscall_num(num) else {
         return SyscallOutcome::Unhandled(num);
     };
@@ -1007,7 +1048,73 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
+        HleFunction::CellSysmoduleInitialize
+        | HleFunction::CellSysmoduleLoadModule
+        | HleFunction::CellSysmoduleUnloadModule
+        | HleFunction::CellSysmoduleIsLoaded => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysPpuThreadGetId => {
+            let ret = if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.write_u64(out_addr, tid).is_ok() {
+                    CELL_OK
+                } else {
+                    CELL_EFAULT
+                }
+            } else {
+                CELL_EFAULT
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysLwmutexCreate
+        | HleFunction::SysLwmutexDestroy
+        | HleFunction::SysLwmutexLock
+        | HleFunction::SysLwmutexUnlock => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
     }
+}
+
+fn sys_time_get_current_time(sec_ptr: u64, nsec_ptr: u64, mem: &MemoryBus) -> u64 {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    if sec_ptr != 0 {
+        let Ok(a) = u32::try_from(sec_ptr) else {
+            return CELL_EFAULT;
+        };
+        if mem.write_u64(a, dur.as_secs()).is_err() {
+            return CELL_EFAULT;
+        }
+    }
+    if nsec_ptr != 0 {
+        let Ok(a) = u32::try_from(nsec_ptr) else {
+            return CELL_EFAULT;
+        };
+        if mem.write_u64(a, u64::from(dur.subsec_nanos())).is_err() {
+            return CELL_EFAULT;
+        }
+    }
+    CELL_OK
+}
+
+fn sys_memory_get_user_memory_size(kernel: &Lv2Kernel, out_ptr: u64, mem: &MemoryBus) -> u64 {
+    let Ok(addr) = u32::try_from(out_ptr) else {
+        return CELL_EFAULT;
+    };
+    if addr == 0 || !mem.is_mapped(addr, 8) {
+        return CELL_EFAULT;
+    }
+    let total: u32 = 213 * 1024 * 1024; // 213 MiB PS3 GameOS user RAM
+    let used: u32 = kernel.allocations.values().copied().sum();
+    let avail = total.saturating_sub(used);
+    if mem.write_u32(addr, total).is_err() || mem.write_u32(addr + 4, avail).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
 }
 
 fn sys_spu_thread_initialize(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {

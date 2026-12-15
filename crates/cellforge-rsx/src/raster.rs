@@ -5,6 +5,8 @@ use cellforge_memory::MemoryBus;
 use crate::{RsxEngine, RSX_VRAM_APERTURE_SIZE, RSX_VRAM_BASE};
 
 pub const CELL_GCM_PRIMITIVE_TRIANGLES: u32 = 5;
+pub const CELL_GCM_PRIMITIVE_TRIANGLE_STRIP: u32 = 6;
+pub const CELL_GCM_PRIMITIVE_TRIANGLE_FAN: u32 = 7;
 pub const CELL_GCM_PRIMITIVE_QUADS: u32 = 8;
 
 // Standard GL/NV40 blend factors
@@ -40,6 +42,7 @@ impl Default for RsxVertex {
 pub struct RsxTextureUnit {
     pub enabled: bool,
     pub offset: u32,
+    pub format: u8,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
@@ -83,6 +86,22 @@ pub fn draw_primitives(
                 raster_triangle(rsx, mem, tri[0], tri[1], tri[2]);
             }
         }
+        CELL_GCM_PRIMITIVE_TRIANGLE_STRIP => {
+            for i in 0..verts.len().saturating_sub(2) {
+                if i % 2 == 0 {
+                    raster_triangle(rsx, mem, verts[i], verts[i + 1], verts[i + 2]);
+                } else {
+                    raster_triangle(rsx, mem, verts[i + 1], verts[i], verts[i + 2]);
+                }
+            }
+        }
+        CELL_GCM_PRIMITIVE_TRIANGLE_FAN => {
+            if verts.len() >= 3 {
+                for i in 1..(verts.len() - 1) {
+                    raster_triangle(rsx, mem, verts[0], verts[i], verts[i + 1]);
+                }
+            }
+        }
         CELL_GCM_PRIMITIVE_QUADS => {
             for quad in verts.chunks_exact(4) {
                 raster_triangle(rsx, mem, quad[0], quad[1], quad[2]);
@@ -106,27 +125,7 @@ fn is_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
 }
 
 fn sample_tex0(tex: &RsxTextureUnit, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
-    if !tex.enabled || tex.width == 0 || tex.height == 0 || tex.pitch < tex.width * 4 {
-        return [1.0, 1.0, 1.0, 1.0];
-    }
-    let tx = ((u.clamp(0.0, 0.9999) * (tex.width as f32)) as u32).min(tex.width - 1);
-    let ty = ((v.clamp(0.0, 0.9999) * (tex.height as f32)) as u32).min(tex.height - 1);
-    let off = u64::from(tex.offset)
-        .saturating_add(u64::from(ty).saturating_mul(u64::from(tex.pitch)))
-        .saturating_add(u64::from(tx).saturating_mul(4));
-    if off.saturating_add(4) > u64::from(RSX_VRAM_APERTURE_SIZE) {
-        return [1.0, 1.0, 1.0, 1.0];
-    }
-    let Ok(argb) = mem.read_u32(RSX_VRAM_BASE + (off as u32)) else {
-        return [1.0, 1.0, 1.0, 1.0];
-    };
-    let [a, r, g, b] = argb.to_be_bytes();
-    [
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        f32::from(a) / 255.0,
-    ]
+    crate::texture::sample_texture(tex, mem, u, v)
 }
 
 #[inline]

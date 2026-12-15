@@ -1,6 +1,7 @@
 pub mod fifo;
 pub mod raster;
 pub mod spirv;
+pub mod texture;
 pub mod vulkan;
 
 use cellforge_memory::{MemoryBus, MemoryError};
@@ -319,6 +320,7 @@ mod tests {
         rsx.tex0 = raster::RsxTextureUnit {
             enabled: true,
             offset: tex_off,
+            format: texture::CELL_GCM_TEXTURE_A8R8G8B8,
             width: 2,
             height: 2,
             pitch: 8,

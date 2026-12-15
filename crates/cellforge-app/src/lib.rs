@@ -3,13 +3,14 @@ pub mod gui;
 use std::path::PathBuf;
 
 use cellforge_input::InputManager;
-use cellforge_loader::{load_elf64, LoaderError};
+use cellforge_loader::{load_elf64, prx, LoaderError};
 use cellforge_lv2::{Lv2Kernel, ScheduleState, SyscallOutcome};
-use cellforge_memory::{MemoryBus, MemoryError, STACK_BASE};
+use cellforge_memory::{MemoryBus, MemoryError, PAGE_SIZE, STACK_BASE};
 use cellforge_ppu::{PpuBackend, PpuInterpreter, PpuThreadState, StepOutcome};
 use cellforge_rsx::{PresentedFrame, RsxStats};
 
 const STACK_SIZE: u32 = 0x10_0000; // 1 MiB PPU main thread stack
+const TLS_BASE: u32 = 0x2F00_0000;
 const DEFAULT_SLICE: u64 = 64;
 
 #[derive(Debug, Clone)]
@@ -73,7 +74,52 @@ impl EmulatorSession {
             kernel.vfs.mount(prefix, host_root.clone());
         }
         kernel.hle.install_default_stubs(&mem)?;
-        kernel.spawn_main_thread(image.entry_pc, image.entry_toc, STACK_BASE, STACK_SIZE);
+
+        // Automatically link PS3 PRX NID imports if PT_PROC_PRXPARAM was present
+        if !image.imports.is_empty() {
+            let mut resolved = 0usize;
+            let mut unresolved = 0usize;
+            for module in &image.imports {
+                for func in &module.functions {
+                    let opd_addr = if let Some(opd) = kernel.hle.lookup_opd_addr(&module.name, func.nid) {
+                        resolved += 1;
+                        opd
+                    } else {
+                        unresolved += 1;
+                        kernel
+                            .hle
+                            .register_unresolved_stub(&mem, &module.name, func.nid)?
+                    };
+                    mem.write_u32(func.fstub_slot_addr, opd_addr)?;
+                }
+            }
+            if cfg.trace {
+                eprintln!(
+                    "[CELLFORGE] PRX auto-link: {resolved} resolved, {unresolved} stubbed"
+                );
+            }
+        }
+
+        let main_tid =
+            kernel.spawn_main_thread(image.entry_pc, image.entry_toc, STACK_BASE, STACK_SIZE);
+
+        // Initialize PowerPC64 TLS pointer (r13) if PT_TLS segment is present
+        if let Some(tls) = image.tls {
+            let tls_alloc = ((tls.mem_size.max(PAGE_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
+            if !mem.is_mapped(TLS_BASE, tls_alloc) {
+                mem.map_region(TLS_BASE, tls_alloc)?;
+            }
+            if tls.file_size > 0 {
+                let mut init_data = vec![0u8; tls.file_size as usize];
+                if mem.read_bytes(tls.vaddr, &mut init_data).is_ok() {
+                    let _ = mem.write_bytes(TLS_BASE, &init_data);
+                }
+            }
+            if let Some(t) = kernel.threads.threads.get_mut(&main_tid) {
+                t.state.gpr[13] = u64::from(TLS_BASE + 0x7000);
+            }
+        }
+        let _ = prx::PT_PROC_PRXPARAM;
 
         Ok(Self {
             mem,

@@ -7,11 +7,15 @@ use cellforge_loader::test_elf;
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "cellforge", about = "CellForge PlayStation 3 Emulator (Phase 2)")]
+#[command(name = "cellforge", about = "CellForge PlayStation 3 Emulator (Phase 3B)")]
 struct Cli {
     /// Path to a decrypted Big-Endian PPC64 PS3 ELF file
-    #[arg(conflicts_with_all = ["demo", "demo_2d"])]
+    #[arg(conflicts_with_all = ["demo", "demo_2d", "game_dir"])]
     elf: Option<PathBuf>,
+
+    /// Path to an extracted PS3_GAME directory (auto-mounts /dev_bdvd and locates USRDIR/EBOOT.ELF)
+    #[arg(long, conflicts_with_all = ["demo", "demo_2d"])]
+    game_dir: Option<PathBuf>,
 
     /// Run built-in synthetic PS3 PPU Hello World ELF (headless)
     #[arg(long, conflicts_with = "demo_2d")]
@@ -49,10 +53,39 @@ struct Cli {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    let mut auto_mounts: Vec<(String, PathBuf)> = Vec::new();
+
     let (elf_bytes, default_windowed) = if cli.demo {
         (test_elf::build_hello_world_elf(), false)
     } else if cli.demo_2d {
         (test_elf::build_demo_2d_elf(), true)
+    } else if let Some(game_dir) = cli.game_dir {
+        let ps3_game = if game_dir.join("USRDIR").exists() {
+            game_dir.clone()
+        } else if game_dir.join("PS3_GAME").join("USRDIR").exists() {
+            game_dir.join("PS3_GAME")
+        } else {
+            game_dir.clone()
+        };
+        let bdvd_root = ps3_game.parent().unwrap_or(&ps3_game).to_path_buf();
+        auto_mounts.push(("/dev_bdvd".to_owned(), bdvd_root));
+        auto_mounts.push(("/app_home".to_owned(), ps3_game.clone()));
+
+        let candidate_elf = ps3_game.join("USRDIR").join("EBOOT.ELF");
+        let candidate_bin = ps3_game.join("USRDIR").join("EBOOT.BIN");
+        let target = if candidate_elf.exists() {
+            candidate_elf
+        } else {
+            candidate_bin
+        };
+        eprintln!("[CELLFORGE] Loading PS3_GAME executable: {}", target.display());
+        match fs::read(&target) {
+            Ok(bytes) => (bytes, !cli.headless),
+            Err(err) => {
+                eprintln!("cellforge: failed to read '{}': {err}", target.display());
+                return ExitCode::FAILURE;
+            }
+        }
     } else if let Some(path) = cli.elf {
         match fs::read(&path) {
             Ok(bytes) => (bytes, !cli.headless),
@@ -62,13 +95,17 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        eprintln!("cellforge: pass an ELF file path, --demo, or --demo-2d");
+        eprintln!("cellforge: pass an ELF file, --game-dir <PS3_GAME>, --demo, or --demo-2d");
         return ExitCode::FAILURE;
     };
 
-    let mut mounts = Vec::new();
+    let mut mounts = auto_mounts;
     if let Some(hdd0) = cli.hdd0 {
         mounts.push(("/dev_hdd0".to_owned(), hdd0));
+    } else {
+        let local_hdd0 = PathBuf::from("dev_hdd0");
+        let _ = fs::create_dir_all(&local_hdd0);
+        mounts.push(("/dev_hdd0".to_owned(), local_hdd0));
     }
     if let Some(bdvd) = cli.bdvd {
         mounts.push(("/dev_bdvd".to_owned(), bdvd));
