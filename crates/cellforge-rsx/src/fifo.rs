@@ -9,6 +9,17 @@ pub const NV4097_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0200;
 pub const NV4097_SET_SURFACE_CLIP_VERTICAL: u32 = 0x0204;
 pub const NV4097_SET_SURFACE_COLOR_AOFFSET: u32 = 0x0210;
 pub const NV4097_SET_SURFACE_COLOR_APITCH: u32 = 0x0214;
+pub const NV4097_SET_BLEND_ENABLE: u32 = 0x0310;
+pub const NV4097_SET_BLEND_FUNC_SFACTOR: u32 = 0x0344;
+pub const NV4097_SET_BLEND_FUNC_DFACTOR: u32 = 0x0348;
+pub const NV4097_SET_SCISSOR_HORIZONTAL: u32 = 0x08C0;
+pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x08C4;
+pub const NV4097_SET_BEGIN_END: u32 = 0x1808;
+pub const NV4097_SET_TEXTURE_CONTROL3: u32 = 0x1840;
+pub const NV4097_SET_TEXTURE_OFFSET: u32 = 0x1A00;
+pub const NV4097_SET_TEXTURE_CONTROL0: u32 = 0x1A0C;
+pub const NV4097_SET_TEXTURE_IMAGE_RECT: u32 = 0x1A18;
+pub const NV4097_SET_VERTEX_DATA4F_M: u32 = 0x1C00;
 pub const NV4097_SET_COLOR_CLEAR_VALUE: u32 = 0x1D90;
 pub const NV4097_CLEAR_SURFACE: u32 = 0x1D94;
 
@@ -98,6 +109,66 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         }
         NV4097_SET_SURFACE_COLOR_APITCH => {
             rsx.surface_color_pitch = arg;
+        }
+        NV4097_SET_BLEND_ENABLE => {
+            rsx.blend.enabled = arg != 0;
+        }
+        NV4097_SET_BLEND_FUNC_SFACTOR => {
+            rsx.blend.sfactor = arg;
+        }
+        NV4097_SET_BLEND_FUNC_DFACTOR => {
+            rsx.blend.dfactor = arg;
+        }
+        NV4097_SET_SCISSOR_HORIZONTAL => {
+            rsx.scissor.enabled = true;
+            rsx.scissor.x = arg & 0xFFFF;
+            rsx.scissor.w = (arg >> 16) & 0xFFFF;
+        }
+        NV4097_SET_SCISSOR_VERTICAL => {
+            rsx.scissor.enabled = true;
+            rsx.scissor.y = arg & 0xFFFF;
+            rsx.scissor.h = (arg >> 16) & 0xFFFF;
+        }
+        NV4097_SET_TEXTURE_OFFSET => {
+            rsx.tex0.offset = arg;
+        }
+        NV4097_SET_TEXTURE_CONTROL0 => {
+            rsx.tex0.enabled = (arg & (1 << 31)) != 0;
+        }
+        NV4097_SET_TEXTURE_IMAGE_RECT => {
+            rsx.tex0.width = (arg >> 16) & 0xFFFF;
+            rsx.tex0.height = arg & 0xFFFF;
+        }
+        NV4097_SET_TEXTURE_CONTROL3 => {
+            rsx.tex0.pitch = arg & 0xFFFFF;
+        }
+        NV4097_SET_BEGIN_END => {
+            if arg == 0 {
+                let mode = rsx.begin_mode;
+                let verts = std::mem::take(&mut rsx.immediate_verts);
+                crate::raster::draw_primitives(rsx, mem, mode, &verts);
+                rsx.begin_mode = 0;
+            } else {
+                rsx.begin_mode = arg;
+                rsx.immediate_verts.clear();
+            }
+        }
+        m if (NV4097_SET_VERTEX_DATA4F_M..NV4097_SET_VERTEX_DATA4F_M + 0x100).contains(&m) => {
+            let rel = (m - NV4097_SET_VERTEX_DATA4F_M) / 4;
+            let attr = (rel / 4) as usize;
+            let comp = (rel % 4) as usize;
+            let val = f32::from_bits(arg);
+            match attr {
+                0 => {
+                    rsx.cur_vertex.pos[comp] = val;
+                    if comp == 3 {
+                        rsx.immediate_verts.push(rsx.cur_vertex);
+                    }
+                }
+                3 => rsx.cur_vertex.color[comp] = val,
+                8 if comp < 2 => rsx.cur_vertex.uv[comp] = val,
+                _ => {}
+            }
         }
         NV4097_SET_COLOR_CLEAR_VALUE => {
             rsx.clear_color_argb = arg;

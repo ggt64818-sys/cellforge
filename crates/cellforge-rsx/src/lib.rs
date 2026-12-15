@@ -1,4 +1,5 @@
 pub mod fifo;
+pub mod raster;
 pub mod spirv;
 pub mod vulkan;
 
@@ -56,6 +57,14 @@ pub struct RsxEngine {
     pub surface_color_offset: u32,
     pub surface_color_pitch: u32,
     pub clear_color_argb: u32,
+    pub tex0: raster::RsxTextureUnit,
+    pub blend: raster::RsxBlendState,
+    pub scissor: raster::RsxScissor,
+    pub begin_mode: u32,
+    pub cur_vertex: raster::RsxVertex,
+    pub cur_attr_idx: usize,
+    pub cur_attr_comp: usize,
+    pub immediate_verts: Vec<raster::RsxVertex>,
 }
 
 impl Default for RsxEngine {
@@ -79,6 +88,14 @@ impl RsxEngine {
             surface_color_offset: 0,
             surface_color_pitch: 0,
             clear_color_argb: 0xFF00_0000,
+            tex0: raster::RsxTextureUnit::default(),
+            blend: raster::RsxBlendState::default(),
+            scissor: raster::RsxScissor::default(),
+            begin_mode: 0,
+            cur_vertex: raster::RsxVertex::default(),
+            cur_attr_idx: 0,
+            cur_attr_comp: 0,
+            immediate_verts: Vec::new(),
         }
     }
 
@@ -270,5 +287,95 @@ mod tests {
         ] {
             spirv::validate_spv_structure(&spv).unwrap();
         }
+    }
+
+    #[test]
+    fn test_rsx_textured_alpha_blended_quad_rasterization() {
+        let mem = MemoryBus::new().unwrap();
+        let mut rsx = RsxEngine::new();
+        rsx.init_vram(&mem).unwrap();
+
+        let fb_off = 0x0010_0000;
+        let tex_off = 0x0020_0000;
+        // 2x2 texture filled with 50% alpha red (0x80FF_0000)
+        for i in 0..4u32 {
+            mem.write_u32(RSX_VRAM_BASE + tex_off + i * 4, 0x80FF_0000)
+                .unwrap();
+        }
+
+        rsx.surface_color_offset = fb_off;
+        rsx.surface_color_pitch = 32 * 4;
+        rsx.surface_clip_w = 32;
+        rsx.surface_clip_h = 32;
+        rsx.clear_color_argb = 0xFF00_00FF; // solid blue background
+        // Clear via FIFO
+        let fifo_base = RSX_VRAM_BASE + 0x0001_0000;
+        mem.write_u32(fifo_base, (1 << 18) | fifo::NV4097_CLEAR_SURFACE)
+            .unwrap();
+        mem.write_u32(fifo_base + 4, 0xF0).unwrap();
+        rsx.process_fifo(&mem, fifo_base, fifo_base + 8, 16);
+
+        // Configure texture + alpha blend and draw 10x10 quad at (4,4)..(14,14)
+        rsx.tex0 = raster::RsxTextureUnit {
+            enabled: true,
+            offset: tex_off,
+            width: 2,
+            height: 2,
+            pitch: 8,
+        };
+        rsx.blend.enabled = true;
+        let verts = [
+            raster::RsxVertex { pos: [4.0, 4.0, 0.0, 1.0], color: [1.0; 4], uv: [0.0, 0.0] },
+            raster::RsxVertex { pos: [14.0, 4.0, 0.0, 1.0], color: [1.0; 4], uv: [1.0, 0.0] },
+            raster::RsxVertex { pos: [14.0, 14.0, 0.0, 1.0], color: [1.0; 4], uv: [1.0, 1.0] },
+            raster::RsxVertex { pos: [4.0, 14.0, 0.0, 1.0], color: [1.0; 4], uv: [0.0, 1.0] },
+        ];
+        raster::draw_primitives(&rsx, &mem, raster::CELL_GCM_PRIMITIVE_QUADS, &verts);
+
+        // Outside quad (0,0) stays pure blue (0xFF00_00FF)
+        assert_eq!(mem.read_u32(RSX_VRAM_BASE + fb_off).unwrap(), 0xFF00_00FF);
+        // Inside quad (8,8) is ~50% red + ~50% blue => R ~= 128, G == 0, B ~= 127
+        let blended = mem
+            .read_u32(RSX_VRAM_BASE + fb_off + 8 * 32 * 4 + 8 * 4)
+            .unwrap()
+            .to_be_bytes();
+        assert!((blended[1] as i32 - 128).abs() <= 2, "R={}", blended[1]);
+        assert_eq!(blended[2], 0);
+        assert!((blended[3] as i32 - 127).abs() <= 2, "B={}", blended[3]);
+    }
+
+    #[test]
+    fn test_rsx_scissor_clips_triangles() {
+        let mem = MemoryBus::new().unwrap();
+        let mut rsx = RsxEngine::new();
+        rsx.init_vram(&mem).unwrap();
+        let fb_off = 0x0010_0000;
+        rsx.surface_color_offset = fb_off;
+        rsx.surface_color_pitch = 32 * 4;
+        rsx.surface_clip_w = 32;
+        rsx.surface_clip_h = 32;
+        rsx.scissor = raster::RsxScissor {
+            enabled: true,
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+        };
+        let verts = [
+            raster::RsxVertex { pos: [0.0, 0.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0] },
+            raster::RsxVertex { pos: [20.0, 0.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0] },
+            raster::RsxVertex { pos: [0.0, 20.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0] },
+        ];
+        raster::draw_primitives(&rsx, &mem, raster::CELL_GCM_PRIMITIVE_TRIANGLES, &verts);
+        // (2,2) inside scissor -> green
+        assert_eq!(
+            mem.read_u32(RSX_VRAM_BASE + fb_off + 2 * 32 * 4 + 2 * 4).unwrap(),
+            0xFF00_FF00
+        );
+        // (10,2) inside triangle but outside scissor -> untouched (0)
+        assert_eq!(
+            mem.read_u32(RSX_VRAM_BASE + fb_off + 2 * 32 * 4 + 10 * 4).unwrap(),
+            0
+        );
     }
 }
