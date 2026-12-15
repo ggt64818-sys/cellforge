@@ -212,14 +212,24 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
     let opd_addr = u32::try_from(e_entry).map_err(|_| LoaderError::InvalidSegment)?;
     let mut opd_buf = [0u8; 16];
     mem.read_bytes(opd_addr, &mut opd_buf)?;
-    let entry_pc = u64::from_be_bytes(opd_buf[0..8].try_into().unwrap());
-    let entry_toc = u64::from_be_bytes(opd_buf[8..16].try_into().unwrap());
+    let w0 = u32::from_be_bytes(opd_buf[0..4].try_into().unwrap());
+    let w1 = u32::from_be_bytes(opd_buf[4..8].try_into().unwrap());
+    // Real PS3 PPC64 ELFs use 32-bit OPD `{ u32 entry_pc, u32 entry_toc }`;
+    // if w0 == 0, fall back to 64-bit OPD `{ u64 entry_pc, u64 entry_toc }`.
+    let (entry_pc, entry_toc) = if w0 != 0 {
+        (u64::from(w0), u64::from(w1))
+    } else {
+        (
+            u64::from_be_bytes(opd_buf[0..8].try_into().unwrap()),
+            u64::from_be_bytes(opd_buf[8..16].try_into().unwrap()),
+        )
+    };
 
     // Parse PS3 sys_process_prx_info_t (PT_PROC_PRXPARAM) if present:
-    // stub_start @ +0x24, stub_end @ +0x28
+    // libstub_start @ +0x18, libstub_end @ +0x1C
     let mut imports = Vec::new();
     if let Some(pp) = prx_param_vaddr {
-        if let (Ok(stub_start), Ok(stub_end)) = (mem.read_u32(pp + 0x24), mem.read_u32(pp + 0x28)) {
+        if let (Ok(stub_start), Ok(stub_end)) = (mem.read_u32(pp + 0x18), mem.read_u32(pp + 0x1C)) {
             if stub_start != 0 && stub_end > stub_start {
                 if let Ok(parsed) = prx::parse_prx_imports(mem, stub_start, stub_end) {
                     imports = parsed;

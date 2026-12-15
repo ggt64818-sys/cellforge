@@ -11,6 +11,7 @@ use cellforge_rsx::{PresentedFrame, RsxStats};
 
 const STACK_SIZE: u32 = 0x10_0000; // 1 MiB PPU main thread stack
 const TLS_BASE: u32 = 0x2F00_0000;
+const ARGS_BASE: u32 = 0x2F80_0000;
 const DEFAULT_SLICE: u64 = 64;
 
 #[derive(Debug, Clone)]
@@ -103,6 +104,24 @@ impl EmulatorSession {
         let main_tid =
             kernel.spawn_main_thread(image.entry_pc, image.entry_toc, STACK_BASE, STACK_SIZE);
 
+        // Set up PS3 _start arguments (argc, argv, envp) and thread/TLS handoff registers
+        if !mem.is_mapped(ARGS_BASE, PAGE_SIZE) {
+            mem.map_region(ARGS_BASE, PAGE_SIZE)?;
+        }
+        let prog_name_addr = ARGS_BASE + 0x100;
+        let envp_addr = ARGS_BASE + 0x040;
+        mem.write_bytes(prog_name_addr, b"/app_home/EBOOT.ELF\0")?;
+        mem.write_u64(ARGS_BASE, u64::from(prog_name_addr))?;
+        mem.write_u64(ARGS_BASE + 8, 0)?;
+        mem.write_u64(envp_addr, 0)?;
+        if let Some(t) = kernel.threads.threads.get_mut(&main_tid) {
+            t.state.gpr[3] = 1; // argc
+            t.state.gpr[4] = u64::from(ARGS_BASE); // argv
+            t.state.gpr[5] = u64::from(envp_addr); // envp
+            t.state.gpr[6] = 0;
+            t.state.gpr[7] = main_tid;
+        }
+
         // Initialize PowerPC64 TLS pointer (r13) if PT_TLS segment is present
         if let Some(tls) = image.tls {
             let tls_alloc = ((tls.mem_size.max(PAGE_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
@@ -116,6 +135,9 @@ impl EmulatorSession {
                 }
             }
             if let Some(t) = kernel.threads.threads.get_mut(&main_tid) {
+                t.state.gpr[8] = u64::from(tls.vaddr);
+                t.state.gpr[9] = u64::from(tls.file_size);
+                t.state.gpr[10] = u64::from(tls.mem_size);
                 t.state.gpr[13] = u64::from(TLS_BASE + 0x7000);
             }
         }

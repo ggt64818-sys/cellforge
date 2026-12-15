@@ -293,6 +293,11 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
+        // syscall_988 (PS3 CRT debug/exit hook -> CELL_OK)
+        988 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         n if n >= HLE_SYSCALL_BASE => dispatch_hle(kernel, tid, n, args, mem),
         _ => {
             let mut state = kernel.threads.threads[&tid].state.clone();

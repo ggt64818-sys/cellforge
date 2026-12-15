@@ -1,4 +1,6 @@
 /target/
 /.superpowers/
+/tests_data/
+/dev_hdd0/
 **/*.rs.bk
 *.pdb

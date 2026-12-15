@@ -352,26 +352,51 @@ impl PpuBackend for PpuInterpreter {
                 update_cr0(state, res);
                 state.pc = next_pc;
             }
-            // op 30: rldicl / rldicr
+            // op 30: rldicl / rldicr / rldic / rldimi / rldcl / rldcr
             30 => {
                 let rs = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
-                let sh = bits(insn, 16, 20) | (bits(insn, 30, 30) << 5);
                 let mb_me_raw = bits(insn, 21, 26);
                 let m = ((mb_me_raw & 1) << 5) | (mb_me_raw >> 1);
                 let xo = bits(insn, 27, 29);
                 let rc = bits(insn, 31, 31) != 0;
-                let rot = state.gpr[rs].rotate_left(sh);
+                let mask64 = |mb: u32, me: u32| -> u64 {
+                    let m1 = u64::MAX >> mb;
+                    let m2 = u64::MAX << (63 - me);
+                    if mb <= me { m1 & m2 } else { m1 | m2 }
+                };
                 let res = match xo {
                     // rldicl
                     0 => {
-                        let mask = u64::MAX >> m;
-                        rot & mask
+                        let sh = bits(insn, 16, 20) | (bits(insn, 30, 30) << 5);
+                        state.gpr[rs].rotate_left(sh) & (u64::MAX >> m)
                     }
                     // rldicr
                     1 => {
-                        let mask = u64::MAX << (63 - m);
-                        rot & mask
+                        let sh = bits(insn, 16, 20) | (bits(insn, 30, 30) << 5);
+                        state.gpr[rs].rotate_left(sh) & (u64::MAX << (63 - m))
+                    }
+                    // rldic
+                    2 => {
+                        let sh = bits(insn, 16, 20) | (bits(insn, 30, 30) << 5);
+                        state.gpr[rs].rotate_left(sh) & mask64(m, 63 - sh)
+                    }
+                    // rldimi
+                    3 => {
+                        let sh = bits(insn, 16, 20) | (bits(insn, 30, 30) << 5);
+                        let mask = mask64(m, 63 - sh);
+                        (state.gpr[rs].rotate_left(sh) & mask) | (state.gpr[ra] & !mask)
+                    }
+                    // rldcl / rldcr (MDS-form)
+                    4 => {
+                        let rb = bits(insn, 16, 20) as usize;
+                        let sh = (state.gpr[rb] & 0x3F) as u32;
+                        let rot = state.gpr[rs].rotate_left(sh);
+                        if bits(insn, 30, 30) == 0 {
+                            rot & (u64::MAX >> m)
+                        } else {
+                            rot & (u64::MAX << (63 - m))
+                        }
                     }
                     _ => return Ok(StepOutcome::Unimplemented(insn)),
                 };
@@ -794,6 +819,198 @@ impl PpuBackend for PpuInterpreter {
                     // extsw
                     986 => {
                         let res = i64::from(state.gpr[rt] as i32) as u64;
+                        state.gpr[ra] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // Cache maintenance & memory barrier hints: dcbst, dcbf, dcbtst, dcbt, sync/lwsync, eieio, icbi
+                    54 | 86 | 246 | 278 | 598 | 854 | 982 => {}
+                    // dcbz (zero 128-byte cache line on Cell PPU)
+                    1014 => {
+                        let addr = ea_indexed(state, ra, rb)? & !0x7Fu32;
+                        mem.write_bytes(addr, &[0u8; 128])?;
+                    }
+                    // subfc
+                    8 => {
+                        let a = state.gpr[ra];
+                        let b = state.gpr[rb];
+                        let (res, borrow) = b.overflowing_sub(a);
+                        state.set_xer_ca(!borrow);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // mulhdu
+                    9 => {
+                        let res = ((u128::from(state.gpr[ra]) * u128::from(state.gpr[rb])) >> 64) as u64;
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // addc
+                    10 => {
+                        let (res, carry) = state.gpr[ra].overflowing_add(state.gpr[rb]);
+                        state.set_xer_ca(carry);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // andc
+                    60 => {
+                        let res = state.gpr[rt] & !state.gpr[rb];
+                        state.gpr[ra] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // mulhd
+                    73 => {
+                        let res = ((i128::from(state.gpr[ra] as i64) * i128::from(state.gpr[rb] as i64)) >> 64) as u64;
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // nor
+                    124 => {
+                        let res = !(state.gpr[rt] | state.gpr[rb]);
+                        state.gpr[ra] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // subfe
+                    136 => {
+                        let ca = u64::from(state.xer_ca());
+                        let sum = u128::from(!state.gpr[ra]) + u128::from(state.gpr[rb]) + u128::from(ca);
+                        let res = sum as u64;
+                        state.set_xer_ca((sum >> 64) != 0);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // adde
+                    138 => {
+                        let ca = u64::from(state.xer_ca());
+                        let sum = u128::from(state.gpr[ra]) + u128::from(state.gpr[rb]) + u128::from(ca);
+                        let res = sum as u64;
+                        state.set_xer_ca((sum >> 64) != 0);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // subfze
+                    200 => {
+                        let ca = u64::from(state.xer_ca());
+                        let sum = u128::from(!state.gpr[ra]) + u128::from(ca);
+                        let res = sum as u64;
+                        state.set_xer_ca((sum >> 64) != 0);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // addze
+                    202 => {
+                        let ca = u64::from(state.xer_ca());
+                        let (res, carry) = state.gpr[ra].overflowing_add(ca);
+                        state.set_xer_ca(carry);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // subfme
+                    232 => {
+                        let ca = u64::from(state.xer_ca());
+                        let sum = u128::from(!state.gpr[ra]) + u128::from(u64::MAX) + u128::from(ca);
+                        let res = sum as u64;
+                        state.set_xer_ca((sum >> 64) != 0);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // addme
+                    234 => {
+                        let ca = u64::from(state.xer_ca());
+                        let sum = u128::from(state.gpr[ra]) + u128::from(u64::MAX) + u128::from(ca);
+                        let res = sum as u64;
+                        state.set_xer_ca((sum >> 64) != 0);
+                        state.gpr[rt] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // eqv
+                    284 => {
+                        let res = !(state.gpr[rt] ^ state.gpr[rb]);
+                        state.gpr[ra] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // lwax
+                    341 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        state.gpr[rt] = i64::from(mem.read_u32(addr)? as i32) as u64;
+                    }
+                    // lhax
+                    343 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        state.gpr[rt] = i64::from(mem.read_u16(addr)? as i16) as u64;
+                    }
+                    // orc
+                    412 => {
+                        let res = state.gpr[rt] | !state.gpr[rb];
+                        state.gpr[ra] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // nand
+                    476 => {
+                        let res = !(state.gpr[rt] & state.gpr[rb]);
+                        state.gpr[ra] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // sraw
+                    792 => {
+                        let sh = (state.gpr[rb] & 0x3F) as u32;
+                        let v = state.gpr[rt] as i32;
+                        let (res, ca) = if sh >= 32 {
+                            (if v < 0 { u64::MAX } else { 0 }, v < 0)
+                        } else {
+                            let r = i64::from(v >> sh) as u64;
+                            let c = v < 0 && sh > 0 && ((v as u32) & ((1u32 << sh) - 1)) != 0;
+                            (r, c)
+                        };
+                        state.set_xer_ca(ca);
+                        state.gpr[ra] = res;
+                        if rc {
+                            update_cr0(state, res);
+                        }
+                    }
+                    // srad
+                    794 => {
+                        let sh = (state.gpr[rb] & 0x7F) as u32;
+                        let v = state.gpr[rt] as i64;
+                        let (res, ca) = if sh >= 64 {
+                            (if v < 0 { u64::MAX } else { 0 }, v < 0)
+                        } else {
+                            let r = (v >> sh) as u64;
+                            let c = v < 0 && sh > 0 && ((v as u64) & ((1u64 << sh) - 1)) != 0;
+                            (r, c)
+                        };
+                        state.set_xer_ca(ca);
                         state.gpr[ra] = res;
                         if rc {
                             update_cr0(state, res);
