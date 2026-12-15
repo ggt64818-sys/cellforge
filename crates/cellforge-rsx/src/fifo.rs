@@ -17,6 +17,7 @@ pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x08C4;
 pub const NV4097_SET_BEGIN_END: u32 = 0x1808;
 pub const NV4097_SET_TEXTURE_CONTROL3: u32 = 0x1840;
 pub const NV4097_SET_TEXTURE_OFFSET: u32 = 0x1A00;
+pub const NV4097_SET_TEXTURE_FORMAT: u32 = 0x1A04;
 pub const NV4097_SET_TEXTURE_CONTROL0: u32 = 0x1A0C;
 pub const NV4097_SET_TEXTURE_IMAGE_RECT: u32 = 0x1A18;
 pub const NV4097_SET_VERTEX_DATA4F_M: u32 = 0x1C00;
@@ -131,6 +132,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         }
         NV4097_SET_TEXTURE_OFFSET => {
             rsx.tex0.offset = arg;
+        }
+        NV4097_SET_TEXTURE_FORMAT => {
+            rsx.tex0.format = ((arg >> 8) & 0xFF) as u8;
         }
         NV4097_SET_TEXTURE_CONTROL0 => {
             rsx.tex0.enabled = (arg & (1 << 31)) != 0;

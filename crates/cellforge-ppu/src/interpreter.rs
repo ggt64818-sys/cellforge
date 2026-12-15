@@ -100,6 +100,7 @@ impl PpuBackend for PpuInterpreter {
         let insn = mem.read_u32(ea_to_u32(pc)?)?;
         let op = bits(insn, 0, 5);
         let next_pc = pc.wrapping_add(4);
+        state.timebase = state.timebase.wrapping_add(16);
 
         match op {
             // VMX / AltiVec (op 4)
@@ -633,6 +634,17 @@ impl PpuBackend for PpuInterpreter {
                             1 => state.xer,
                             8 => state.lr,
                             9 => state.ctr,
+                            268 => state.timebase,        // TB (64-bit on Cell PPU)
+                            269 => state.timebase >> 32,  // TBU
+                            _ => return Ok(StepOutcome::Unimplemented(insn)),
+                        };
+                    }
+                    // mftb
+                    371 => {
+                        let tbr = (bits(insn, 16, 20) << 5) | bits(insn, 11, 15);
+                        state.gpr[rt] = match tbr {
+                            268 => state.timebase,
+                            269 => state.timebase >> 32,
                             _ => return Ok(StepOutcome::Unimplemented(insn)),
                         };
                     }

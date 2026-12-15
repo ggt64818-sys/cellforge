@@ -7,6 +7,8 @@ use thiserror::Error;
 const ELF64_HEADER_SIZE: usize = 64;
 const EM_PPC64: u16 = 21;
 const PT_LOAD: u32 = 1;
+const PT_TLS: u32 = 7;
+const PT_PROC_PRXPARAM: u32 = 0x6000_0002;
 
 #[derive(Debug, Error)]
 pub enum LoaderError {
@@ -32,11 +34,20 @@ pub struct LoadedSegment {
     pub flags: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TlsSegment {
+    pub vaddr: u32,
+    pub file_size: u32,
+    pub mem_size: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedImage {
     pub entry_pc: u64,
     pub entry_toc: u64,
     pub segments: Vec<LoadedSegment>,
+    pub tls: Option<TlsSegment>,
+    pub imports: Vec<prx::PrxImportModule>,
 }
 
 fn read_be_u16(bytes: &[u8], off: usize) -> Result<u16, LoaderError> {
@@ -110,6 +121,8 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
     }
 
     let mut segments = Vec::new();
+    let mut tls: Option<TlsSegment> = None;
+    let mut prx_param_vaddr: Option<u32> = None;
     for i in 0..e_phnum {
         let ph_off = e_phoff
             .checked_add(i.checked_mul(e_phentsize).ok_or(LoaderError::InvalidSegment)?)
@@ -119,6 +132,26 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
         }
 
         let p_type = read_be_u32(bytes, ph_off)?;
+        if p_type == PT_TLS {
+            let p_vaddr = read_be_u64(bytes, ph_off + 16)?;
+            let p_filesz = read_be_u64(bytes, ph_off + 32)?;
+            let p_memsz = read_be_u64(bytes, ph_off + 40)?;
+            if p_vaddr <= u64::from(u32::MAX) && p_memsz <= u64::from(u32::MAX) {
+                tls = Some(TlsSegment {
+                    vaddr: p_vaddr as u32,
+                    file_size: p_filesz as u32,
+                    mem_size: p_memsz as u32,
+                });
+            }
+            continue;
+        }
+        if p_type == PT_PROC_PRXPARAM {
+            let p_vaddr = read_be_u64(bytes, ph_off + 16)?;
+            if p_vaddr <= u64::from(u32::MAX) {
+                prx_param_vaddr = Some(p_vaddr as u32);
+            }
+            continue;
+        }
         if p_type != PT_LOAD {
             continue;
         }
@@ -177,10 +210,25 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
     let entry_pc = u64::from_be_bytes(opd_buf[0..8].try_into().unwrap());
     let entry_toc = u64::from_be_bytes(opd_buf[8..16].try_into().unwrap());
 
+    // Parse PS3 sys_process_prx_info_t (PT_PROC_PRXPARAM) if present:
+    // stub_start @ +0x24, stub_end @ +0x28
+    let mut imports = Vec::new();
+    if let Some(pp) = prx_param_vaddr {
+        if let (Ok(stub_start), Ok(stub_end)) = (mem.read_u32(pp + 0x24), mem.read_u32(pp + 0x28)) {
+            if stub_start != 0 && stub_end > stub_start {
+                if let Ok(parsed) = prx::parse_prx_imports(mem, stub_start, stub_end) {
+                    imports = parsed;
+                }
+            }
+        }
+    }
+
     Ok(LoadedImage {
         entry_pc,
         entry_toc,
         segments,
+        tls,
+        imports,
     })
 }
 
