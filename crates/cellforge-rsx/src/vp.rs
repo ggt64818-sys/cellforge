@@ -123,7 +123,7 @@ pub fn execute_vp(
         let s1 = fetch_src(src1, abs1, input_src, const_src, &regs, inputs, consts);
         let s2 = fetch_src(src2, abs2, input_src, const_src, &regs, inputs, consts);
 
-        let sat = ((d0 >> 20) & 1) != 0;
+        let sat = ((d0 >> 29) & 1) != 0;
         let clamp_sat = |mut v: [f32; 4]| -> [f32; 4] {
             if sat {
                 for c in &mut v {
@@ -222,16 +222,18 @@ pub fn execute_vp(
                 let spec = if x > 0.0 { y.powf(w) } else { 0.0 };
                 Some([1.0, x, spec, 1.0])
             }
-            12 => Some([sx.cos(); 4]), // COS
-            13 => Some([sx.sin(); 4]), // SIN
+            13 => Some([if sx > 0.0 { sx.log2() } else { -128.0 }; 4]), // LG2
+            14 => Some([sx.exp2(); 4]), // EX2
+            15 => Some([sx.sin(); 4]),  // SIN
+            16 => Some([sx.cos(); 4]),  // COS
             _ => None,
         };
 
         let dst_out = ((d3 >> 2) & 0x1F) as usize;
-        let vec_tmp = ((d0 >> 1) & 0x3F) as usize;
+        let vec_tmp = ((d0 >> 15) & 0x3F) as usize;
         let sca_tmp = ((d3 >> 7) & 0x3F) as usize;
-        let vec_mask = (d3 >> 17) & 0xF;
-        let sca_mask = (d3 >> 13) & 0xF;
+        let vec_mask = (d3 >> 13) & 0xF;
+        let sca_mask = (d3 >> 17) & 0xF;
 
         if let Some(v) = vec_res {
             let v = clamp_sat(v);
