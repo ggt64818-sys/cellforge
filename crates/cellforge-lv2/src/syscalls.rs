@@ -1843,7 +1843,6 @@ pub(crate) fn drain_gcm_fifo(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
     let new_get_addr = kernel.rsx.process_fifo(mem, get_addr, put_addr, 250_000);
     let new_get_off = new_get_addr.wrapping_sub(io_base);
     let _ = mem.write_u32(GCM_CTRL_ADDR + 4, new_get_off);
-    let _ = mem.write_u32(GCM_CTRL_ADDR, new_get_off);
 }
 
 fn hle_gcm_init(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {

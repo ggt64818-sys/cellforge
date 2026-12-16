@@ -2,9 +2,10 @@
 
 use cellforge_memory::MemoryBus;
 
-use crate::{RsxEngine, RSX_LABELS_ADDR, RSX_VRAM_BASE};
+use crate::{RsxEngine, RSX_CTRL_ADDR, RSX_LABELS_ADDR, RSX_VRAM_BASE};
 
-// NV4097 method registers (byte offsets)
+// NV406E / NV4097 method registers (byte offsets)
+pub const NV406E_SET_REFERENCE: u32 = 0x0050;
 pub const NV4097_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0200;
 pub const NV4097_SET_SURFACE_CLIP_VERTICAL: u32 = 0x0204;
 pub const NV4097_SET_SURFACE_COLOR_APITCH: u32 = 0x020C;
@@ -106,6 +107,9 @@ pub fn process_fifo(
 fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
     *rsx.method_counts.entry(method).or_insert(0) += 1;
     match method {
+        NV406E_SET_REFERENCE => {
+            let _ = mem.write_u32(RSX_CTRL_ADDR + 8, arg);
+        }
         NV4097_SET_SURFACE_CLIP_HORIZONTAL => {
             rsx.surface_clip_x = arg & 0xFFFF;
             rsx.surface_clip_w = (arg >> 16) & 0xFFFF;

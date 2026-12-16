@@ -208,43 +208,139 @@ impl MemoryBus {
         Ok(())
     }
 
+    #[inline]
     pub fn read_u8(&self, addr: u32) -> Result<u8, MemoryError> {
-        let mut buf = [0u8; 1];
-        self.read_bytes(addr, &mut buf)?;
-        Ok(buf[0])
+        let _guard = self.map_lock.read().unwrap();
+        if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+            return Err(MemoryError::Unmapped(addr));
+        }
+        // SAFETY: `_guard` prevents concurrent unmap and page is committed.
+        Ok(unsafe { (*self.base.add(addr as usize).cast::<AtomicU8>()).load(Ordering::Relaxed) })
     }
 
+    #[inline]
     pub fn read_u16(&self, addr: u32) -> Result<u16, MemoryError> {
+        if (addr & 0xFFFF) <= 0xFFFE {
+            let _guard = self.map_lock.read().unwrap();
+            if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+                return Err(MemoryError::Unmapped(addr));
+            }
+            let p = unsafe { self.base.add(addr as usize) };
+            let b0 = unsafe { (*p.cast::<AtomicU8>()).load(Ordering::Relaxed) };
+            let b1 = unsafe { (*p.add(1).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+            return Ok(u16::from_be_bytes([b0, b1]));
+        }
         let mut buf = [0u8; 2];
         self.read_bytes(addr, &mut buf)?;
         Ok(u16::from_be_bytes(buf))
     }
 
+    #[inline]
     pub fn read_u32(&self, addr: u32) -> Result<u32, MemoryError> {
+        if (addr & 0xFFFF) <= 0xFFFC {
+            let _guard = self.map_lock.read().unwrap();
+            if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+                return Err(MemoryError::Unmapped(addr));
+            }
+            let p = unsafe { self.base.add(addr as usize) };
+            let b = [
+                unsafe { (*p.cast::<AtomicU8>()).load(Ordering::Relaxed) },
+                unsafe { (*p.add(1).cast::<AtomicU8>()).load(Ordering::Relaxed) },
+                unsafe { (*p.add(2).cast::<AtomicU8>()).load(Ordering::Relaxed) },
+                unsafe { (*p.add(3).cast::<AtomicU8>()).load(Ordering::Relaxed) },
+            ];
+            return Ok(u32::from_be_bytes(b));
+        }
         let mut buf = [0u8; 4];
         self.read_bytes(addr, &mut buf)?;
         Ok(u32::from_be_bytes(buf))
     }
 
+    #[inline]
     pub fn read_u64(&self, addr: u32) -> Result<u64, MemoryError> {
+        if (addr & 0xFFFF) <= 0xFFF8 {
+            let _guard = self.map_lock.read().unwrap();
+            if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+                return Err(MemoryError::Unmapped(addr));
+            }
+            let p = unsafe { self.base.add(addr as usize) };
+            let mut b = [0u8; 8];
+            for (i, slot) in b.iter_mut().enumerate() {
+                *slot = unsafe { (*p.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+            }
+            return Ok(u64::from_be_bytes(b));
+        }
         let mut buf = [0u8; 8];
         self.read_bytes(addr, &mut buf)?;
         Ok(u64::from_be_bytes(buf))
     }
 
+    #[inline]
     pub fn write_u8(&self, addr: u32, val: u8) -> Result<(), MemoryError> {
-        self.write_bytes(addr, &[val])
+        let _guard = self.map_lock.read().unwrap();
+        if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+            return Err(MemoryError::Unmapped(addr));
+        }
+        unsafe { (*self.base.add(addr as usize).cast::<AtomicU8>()).store(val, Ordering::Relaxed) };
+        self.reservations.invalidate_range(addr, 1);
+        Ok(())
     }
 
+    #[inline]
     pub fn write_u16(&self, addr: u32, val: u16) -> Result<(), MemoryError> {
+        if (addr & 0xFFFF) <= 0xFFFE {
+            let _guard = self.map_lock.read().unwrap();
+            if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+                return Err(MemoryError::Unmapped(addr));
+            }
+            let b = val.to_be_bytes();
+            let p = unsafe { self.base.add(addr as usize) };
+            unsafe {
+                (*p.cast::<AtomicU8>()).store(b[0], Ordering::Relaxed);
+                (*p.add(1).cast::<AtomicU8>()).store(b[1], Ordering::Relaxed);
+            }
+            self.reservations.invalidate_range(addr, 2);
+            return Ok(());
+        }
         self.write_bytes(addr, &val.to_be_bytes())
     }
 
+    #[inline]
     pub fn write_u32(&self, addr: u32, val: u32) -> Result<(), MemoryError> {
+        if (addr & 0xFFFF) <= 0xFFFC {
+            let _guard = self.map_lock.read().unwrap();
+            if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+                return Err(MemoryError::Unmapped(addr));
+            }
+            let b = val.to_be_bytes();
+            let p = unsafe { self.base.add(addr as usize) };
+            unsafe {
+                (*p.cast::<AtomicU8>()).store(b[0], Ordering::Relaxed);
+                (*p.add(1).cast::<AtomicU8>()).store(b[1], Ordering::Relaxed);
+                (*p.add(2).cast::<AtomicU8>()).store(b[2], Ordering::Relaxed);
+                (*p.add(3).cast::<AtomicU8>()).store(b[3], Ordering::Relaxed);
+            }
+            self.reservations.invalidate_range(addr, 4);
+            return Ok(());
+        }
         self.write_bytes(addr, &val.to_be_bytes())
     }
 
+    #[inline]
     pub fn write_u64(&self, addr: u32, val: u64) -> Result<(), MemoryError> {
+        if (addr & 0xFFFF) <= 0xFFF8 {
+            let _guard = self.map_lock.read().unwrap();
+            if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
+                return Err(MemoryError::Unmapped(addr));
+            }
+            let b = val.to_be_bytes();
+            let p = unsafe { self.base.add(addr as usize) };
+            for (i, &byte) in b.iter().enumerate() {
+                unsafe { (*p.add(i).cast::<AtomicU8>()).store(byte, Ordering::Relaxed) };
+            }
+            self.reservations.invalidate_range(addr, 8);
+            return Ok(());
+        }
         self.write_bytes(addr, &val.to_be_bytes())
     }
 

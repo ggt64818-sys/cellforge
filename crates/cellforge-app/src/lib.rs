@@ -12,7 +12,7 @@ use cellforge_rsx::{PresentedFrame, RsxStats};
 const STACK_SIZE: u32 = 0x10_0000; // 1 MiB PPU main thread stack
 const TLS_BASE: u32 = 0x2F00_0000;
 const ARGS_BASE: u32 = 0x2F80_0000;
-const DEFAULT_SLICE: u64 = 64;
+const DEFAULT_SLICE: u64 = 2048;
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -335,11 +335,121 @@ impl EmulatorSession {
         None
     }
 
+    /// Runs up to `max_steps` PPU instructions on the current thread in a tight loop (fast path when `!trace`).
+    pub fn step_slice(&mut self, max_steps: u64) -> Option<HaltReason> {
+        if self.trace || max_steps <= 1 {
+            return self.step_one();
+        }
+        if let Some(reason) = &self.halted {
+            return Some(reason.clone());
+        }
+        self.kernel.poll_rsx_fifo(&self.mem);
+        self.kernel.tick_timers(self.steps);
+
+        let tid = match self.kernel.schedule_next() {
+            ScheduleState::Running(tid) => tid,
+            ScheduleState::AllExited => {
+                self.halted = Some(HaltReason::AllThreadsExited);
+                return self.halted.clone();
+            }
+            ScheduleState::Deadlock => {
+                if self.kernel.wake_earliest_timed_waiter() {
+                    match self.kernel.schedule_next() {
+                        ScheduleState::Running(tid) => tid,
+                        _ => {
+                            self.halted = Some(HaltReason::Deadlock);
+                            return self.halted.clone();
+                        }
+                    }
+                } else {
+                    self.halted = Some(HaltReason::Deadlock);
+                    return self.halted.clone();
+                }
+            }
+        };
+
+        let budget = (self.slice_limit - self.slice_used).min(max_steps).max(1);
+        let mut ran = 0u64;
+        let mut last_pc = 0u64;
+        let mut end_outcome = StepOutcome::Continue;
+        let mut mem_err: Option<MemoryError> = None;
+
+        {
+            let state = &mut self.kernel.threads.threads.get_mut(&tid).unwrap().state;
+            while ran < budget {
+                last_pc = state.pc;
+                match self.ppu.step(state, &self.mem) {
+                    Ok(StepOutcome::Continue) => {
+                        ran += 1;
+                    }
+                    Ok(other) => {
+                        ran += 1;
+                        end_outcome = other;
+                        break;
+                    }
+                    Err(err) => {
+                        mem_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.steps += ran;
+        self.slice_used += ran;
+
+        if let Some(err) = mem_err {
+            self.halted = Some(HaltReason::MemoryFault { pc: last_pc, err });
+            return self.halted.clone();
+        }
+
+        match end_outcome {
+            StepOutcome::Continue => {
+                if self.slice_used >= self.slice_limit {
+                    self.kernel.threads.yield_current();
+                    self.slice_used = 0;
+                }
+            }
+            StepOutcome::Syscall => match self.kernel.handle_current_syscall(&self.mem) {
+                SyscallOutcome::Continue => {
+                    if self.kernel.current_thread_id() != Some(tid) {
+                        self.slice_used = 0;
+                    }
+                }
+                SyscallOutcome::ProcessExit(code) => {
+                    self.halted = Some(HaltReason::ProcessExit(code));
+                    return self.halted.clone();
+                }
+                SyscallOutcome::Unhandled(number) => {
+                    self.halted = Some(HaltReason::UnhandledSyscall {
+                        pc: last_pc,
+                        number,
+                    });
+                    return self.halted.clone();
+                }
+            },
+            StepOutcome::Trap => {
+                self.halted = Some(HaltReason::Trap { pc: last_pc });
+                return self.halted.clone();
+            }
+            StepOutcome::Unimplemented(opcode) => {
+                self.halted = Some(HaltReason::UnimplementedOpcode {
+                    pc: last_pc,
+                    opcode,
+                });
+                return self.halted.clone();
+            }
+        }
+        None
+    }
+
     /// Runs up to `step_budget` PPU instructions, stopping early as soon as a new RSX frame flips.
     pub fn step_until_flip_or_budget(&mut self, step_budget: u64) -> Option<PresentedFrame> {
         let start_flips = self.kernel.rsx.stats.flip_count;
-        for _ in 0..step_budget {
-            if self.step_one().is_some() {
+        let target_steps = self.steps.saturating_add(step_budget);
+        while self.steps < target_steps {
+            let rem = target_steps - self.steps;
+            if self.step_slice(rem).is_some() {
                 break;
             }
             if self.kernel.rsx.stats.flip_count > start_flips {

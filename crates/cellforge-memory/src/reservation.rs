@@ -24,8 +24,9 @@ impl ReservationTable {
         self.active_count.store(guard.len(), Ordering::SeqCst);
     }
 
+    #[inline]
     pub fn invalidate_range(&self, addr: u32, len: u32) {
-        if len == 0 {
+        if len == 0 || self.active_count.load(Ordering::Acquire) == 0 {
             return;
         }
         fence(Ordering::SeqCst);

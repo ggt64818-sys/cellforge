@@ -13,6 +13,7 @@ pub const RSX_VRAM_BASE: u32 = 0xC000_0000;
 pub const RSX_VRAM_APERTURE_SIZE: u32 = 256 * 1024 * 1024; // 256 MiB RSX VRAM aperture (0xC000_0000..0xD000_0000)
 pub const RSX_VRAM_INITIAL_SIZE: u32 = 64 * 1024 * 1024; // 64 MiB committed for 720p 2D/2.5D games
 pub const RSX_LABELS_ADDR: u32 = 0x2F91_0000;
+pub const RSX_CTRL_ADDR: u32 = 0x2F92_0000;
 
 #[derive(Debug, Error)]
 pub enum RsxError {
