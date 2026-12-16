@@ -1648,32 +1648,100 @@ fn dispatch_hle(
             // (version, dirName, errDialog, setBuf, funcStat_opd, funcFile_opd, container, userdata)
             const SAVEDATA_SCRATCH: u32 = 0x2F93_0000;
             let func_stat_opd = args[4] as u32;
+            let func_file_opd = args[5] as u32;
             let userdata = kernel.threads.threads[&tid].state.gpr[10] as u32;
             if func_stat_opd != 0 && mem.is_mapped(func_stat_opd, 8) {
                 let opd_pc = mem.read_u32(func_stat_opd).unwrap_or(0);
                 let opd_toc = mem.read_u32(func_stat_opd + 4).unwrap_or(0);
-                if opd_pc != 0 {
+                let step_stub = kernel
+                    .hle
+                    .lookup_stub_addr("cellSysutil", 0xFFFF_0002)
+                    .unwrap_or(0);
+                if opd_pc != 0 && step_stub != 0 {
                     if !mem.is_mapped(SAVEDATA_SCRATCH, PAGE_SIZE) {
                         let _ = mem.map_region(SAVEDATA_SCRATCH, PAGE_SIZE);
                     }
-                    let _ = mem.write_bytes(SAVEDATA_SCRATCH, &[0u8; 512]);
-                    // CellSaveDataCBResult @ +0x00: result(i32)=0, progressBarInc(u32)=0, errNeedSizeKB(i32)=0, invalidMsg(u32)=0, userdata(u32)
+                    let _ = mem.write_bytes(SAVEDATA_SCRATCH, &[0u8; 0x1400]);
+                    // CellSaveDataCBResult @ +0x0000: result(i32)=0, progressBarInc(u32)=0, errNeedSizeKB(i32)=0, invalidMsg(u32)=0, userdata(u32)
                     let _ = mem.write_u32(SAVEDATA_SCRATCH + 16, userdata);
-                    // CellSaveDataStatGet @ +0x40: hddFreeSizeKB(u32)=10_000_000, isNewData(u32)=1
-                    let stat_get = SAVEDATA_SCRATCH + 0x40;
+                    // CellSaveDataStatGet @ +0x0100 (size ~0x670 bytes):
+                    // +0x00: hddFreeSizeKB, +0x04: isNewData, +0x08: dirName[32], +0x650: sysSizeKB
+                    let stat_get = SAVEDATA_SCRATCH + 0x0100;
                     let _ = mem.write_u32(stat_get, 10_000_000);
                     let _ = mem.write_u32(stat_get + 4, 1); // isNewData = TRUE
-                    let stat_set = SAVEDATA_SCRATCH + 0x180;
+                    if let Ok(dir_name) = read_guest_cstring(mem, args[1], 31) {
+                        let _ = mem.write_bytes(stat_get + 8, dir_name.as_bytes());
+                    }
+                    let _ = mem.write_u32(stat_get + 0x650, 35); // sysSizeKB
+                    let stat_set = SAVEDATA_SCRATCH + 0x0900;
                     if let Some(t) = kernel.threads.threads.get_mut(&tid) {
-                        // Tail-jump directly into funcStat(cbResult, statGet, statSet); its blr returns to caller
+                        kernel.savedata_active.insert(
+                            tid,
+                            crate::SaveDataCallState {
+                                orig_lr: t.state.lr,
+                                orig_r2: t.state.gpr[2],
+                                func_file_opd,
+                                scratch: SAVEDATA_SCRATCH,
+                                file_steps: 0,
+                            },
+                        );
                         t.state.gpr[3] = u64::from(SAVEDATA_SCRATCH);
                         t.state.gpr[4] = u64::from(stat_get);
                         t.state.gpr[5] = u64::from(stat_set);
                         t.state.gpr[2] = u64::from(opd_toc);
+                        t.state.lr = u64::from(step_stub);
                         t.state.pc = u64::from(opd_pc);
                     }
                     return SyscallOutcome::Continue;
                 }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSaveDataStep => {
+            if let Some(mut st) = kernel.savedata_active.remove(&tid) {
+                let cb_res = mem.read_u32(st.scratch).unwrap_or(1) as i32;
+                let file_get = st.scratch + 0x1100;
+                let file_set = st.scratch + 0x1200;
+                if cb_res == 0
+                    && st.func_file_opd != 0
+                    && st.file_steps < 16
+                    && mem.is_mapped(st.func_file_opd, 8)
+                {
+                    let opd_pc = mem.read_u32(st.func_file_opd).unwrap_or(0);
+                    let opd_toc = mem.read_u32(st.func_file_opd + 4).unwrap_or(0);
+                    let step_stub = kernel
+                        .hle
+                        .lookup_stub_addr("cellSysutil", 0xFFFF_0002)
+                        .unwrap_or(0);
+                    if opd_pc != 0 && step_stub != 0 {
+                        if st.file_steps > 0 {
+                            let req_size = mem.read_u32(file_set + 0x24).unwrap_or(0);
+                            let _ = mem.write_u32(file_get, req_size); // excSize
+                        } else {
+                            let _ = mem.write_u32(file_get, 0);
+                        }
+                        let _ = mem.write_bytes(file_set, &[0u8; 64]);
+                        let scratch = st.scratch;
+                        st.file_steps += 1;
+                        kernel.savedata_active.insert(tid, st);
+                        if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                            t.state.gpr[3] = u64::from(scratch);
+                            t.state.gpr[4] = u64::from(file_get);
+                            t.state.gpr[5] = u64::from(file_set);
+                            t.state.gpr[2] = u64::from(opd_toc);
+                            t.state.lr = u64::from(step_stub);
+                            t.state.pc = u64::from(opd_pc);
+                        }
+                        return SyscallOutcome::Continue;
+                    }
+                }
+                if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                    t.state.gpr[2] = st.orig_r2;
+                    t.state.gpr[3] = if cb_res < 0 { 0x8002_B401 } else { CELL_OK };
+                    t.state.lr = st.orig_lr;
+                }
+                return SyscallOutcome::Continue;
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue

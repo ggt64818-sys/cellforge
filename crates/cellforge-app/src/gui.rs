@@ -1,50 +1,173 @@
-//! Interactive `winit` + Vulkan (`ash`) + `egui` debugger window for CellForge PS3.
+//! Interactive `winit` + Vulkan (`ash`) + `egui` launcher & debugger window for CellForge PS3.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use cellforge_input::buttons;
+use cellforge_loader::test_elf;
 use cellforge_rsx::vulkan::VulkanRenderer;
 use cellforge_rsx::PresentedFrame;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::{EmulatorSession, RunConfig};
 
+/// Loads a PS3_GAME directory (or standalone ELF file) into `(elf_bytes, RunConfig)`.
+pub fn load_game_or_elf(path: &Path) -> Result<(Vec<u8>, RunConfig), String> {
+    let mut mounts: Vec<(String, PathBuf)> = Vec::new();
+    let local_hdd0 = PathBuf::from("dev_hdd0");
+    let _ = fs::create_dir_all(&local_hdd0);
+    mounts.push(("/dev_hdd0".to_owned(), local_hdd0));
+
+    let elf_path = if path.is_dir() {
+        let ps3_game = if path.join("USRDIR").exists() {
+            path.to_path_buf()
+        } else if path.join("PS3_GAME").join("USRDIR").exists() {
+            path.join("PS3_GAME")
+        } else {
+            path.to_path_buf()
+        };
+        let bdvd_root = ps3_game.parent().unwrap_or(&ps3_game).to_path_buf();
+        mounts.push(("/dev_bdvd".to_owned(), bdvd_root));
+        mounts.push(("/app_home".to_owned(), ps3_game.clone()));
+
+        let candidate_elf = ps3_game.join("USRDIR").join("EBOOT.ELF");
+        let candidate_bin = ps3_game.join("USRDIR").join("EBOOT.BIN");
+        if candidate_elf.exists() {
+            candidate_elf
+        } else {
+            candidate_bin
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    let bytes = fs::read(&elf_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", elf_path.display()))?;
+    let cfg = RunConfig {
+        mounts,
+        ..Default::default()
+    };
+    Ok((bytes, cfg))
+}
+
+struct DetectedGame {
+    title: String,
+    path: PathBuf,
+}
+
+fn scan_default_games() -> Vec<DetectedGame> {
+    let mut found = Vec::new();
+    let candidates = [
+        (
+            "Rayman Legends (BLES01863)",
+            PathBuf::from(r"E:\MARAT\GAMES\Rayman Legends Rus\BLES01863\PS3_GAME"),
+        ),
+        ("Local PS3_GAME", PathBuf::from("PS3_GAME")),
+    ];
+    for (title, path) in candidates {
+        if path.join("USRDIR").join("EBOOT.ELF").exists()
+            || path.join("USRDIR").join("EBOOT.BIN").exists()
+        {
+            found.push(DetectedGame {
+                title: title.to_owned(),
+                path,
+            });
+        }
+    }
+    found
+}
+
 struct AppWindow {
-    session: EmulatorSession,
+    session: Option<EmulatorSession>,
+    active_title: String,
     window: Option<Arc<Window>>,
     renderer: Option<VulkanRenderer>,
     egui_ctx: egui::Context,
+    egui_events: Vec<egui::Event>,
+    pointer_pos: egui::Pos2,
     latest_frame: Option<PresentedFrame>,
     show_debugger: bool,
     paused: bool,
     step_once: bool,
     last_frame_time: Instant,
     fps_smooth: f32,
+    detected_games: Vec<DetectedGame>,
+    path_input: String,
+    launcher_error: Option<String>,
 }
 
 impl AppWindow {
-    fn new(session: EmulatorSession) -> Self {
+    fn new(session: Option<EmulatorSession>, active_title: String) -> Self {
+        let detected_games = scan_default_games();
+        let default_path = detected_games
+            .first()
+            .map(|g| g.path.display().to_string())
+            .unwrap_or_else(|| r"E:\MARAT\GAMES\Rayman Legends Rus\BLES01863\PS3_GAME".to_owned());
         Self {
             session,
+            active_title,
             window: None,
             renderer: None,
             egui_ctx: egui::Context::default(),
+            egui_events: Vec::new(),
+            pointer_pos: egui::Pos2::ZERO,
             latest_frame: None,
             show_debugger: true,
             paused: false,
             step_once: false,
             last_frame_time: Instant::now(),
             fps_smooth: 60.0,
+            detected_games,
+            path_input: default_path,
+            launcher_error: None,
+        }
+    }
+
+    fn boot_path(&mut self, path: &Path, title: &str) {
+        match load_game_or_elf(path).and_then(|(bytes, cfg)| {
+            EmulatorSession::new(&bytes, &cfg).map_err(|e| e.to_string())
+        }) {
+            Ok(sess) => {
+                self.session = Some(sess);
+                self.active_title = title.to_owned();
+                self.latest_frame = None;
+                self.paused = false;
+                self.launcher_error = None;
+            }
+            Err(err) => {
+                self.launcher_error = Some(err);
+            }
+        }
+    }
+
+    fn boot_demo_2d(&mut self) {
+        let bytes = test_elf::build_demo_2d_elf();
+        let cfg = RunConfig::default();
+        match EmulatorSession::new(&bytes, &cfg) {
+            Ok(sess) => {
+                self.session = Some(sess);
+                self.active_title = "Built-in 2D PS3 Demo".to_owned();
+                self.latest_frame = None;
+                self.paused = false;
+                self.launcher_error = None;
+            }
+            Err(err) => {
+                self.launcher_error = Some(err.to_string());
+            }
         }
     }
 
     fn handle_key(&mut self, code: KeyCode, pressed: bool) {
+        if self.session.is_none() {
+            return;
+        }
         if pressed {
             match code {
                 KeyCode::F1 => {
@@ -63,26 +186,32 @@ impl AppWindow {
                 _ => {}
             }
         }
-        let input = self.session.input();
-        match code {
-            KeyCode::ArrowUp | KeyCode::KeyW => {
-                input.set_button(0, false, buttons::CELL_PAD_CTRL_UP, pressed)
+        if let Some(sess) = &self.session {
+            let input = sess.input();
+            match code {
+                KeyCode::ArrowUp | KeyCode::KeyW => {
+                    input.set_button(0, false, buttons::CELL_PAD_CTRL_UP, pressed)
+                }
+                KeyCode::ArrowDown | KeyCode::KeyS => {
+                    input.set_button(0, false, buttons::CELL_PAD_CTRL_DOWN, pressed)
+                }
+                KeyCode::ArrowLeft | KeyCode::KeyA => {
+                    input.set_button(0, false, buttons::CELL_PAD_CTRL_LEFT, pressed)
+                }
+                KeyCode::ArrowRight | KeyCode::KeyD => {
+                    input.set_button(0, false, buttons::CELL_PAD_CTRL_RIGHT, pressed)
+                }
+                KeyCode::Space | KeyCode::KeyZ => {
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_CROSS, pressed)
+                }
+                KeyCode::KeyX => {
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_CIRCLE, pressed)
+                }
+                KeyCode::Enter => {
+                    input.set_button(0, false, buttons::CELL_PAD_CTRL_START, pressed)
+                }
+                _ => {}
             }
-            KeyCode::ArrowDown | KeyCode::KeyS => {
-                input.set_button(0, false, buttons::CELL_PAD_CTRL_DOWN, pressed)
-            }
-            KeyCode::ArrowLeft | KeyCode::KeyA => {
-                input.set_button(0, false, buttons::CELL_PAD_CTRL_LEFT, pressed)
-            }
-            KeyCode::ArrowRight | KeyCode::KeyD => {
-                input.set_button(0, false, buttons::CELL_PAD_CTRL_RIGHT, pressed)
-            }
-            KeyCode::Space | KeyCode::KeyZ => {
-                input.set_button(0, true, buttons::CELL_PAD_CTRL_CROSS, pressed)
-            }
-            KeyCode::KeyX => input.set_button(0, true, buttons::CELL_PAD_CTRL_CIRCLE, pressed),
-            KeyCode::Enter => input.set_button(0, false, buttons::CELL_PAD_CTRL_START, pressed),
-            _ => {}
         }
     }
 }
@@ -120,7 +249,9 @@ impl ApplicationHandler for AppWindow {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(false) => {
-                self.session.input().clear_all_buttons(0);
+                if let Some(sess) = &self.session {
+                    sess.input().clear_all_buttons(0);
+                }
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width == 0 || new_size.height == 0 {
@@ -132,21 +263,78 @@ impl ApplicationHandler for AppWindow {
                     }
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = egui::pos2(position.x as f32, position.y as f32);
+                self.pointer_pos = pos;
+                self.egui_events.push(egui::Event::PointerMoved(pos));
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let btn = match button {
+                    MouseButton::Left => Some(egui::PointerButton::Primary),
+                    MouseButton::Right => Some(egui::PointerButton::Secondary),
+                    MouseButton::Middle => Some(egui::PointerButton::Middle),
+                    _ => None,
+                };
+                if let Some(button) = btn {
+                    self.egui_events.push(egui::Event::PointerButton {
+                        pos: self.pointer_pos,
+                        button,
+                        pressed: state == ElementState::Pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
+                        logical_key,
+                        text,
                         state,
                         ..
                     },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
-                if pressed && code == KeyCode::Escape {
+                if pressed && code == KeyCode::Escape && self.session.is_none() {
                     event_loop.exit();
                     return;
                 }
-                self.handle_key(code, pressed);
+                if self.session.is_none() {
+                    if pressed {
+                        if let Some(t) = text {
+                            let s: String = t.chars().filter(|c| !c.is_control()).collect();
+                            if !s.is_empty() {
+                                self.egui_events.push(egui::Event::Text(s));
+                            }
+                        }
+                    }
+                    let egui_key = match logical_key {
+                        Key::Named(NamedKey::Backspace) => Some(egui::Key::Backspace),
+                        Key::Named(NamedKey::Delete) => Some(egui::Key::Delete),
+                        Key::Named(NamedKey::Enter) => Some(egui::Key::Enter),
+                        Key::Named(NamedKey::ArrowLeft) => Some(egui::Key::ArrowLeft),
+                        Key::Named(NamedKey::ArrowRight) => Some(egui::Key::ArrowRight),
+                        Key::Named(NamedKey::Home) => Some(egui::Key::Home),
+                        Key::Named(NamedKey::End) => Some(egui::Key::End),
+                        _ => None,
+                    };
+                    if let Some(key) = egui_key {
+                        self.egui_events.push(egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                } else {
+                    if pressed && code == KeyCode::Escape {
+                        event_loop.exit();
+                        return;
+                    }
+                    self.handle_key(code, pressed);
+                }
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
@@ -154,20 +342,21 @@ impl ApplicationHandler for AppWindow {
                 self.last_frame_time = now;
                 self.fps_smooth = self.fps_smooth * 0.9 + (1.0 / dt) * 0.1;
 
-                // Advance PS3 emulation
-                if !self.paused {
-                    if let Some(frame) = self.session.step_until_flip_or_budget(1_200_000) {
-                        self.latest_frame = Some(frame);
-                    }
-                } else if self.step_once {
-                    self.step_once = false;
-                    self.session.step_one();
-                    if let Some(frame) = self.session.take_latest_frame() {
-                        self.latest_frame = Some(frame);
+                // Advance PS3 emulation when a game is running
+                if let Some(sess) = &mut self.session {
+                    if !self.paused {
+                        if let Some(frame) = sess.step_until_flip_or_budget(1_200_000) {
+                            self.latest_frame = Some(frame);
+                        }
+                    } else if self.step_once {
+                        self.step_once = false;
+                        sess.step_one();
+                        if let Some(frame) = sess.take_latest_frame() {
+                            self.latest_frame = Some(frame);
+                        }
                     }
                 }
 
-                // Build egui debugger overlay
                 let size = self.window.as_ref().unwrap().inner_size();
                 let screen_size = [size.width.max(1) as f32, size.height.max(1) as f32];
                 let raw_input = egui::RawInput {
@@ -175,34 +364,106 @@ impl ApplicationHandler for AppWindow {
                         egui::Pos2::ZERO,
                         egui::vec2(screen_size[0], screen_size[1]),
                     )),
+                    events: std::mem::take(&mut self.egui_events),
                     ..Default::default()
                 };
-                let show_dbg = self.show_debugger;
-                let paused = self.paused;
-                let fps = self.fps_smooth;
-                let steps = self.session.steps;
-                let rsx_stats = self.session.rsx_stats();
-                let pad = self.session.input().get_state(0);
-                let ppu_snap = self.session.current_ppu_state().cloned();
-                let halted_str = self
-                    .session
-                    .halted
-                    .as_ref()
-                    .map(|h| format!("HALTED: {h:?}"));
+
                 let gpu_name = self
                     .renderer
                     .as_ref()
                     .map(|r| r.device_name().to_owned())
                     .unwrap_or_default();
 
+                let mut action_boot_path: Option<(PathBuf, String)> = None;
+                let mut action_boot_demo = false;
+                let mut action_stop = false;
+
+                let has_session = self.session.is_some();
+                let show_dbg = self.show_debugger;
+                let paused = self.paused;
+                let fps = self.fps_smooth;
+                let active_title = self.active_title.clone();
+                let sess_snap = self.session.as_ref().map(|s| {
+                    (
+                        s.steps,
+                        s.rsx_stats(),
+                        s.input().get_state(0),
+                        s.current_ppu_state().cloned(),
+                        s.halted.as_ref().map(|h| format!("HALTED: {h:?}")),
+                    )
+                });
+
                 let full_output = self.egui_ctx.run(raw_input, |ctx| {
+                    if !has_session {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(40.0);
+                                ui.heading("CellForge PS3 Emulator");
+                                ui.label(format!("Vulkan GPU: {gpu_name}"));
+                                ui.add_space(20.0);
+                            });
+
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(680.0);
+                                ui.heading("Detected PS3 Games");
+                                ui.separator();
+                                if self.detected_games.is_empty() {
+                                    ui.label("No default PS3_GAME folders found. Enter a path below.");
+                                } else {
+                                    for g in &self.detected_games {
+                                        ui.horizontal(|ui| {
+                                            ui.strong(&g.title);
+                                            ui.label(format!("({})", g.path.display()));
+                                            if ui.button("Play").clicked() {
+                                                action_boot_path =
+                                                    Some((g.path.clone(), g.title.clone()));
+                                            }
+                                        });
+                                    }
+                                }
+
+                                ui.add_space(16.0);
+                                ui.heading("Boot PS3_GAME Folder or Decrypted ELF");
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.path_input)
+                                            .desired_width(540.0),
+                                    );
+                                    if ui.button("Boot").clicked() {
+                                        let p = PathBuf::from(self.path_input.trim());
+                                        action_boot_path = Some((p, "Custom PS3 Game".to_owned()));
+                                    }
+                                });
+
+                                ui.add_space(16.0);
+                                ui.heading("Built-in Graphics Test");
+                                ui.separator();
+                                if ui.button("Launch Built-in 2D PS3 Demo (RSX + cellPad)").clicked()
+                                {
+                                    action_boot_demo = true;
+                                }
+
+                                if let Some(err) = &self.launcher_error {
+                                    ui.add_space(12.0);
+                                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                                }
+                            });
+                        });
+                        return;
+                    }
+
                     if !show_dbg {
                         return;
                     }
+                    let Some((steps, rsx_stats, pad, ppu_snap, halted_str)) = &sess_snap else {
+                        return;
+                    };
                     egui::Window::new("CellForge PS3 Debugger (F1)")
                         .default_pos(egui::pos2(12.0, 12.0))
                         .resizable(false)
                         .show(ctx, |ui| {
+                            ui.strong(&active_title);
                             ui.label(format!("GPU: {gpu_name}"));
                             ui.label(format!(
                                 "FPS: {:.1} | State: {}",
@@ -223,11 +484,11 @@ impl ApplicationHandler for AppWindow {
                                 "Pad0: d1=0x{:04X} d2=0x{:04X}",
                                 pad.digital1, pad.digital2
                             ));
-                            if let Some(h) = &halted_str {
+                            if let Some(h) = halted_str {
                                 ui.colored_label(egui::Color32::LIGHT_RED, h);
                             }
                             ui.separator();
-                            if let Some(st) = &ppu_snap {
+                            if let Some(st) = ppu_snap {
                                 ui.monospace(format!(
                                     "PC=0x{:08X} LR=0x{:08X} CR=0x{:08X}",
                                     st.pc, st.lr, st.cr
@@ -243,9 +504,22 @@ impl ApplicationHandler for AppWindow {
                                 }
                             }
                             ui.separator();
+                            if ui.button("Stop / Back to Launcher").clicked() {
+                                action_stop = true;
+                            }
                             ui.small("Controls: WASD / Arrows = D-Pad | Space = Cross | Esc = Quit");
                         });
                 });
+
+                if let Some((path, title)) = action_boot_path {
+                    self.boot_path(&path, &title);
+                } else if action_boot_demo {
+                    self.boot_demo_2d();
+                } else if action_stop {
+                    self.session = None;
+                    self.latest_frame = None;
+                    self.paused = false;
+                }
 
                 let primitives = self
                     .egui_ctx
@@ -275,6 +549,13 @@ pub fn run_windowed(elf_bytes: &[u8], cfg: &RunConfig) -> Result<(), String> {
     let session = EmulatorSession::new(elf_bytes, cfg).map_err(|e| e.to_string())?;
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = AppWindow::new(session);
+    let mut app = AppWindow::new(Some(session), "PS3 Session".to_owned());
+    event_loop.run_app(&mut app).map_err(|e| e.to_string())
+}
+
+pub fn run_launcher() -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = AppWindow::new(None, String::new());
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }

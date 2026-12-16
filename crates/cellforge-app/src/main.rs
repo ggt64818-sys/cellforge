@@ -94,6 +94,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    } else if !cli.headless {
+        match gui::run_launcher() {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("cellforge: GUI/Vulkan launcher error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
         eprintln!("cellforge: pass an ELF file, --game-dir <PS3_GAME>, --demo, or --demo-2d");
         return ExitCode::FAILURE;

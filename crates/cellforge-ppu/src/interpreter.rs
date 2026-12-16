@@ -87,7 +87,13 @@ fn ea_base(state: &PpuThreadState, ra: usize, disp: i64) -> Result<u32, MemoryEr
 #[inline]
 fn ea_indexed(state: &PpuThreadState, ra: usize, rb: usize) -> Result<u32, MemoryError> {
     let base = if ra == 0 { 0 } else { state.gpr[ra] };
-    ea_to_u32(base.wrapping_add(state.gpr[rb]))
+    let idx = state.gpr[rb];
+    // PS3 32-bit ABI (ppu-lv2-gcc) zero-extends negative offsets with `clrldi rX, rX, 32`
+    // before indexed loads/stores, relying on 32-bit wrap-around when both operands are 32-bit.
+    if (base >> 32) == 0 && (idx >> 32) == 0 {
+        return Ok((base as u32).wrapping_add(idx as u32));
+    }
+    ea_to_u32(base.wrapping_add(idx))
 }
 
 impl PpuBackend for PpuInterpreter {

@@ -36,6 +36,14 @@ pub enum SyscallOutcome {
     Unhandled(u64),
 }
 
+pub struct SaveDataCallState {
+    pub orig_lr: u64,
+    pub orig_r2: u64,
+    pub func_file_opd: u32,
+    pub scratch: u32,
+    pub file_steps: u32,
+}
+
 pub struct Lv2Kernel {
     pub(crate) tty_buffer: String,
     pub(crate) exit_code: Option<i32>,
@@ -51,6 +59,7 @@ pub struct Lv2Kernel {
     pub opened_files: Vec<(String, bool)>,
     pub current_step: u64,
     pub(crate) lwmutex_owners: HashMap<u32, (u64, u32)>,
+    pub(crate) savedata_active: HashMap<u64, SaveDataCallState>,
     pub threads: ThreadManager,
     pub sync: SyncTable,
     pub vfs: VfsMountTable,
@@ -85,6 +94,7 @@ impl Lv2Kernel {
             opened_files: Vec::new(),
             current_step: 0,
             lwmutex_owners: HashMap::new(),
+            savedata_active: HashMap::new(),
             threads: ThreadManager::new(),
             sync: SyncTable::new(),
             vfs: VfsMountTable::new(),
