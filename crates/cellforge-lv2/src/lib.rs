@@ -49,6 +49,7 @@ pub struct Lv2Kernel {
     pub(crate) gcm_io_size: u32,
     pub(crate) logged_unresolved: HashSet<u64>,
     pub opened_files: Vec<(String, bool)>,
+    pub current_step: u64,
     pub threads: ThreadManager,
     pub sync: SyncTable,
     pub vfs: VfsMountTable,
@@ -81,6 +82,7 @@ impl Lv2Kernel {
             gcm_io_size: 0x0010_0000,
             logged_unresolved: HashSet::new(),
             opened_files: Vec::new(),
+            current_step: 0,
             threads: ThreadManager::new(),
             sync: SyncTable::new(),
             vfs: VfsMountTable::new(),
@@ -130,6 +132,53 @@ impl Lv2Kernel {
 
     pub fn poll_rsx_fifo(&mut self, mem: &MemoryBus) {
         syscalls::drain_gcm_fifo(self, mem);
+    }
+
+    pub fn tick_timers(&mut self, step: u64) {
+        self.current_step = step;
+        let to_wake: Vec<u64> = self
+            .threads
+            .threads
+            .iter()
+            .filter_map(|(&tid, t)| match t.status {
+                ThreadStatus::Blocked(WaitReason::LwCondTimed { wake_step, .. })
+                    if step >= wake_step =>
+                {
+                    Some(tid)
+                }
+                _ => None,
+            })
+            .collect();
+        for tid in to_wake {
+            if let Some(t) = self.threads.threads.get_mut(&tid) {
+                t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+            }
+            self.threads.wake(tid);
+        }
+    }
+
+    /// If all live threads are blocked on timed LwConds, wake the earliest one to avoid false deadlock.
+    pub fn wake_earliest_timed_waiter(&mut self) -> bool {
+        let earliest = self
+            .threads
+            .threads
+            .iter()
+            .filter_map(|(&tid, t)| match t.status {
+                ThreadStatus::Blocked(WaitReason::LwCondTimed { wake_step, .. }) => {
+                    Some((wake_step, tid))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(w, _)| w);
+        if let Some((_, tid)) = earliest {
+            if let Some(t) = self.threads.threads.get_mut(&tid) {
+                t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+            }
+            self.threads.wake(tid);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn tty_output(&self) -> &str {

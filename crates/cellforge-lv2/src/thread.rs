@@ -13,6 +13,10 @@ pub enum WaitReason {
     },
     Semaphore(u32),
     LwCond(u32),
+    LwCondTimed {
+        addr: u32,
+        wake_step: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -229,6 +229,7 @@ impl EmulatorSession {
         }
         if (self.steps & 0xFFF) == 0 {
             self.kernel.poll_rsx_fifo(&self.mem);
+            self.kernel.tick_timers(self.steps);
         }
 
         let tid = match self.kernel.schedule_next() {
@@ -238,8 +239,18 @@ impl EmulatorSession {
                 return self.halted.clone();
             }
             ScheduleState::Deadlock => {
-                self.halted = Some(HaltReason::Deadlock);
-                return self.halted.clone();
+                if self.kernel.wake_earliest_timed_waiter() {
+                    match self.kernel.schedule_next() {
+                        ScheduleState::Running(tid) => tid,
+                        _ => {
+                            self.halted = Some(HaltReason::Deadlock);
+                            return self.halted.clone();
+                        }
+                    }
+                } else {
+                    self.halted = Some(HaltReason::Deadlock);
+                    return self.halted.clone();
+                }
             }
         };
 

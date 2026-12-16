@@ -1339,8 +1339,17 @@ fn dispatch_hle(
                 .threads
                 .iter()
                 .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
-            if timeout == 0 && has_other_ready {
-                kernel.threads.block_current(WaitReason::LwCond(lwcond_addr));
+            if has_other_ready {
+                if timeout == 0 {
+                    kernel.threads.block_current(WaitReason::LwCond(lwcond_addr));
+                } else {
+                    // Sleep ~2M PPU steps per timed wait (or until signaled) so idle worker threads don't starve main thread
+                    let wait_steps = timeout.clamp(10_000, 2_000_000);
+                    kernel.threads.block_current(WaitReason::LwCondTimed {
+                        addr: lwcond_addr,
+                        wake_step: kernel.current_step.saturating_add(wait_steps),
+                    });
+                }
             } else {
                 kernel.threads.yield_current();
             }
@@ -1356,9 +1365,19 @@ fn dispatch_hle(
                 .threads
                 .threads
                 .iter()
-                .find(|(_, t)| t.status == ThreadStatus::Blocked(WaitReason::LwCond(lwcond_addr)))
+                .find(|(_, t)| {
+                    matches!(
+                        t.status,
+                        ThreadStatus::Blocked(WaitReason::LwCond(a))
+                            | ThreadStatus::Blocked(WaitReason::LwCondTimed { addr: a, .. })
+                            if a == lwcond_addr
+                    )
+                })
                 .map(|(&id, _)| id);
             if let Some(w_tid) = waiter {
+                if let Some(t) = kernel.threads.threads.get_mut(&w_tid) {
+                    t.state.gpr[3] = CELL_OK;
+                }
                 kernel.threads.wake(w_tid);
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
@@ -1370,10 +1389,20 @@ fn dispatch_hle(
                 .threads
                 .threads
                 .iter()
-                .filter(|(_, t)| t.status == ThreadStatus::Blocked(WaitReason::LwCond(lwcond_addr)))
+                .filter(|(_, t)| {
+                    matches!(
+                        t.status,
+                        ThreadStatus::Blocked(WaitReason::LwCond(a))
+                            | ThreadStatus::Blocked(WaitReason::LwCondTimed { addr: a, .. })
+                            if a == lwcond_addr
+                    )
+                })
                 .map(|(&id, _)| id)
                 .collect();
             for w_tid in waiters {
+                if let Some(t) = kernel.threads.threads.get_mut(&w_tid) {
+                    t.state.gpr[3] = CELL_OK;
+                }
                 kernel.threads.wake(w_tid);
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
