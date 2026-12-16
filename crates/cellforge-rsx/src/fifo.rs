@@ -204,6 +204,8 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             rsx.tex0.offset = arg;
         }
         NV4097_SET_TEXTURE_FORMAT => {
+            // Bits 0..1: 1 = Local VRAM, 2 = Main RAM IO
+            rsx.tex0.location = if (arg & 0x3) == 2 { 1 } else { 0 };
             rsx.tex0.format = ((arg >> 8) & 0xFF) as u8;
         }
         NV4097_SET_TEXTURE_CONTROL0 => {
@@ -245,8 +247,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             }
         }
         NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE => {
-            // Real PS3 RSX hardware quirk: BACK_END_WRITE rotates the two 16-bit halfwords (LE + pair-swap)
-            let val = arg.rotate_left(16);
+            // Real PS3 RSX hardware quirk: BACK_END_WRITE swaps byte 0 and byte 2
+            // (exact inverse of cellGcmSetWriteBackEndLabelInline's byte-swap).
+            let val = (arg & 0xFF00_FF00) | ((arg >> 16) & 0x0000_00FF) | ((arg << 16) & 0x00FF_0000);
             let addr = RSX_LABELS_ADDR.wrapping_add(rsx.semaphore_offset);
             let _ = mem.write_u32(addr, val);
         }

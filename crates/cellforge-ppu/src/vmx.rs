@@ -345,6 +345,72 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             let b = vr_to_f32(state.vr[vb]);
             state.vr[vd] = f32_to_vr([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]);
         }
+        // vmrghb
+        12 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                out[i * 2] = a[i];
+                out[i * 2 + 1] = b[i];
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vpkuhum
+        14 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                out[i] = a[i * 2 + 1];
+                out[8 + i] = b[i * 2 + 1];
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vmrghh
+        76 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..4 {
+                out[i * 4..i * 4 + 2].copy_from_slice(&a[i * 2..i * 2 + 2]);
+                out[i * 4 + 2..i * 4 + 4].copy_from_slice(&b[i * 2..i * 2 + 2]);
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vpkuwum
+        78 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                ((a[0] & 0xFFFF) << 16) | (a[1] & 0xFFFF),
+                ((a[2] & 0xFFFF) << 16) | (a[3] & 0xFFFF),
+                ((b[0] & 0xFFFF) << 16) | (b[1] & 0xFFFF),
+                ((b[2] & 0xFFFF) << 16) | (b[3] & 0xFFFF),
+            ];
+        }
+        // vmrglb
+        268 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                out[i * 2] = a[8 + i];
+                out[i * 2 + 1] = b[8 + i];
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vmrglh
+        332 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..4 {
+                out[i * 4..i * 4 + 2].copy_from_slice(&a[8 + i * 2..8 + i * 2 + 2]);
+                out[i * 4 + 2..i * 4 + 4].copy_from_slice(&b[8 + i * 2..8 + i * 2 + 2]);
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
         // vadduhm
         64 => {
             let a = vr_to_bytes(state.vr[va]);
@@ -411,6 +477,70 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             let a = state.vr[va];
             let b = state.vr[vb];
             state.vr[vd] = [a[2], b[2], a[3], b[3]];
+        }
+        // vpkuhus (pack unsigned halfword to unsigned byte, saturating 0..255)
+        142 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let av = u16::from_be_bytes([a[i * 2], a[i * 2 + 1]]);
+                let bv = u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]);
+                out[i] = av.min(255) as u8;
+                out[8 + i] = bv.min(255) as u8;
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vpkuwus (pack unsigned word to unsigned halfword, saturating 0..65535)
+        206 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                ((a[0].min(0xFFFF)) << 16) | a[1].min(0xFFFF),
+                ((a[2].min(0xFFFF)) << 16) | a[3].min(0xFFFF),
+                ((b[0].min(0xFFFF)) << 16) | b[1].min(0xFFFF),
+                ((b[2].min(0xFFFF)) << 16) | b[3].min(0xFFFF),
+            ];
+        }
+        // vupkhsb (unpack high signed byte -> i16)
+        526 => {
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let v = i16::from(b[i] as i8).to_be_bytes();
+                out[i * 2..i * 2 + 2].copy_from_slice(&v);
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vupkhsh (unpack high signed halfword -> i32)
+        590 => {
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u32; 4];
+            for i in 0..4 {
+                let h = i16::from_be_bytes([b[i * 2], b[i * 2 + 1]]);
+                out[i] = i32::from(h) as u32;
+            }
+            state.vr[vd] = out;
+        }
+        // vupklsb (unpack low signed byte -> i16)
+        654 => {
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let v = i16::from(b[8 + i] as i8).to_be_bytes();
+                out[i * 2..i * 2 + 2].copy_from_slice(&v);
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vupklsh (unpack low signed halfword -> i32)
+        718 => {
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u32; 4];
+            for i in 0..4 {
+                let h = i16::from_be_bytes([b[8 + i * 2], b[8 + i * 2 + 1]]);
+                out[i] = i32::from(h) as u32;
+            }
+            state.vr[vd] = out;
         }
         // vspltb
         524 => {

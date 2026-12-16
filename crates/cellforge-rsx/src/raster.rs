@@ -42,6 +42,7 @@ impl Default for RsxVertex {
 pub struct RsxTextureUnit {
     pub enabled: bool,
     pub offset: u32,
+    pub location: u8, // 0 = Local VRAM, 1 = Main RAM IO
     pub format: u8,
     pub width: u32,
     pub height: u32,
@@ -124,8 +125,8 @@ fn is_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
     (dy == 0.0 && dx > 0.0) || dy < 0.0
 }
 
-fn sample_tex0(tex: &RsxTextureUnit, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
-    crate::texture::sample_texture(tex, mem, u, v)
+fn sample_tex0(rsx: &RsxEngine, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
+    crate::texture::sample_texture(&rsx.tex0, rsx.io_base, mem, u, v)
 }
 
 #[inline]
@@ -255,7 +256,7 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
                 v0.color[2] * b0 + v1.color[2] * b1 + v2.color[2] * b2,
                 v0.color[3] * b0 + v1.color[3] * b1 + v2.color[3] * b2,
             ];
-            let tc = sample_tex0(&rsx.tex0, mem, u, v);
+            let tc = sample_tex0(rsx, mem, u, v);
             let clamp01 = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
             let mut src = [
                 clamp01(vc[0] * tc[0]),

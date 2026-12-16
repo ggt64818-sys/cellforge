@@ -78,6 +78,9 @@ pub enum HleFunction {
     CellSailGetFrameEos = 66,
     CellSaveDataAutoLoad2 = 67,
     CellSaveDataStep = 68,
+    CellGcmSetFlipHandler = 69,
+    CellGcmFlipHandlerReturn = 70,
+    CellFsReaddir = 71,
 }
 
 impl HleFunction {
@@ -155,6 +158,9 @@ impl HleFunction {
             66 => Some(Self::CellSailGetFrameEos),
             67 => Some(Self::CellSaveDataAutoLoad2),
             68 => Some(Self::CellSaveDataStep),
+            69 => Some(Self::CellGcmSetFlipHandler),
+            70 => Some(Self::CellGcmFlipHandlerReturn),
+            71 => Some(Self::CellFsReaddir),
             _ => None,
         }
     }
@@ -272,6 +278,10 @@ impl HleRegistry {
             ("sys_fs", 0xA397_D042, HleFunction::CellFsLseek),
             ("sys_fs", 0x7DE6_DCED, HleFunction::CellFsStat),
             ("cellSysutil", 0xFFFF_0002, HleFunction::CellSaveDataStep),
+            ("cellSail", 0x34EC_C1B9, HleFunction::CellSailGetFrameEos),
+            ("cellGcmSys", 0xA41E_F7E8, HleFunction::CellGcmSetFlipHandler),
+            ("cellGcmSys", 0xFFFF_0003, HleFunction::CellGcmFlipHandlerReturn),
+            ("sys_fs", 0x5C74_903D, HleFunction::CellFsReaddir),
         ];
         for &(module, nid, func) in defaults {
             self.install_stub(mem, module, nid, HLE_SYSCALL_BASE + func as u64)?;

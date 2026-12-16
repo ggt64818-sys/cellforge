@@ -205,6 +205,19 @@ impl EmulatorSession {
                 out.push('\n');
             }
         }
+        if !self.kernel.frame_hle_counts.is_empty() {
+            let mut hles: Vec<_> = self
+                .kernel
+                .frame_hle_counts
+                .iter()
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect();
+            hles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            out.push_str("HLE calls during flips 720..=725:\n");
+            for (k, v) in hles {
+                out.push_str(&format!("  {k}: {v}\n"));
+            }
+        }
         out
     }
 

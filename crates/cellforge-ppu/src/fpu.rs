@@ -166,6 +166,7 @@ pub fn exec_op59(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
         20 => (a - b) as f32,                 // fsubs
         21 => (a + b) as f32,                 // fadds
         22 => b.sqrt() as f32,                // fsqrts
+        24 => (1.0 / b) as f32,               // fres
         25 => (a * c) as f32,                 // fmuls
         28 => (a.mul_add(c, -b)) as f32,      // fmsubs
         29 => (a.mul_add(c, b)) as f32,       // fmadds
@@ -200,6 +201,7 @@ pub fn exec_op63(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
         22 => state.fpr[frt] = b.sqrt(),            // fsqrt
         23 => state.fpr[frt] = if a >= 0.0 { c } else { b }, // fsel
         25 => state.fpr[frt] = a * c,               // fmul
+        26 => state.fpr[frt] = 1.0 / b.sqrt(),      // frsqrte
         28 => state.fpr[frt] = a.mul_add(c, -b),    // fmsub
         29 => state.fpr[frt] = a.mul_add(c, b),     // fmadd
         30 => state.fpr[frt] = -(a.mul_add(c, -b)), // fnmsub

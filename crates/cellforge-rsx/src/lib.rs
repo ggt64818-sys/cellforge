@@ -11,7 +11,7 @@ use thiserror::Error;
 
 pub const RSX_VRAM_BASE: u32 = 0xC000_0000;
 pub const RSX_VRAM_APERTURE_SIZE: u32 = 256 * 1024 * 1024; // 256 MiB RSX VRAM aperture (0xC000_0000..0xD000_0000)
-pub const RSX_VRAM_INITIAL_SIZE: u32 = 64 * 1024 * 1024; // 64 MiB committed for 720p 2D/2.5D games
+pub const RSX_VRAM_INITIAL_SIZE: u32 = 249 * 1024 * 1024; // 249 MiB real PS3 RSX local VRAM
 pub const RSX_LABELS_ADDR: u32 = 0x2F91_0000;
 pub const RSX_CTRL_ADDR: u32 = 0x2F92_0000;
 
@@ -290,7 +290,7 @@ mod tests {
         rsx.set_display_buffer(
             0,
             DisplayBuffer {
-                offset: 0x0800_0000, // unmapped (only 16 MiB mapped)
+                offset: 0x0FD0_0000, // unmapped (only 249 MiB mapped)
                 pitch: 1280 * 4,
                 width: 1280,
                 height: 720,
@@ -356,6 +356,7 @@ mod tests {
         rsx.tex0 = raster::RsxTextureUnit {
             enabled: true,
             offset: tex_off,
+            location: 0,
             format: texture::CELL_GCM_TEXTURE_A8R8G8B8,
             width: 2,
             height: 2,

@@ -76,10 +76,15 @@ pub fn decode_dxt5_texel(block: &[u8; 16], lx: usize, ly: usize) -> [u8; 4] {
     rgba
 }
 
-pub fn sample_texture(tex: &RsxTextureUnit, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
+pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
     if !tex.enabled || tex.width == 0 || tex.height == 0 {
         return [1.0, 1.0, 1.0, 1.0];
     }
+    let base_addr = if tex.location == 1 && io_base != 0 {
+        io_base
+    } else {
+        RSX_VRAM_BASE
+    };
     let u_c = if u.is_finite() { u.clamp(0.0, 0.9999) } else { 0.0 };
     let v_c = if v.is_finite() { v.clamp(0.0, 0.9999) } else { 0.0 };
     let tx = ((u_c * (tex.width as f32)) as u32).min(tex.width - 1);
@@ -103,7 +108,7 @@ pub fn sample_texture(tex: &RsxTextureUnit, mem: &MemoryBus, u: f32, v: f32) -> 
                 return [1.0, 1.0, 1.0, 1.0];
             }
             let mut blk = [0u8; 8];
-            if mem.read_bytes(RSX_VRAM_BASE + (off as u32), &mut blk).is_err() {
+            if mem.read_bytes(base_addr.wrapping_add(off as u32), &mut blk).is_err() {
                 return [1.0, 1.0, 1.0, 1.0];
             }
             decode_dxt1_texel(&blk, (tx % 4) as usize, (ty % 4) as usize)
@@ -124,7 +129,7 @@ pub fn sample_texture(tex: &RsxTextureUnit, mem: &MemoryBus, u: f32, v: f32) -> 
                 return [1.0, 1.0, 1.0, 1.0];
             }
             let mut blk = [0u8; 16];
-            if mem.read_bytes(RSX_VRAM_BASE + (off as u32), &mut blk).is_err() {
+            if mem.read_bytes(base_addr.wrapping_add(off as u32), &mut blk).is_err() {
                 return [1.0, 1.0, 1.0, 1.0];
             }
             decode_dxt5_texel(&blk, (tx % 4) as usize, (ty % 4) as usize)
@@ -140,7 +145,7 @@ pub fn sample_texture(tex: &RsxTextureUnit, mem: &MemoryBus, u: f32, v: f32) -> 
             if off.saturating_add(4) > u64::from(RSX_VRAM_APERTURE_SIZE) {
                 return [1.0, 1.0, 1.0, 1.0];
             }
-            let Ok(argb) = mem.read_u32(RSX_VRAM_BASE + (off as u32)) else {
+            let Ok(argb) = mem.read_u32(base_addr.wrapping_add(off as u32)) else {
                 return [1.0, 1.0, 1.0, 1.0];
             };
             let [a, r, g, b] = argb.to_be_bytes();

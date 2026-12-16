@@ -233,6 +233,7 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         }
         // sys_timer_usleep (141) / sys_timer_sleep (142)
         n @ (141 | 142) => {
+            drain_gcm_fifo(kernel, mem);
             let usec = if n == 142 {
                 args[0].saturating_mul(1_000_000)
             } else {
@@ -1031,8 +1032,15 @@ fn dispatch_hle(
     args: [u64; 6],
     mem: &MemoryBus,
 ) -> SyscallOutcome {
+    let sample_frame = (720..=725).contains(&kernel.rsx.stats.flip_count);
     if let Some((module, nid)) = kernel.hle.lookup_unresolved(num) {
         let module = module.to_owned();
+        if sample_frame {
+            *kernel
+                .frame_hle_counts
+                .entry(format!("UNRES:{module}::0x{nid:08X}"))
+                .or_insert(0) += 1;
+        }
         if kernel.logged_unresolved.insert(num) {
             eprintln!("[HLE-STUB] unresolved {module}::0x{nid:08X} -> returning CELL_OK");
         }
@@ -1042,6 +1050,12 @@ fn dispatch_hle(
     let Some(func) = HleFunction::from_syscall_num(num) else {
         return SyscallOutcome::Unhandled(num);
     };
+    if sample_frame {
+        *kernel
+            .frame_hle_counts
+            .entry(format!("{func:?}"))
+            .or_insert(0) += 1;
+    }
     match func {
         HleFunction::CellSysutilCheckCallback => {
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
@@ -1432,7 +1446,54 @@ fn dispatch_hle(
             let buf_id = u32::from(args[1] as u8);
             let _ = kernel.rsx.flip(mem, buf_id);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            // Invoke registered cellGcmSetFlipHandler(head=0) callback if set
+            if kernel.gcm_flip_handler_opd != 0 && mem.is_mapped(kernel.gcm_flip_handler_opd, 8) {
+                let opd_pc = mem.read_u32(kernel.gcm_flip_handler_opd).unwrap_or(0);
+                let opd_toc = mem.read_u32(kernel.gcm_flip_handler_opd + 4).unwrap_or(0);
+                let ret_stub = kernel
+                    .hle
+                    .lookup_stub_addr("cellGcmSys", 0xFFFF_0003)
+                    .unwrap_or(0);
+                if opd_pc != 0 && ret_stub != 0 {
+                    if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                        kernel
+                            .flip_handler_ret
+                            .insert(tid, (t.state.lr, t.state.gpr[2]));
+                        t.state.gpr[3] = 0; // head = 0
+                        t.state.gpr[2] = u64::from(opd_toc);
+                        t.state.lr = u64::from(ret_stub);
+                        t.state.pc = u64::from(opd_pc);
+                    }
+                    return SyscallOutcome::Continue;
+                }
+            }
             // 60 Hz VSync pacing: yield/sleep ~1M steps between flips when other threads are actively loading
+            let has_other_ready = kernel
+                .threads
+                .threads
+                .iter()
+                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
+            if has_other_ready {
+                kernel.threads.block_current(WaitReason::LwCondTimed {
+                    addr: 0xFFFF_FFFF,
+                    wake_step: kernel.current_step.saturating_add(1_000_000),
+                });
+            }
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmSetFlipHandler => {
+            kernel.gcm_flip_handler_opd = args[0] as u32;
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmFlipHandlerReturn => {
+            if let Some((orig_lr, orig_r2)) = kernel.flip_handler_ret.remove(&tid) {
+                if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                    t.state.lr = orig_lr;
+                    t.state.gpr[2] = orig_r2;
+                    t.state.gpr[3] = CELL_OK;
+                }
+            }
             let has_other_ready = kernel
                 .threads
                 .threads
@@ -1742,6 +1803,16 @@ fn dispatch_hle(
                     t.state.lr = st.orig_lr;
                 }
                 return SyscallOutcome::Continue;
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsReaddir => {
+            // cellFsReaddir(int fd, CellFsDirent* dir, uint64_t* nread)
+            if let Ok(nread_ptr) = u32::try_from(args[2]) {
+                if nread_ptr != 0 && mem.is_mapped(nread_ptr, 8) {
+                    let _ = mem.write_u64(nread_ptr, 0);
+                }
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
