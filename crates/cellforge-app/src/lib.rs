@@ -392,23 +392,27 @@ impl EmulatorSession {
 
         {
             let state = &mut self.kernel.threads.threads.get_mut(&tid).unwrap().state;
-            while ran < budget {
-                last_pc = state.pc;
-                match self.ppu.step(state, &self.mem) {
-                    Ok(StepOutcome::Continue) => {
-                        ran += 1;
-                    }
-                    Ok(other) => {
-                        ran += 1;
-                        end_outcome = other;
-                        break;
-                    }
-                    Err(err) => {
-                        mem_err = Some(err);
-                        break;
+            let ppu = &mut self.ppu;
+            let mem = &self.mem;
+            mem.with_batch_read_lock(|| {
+                while ran < budget {
+                    last_pc = state.pc;
+                    match ppu.step(state, mem) {
+                        Ok(StepOutcome::Continue) => {
+                            ran += 1;
+                        }
+                        Ok(other) => {
+                            ran += 1;
+                            end_outcome = other;
+                            break;
+                        }
+                        Err(err) => {
+                            mem_err = Some(err);
+                            break;
+                        }
                     }
                 }
-            }
+            });
         }
 
         self.steps += ran;

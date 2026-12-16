@@ -347,7 +347,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                 if !verts.is_empty() {
                     rsx.stats.draw_calls += 1;
                     rsx.stats.drawn_vertices += verts.len() as u64;
+                    let t0 = std::time::Instant::now();
                     crate::raster::draw_primitives(rsx, mem, mode, &verts);
+                    rsx.prof_raster_ns += t0.elapsed().as_nanos() as u64;
                 }
                 let inline = std::mem::take(&mut rsx.inline_words);
                 if !inline.is_empty() {
@@ -470,7 +472,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         }
         NV3089_IMAGE_IN_OFFSET => rsx.blit_in_offset = arg,
         NV3089_IMAGE_IN => {
+            let t0 = std::time::Instant::now();
             execute_nv3089_blit(rsx, mem, arg);
+            rsx.prof_blit_ns += t0.elapsed().as_nanos() as u64;
         }
         _ => {
             *rsx.unhandled_methods.entry(method).or_insert(0) += 1;

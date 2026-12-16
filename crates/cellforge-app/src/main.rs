@@ -139,8 +139,33 @@ fn main() -> ExitCode {
     if let Some(target_flips) = cli.max_flips {
         match cellforge_app::EmulatorSession::new(&elf_bytes, &cfg) {
             Ok(mut session) => {
+                // Optional scripted pad input: CELLFORGE_AUTO_INPUT="1465:cross,1495:cross"
+                let auto_inputs: Vec<(u64, String)> = std::env::var("CELLFORGE_AUTO_INPUT")
+                    .ok()
+                    .map(|s| {
+                        s.split(',')
+                            .filter_map(|p| {
+                                let (f, b) = p.trim().split_once(':')?;
+                                Some((f.parse::<u64>().ok()?, b.to_ascii_lowercase()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 let mut flips = 0u64;
                 while flips < target_flips && session.steps < cfg.max_steps {
+                    if !auto_inputs.is_empty() {
+                        let input = session.input();
+                        let press = |btn: &str| {
+                            auto_inputs
+                                .iter()
+                                .any(|(f, b)| b == btn && flips >= *f && flips < *f + 5)
+                        };
+                        input.set_button(0, true, cellforge_input::buttons::CELL_PAD_CTRL_CROSS, press("cross"));
+                        input.set_button(0, false, cellforge_input::buttons::CELL_PAD_CTRL_START, press("start"));
+                        input.set_button(0, false, cellforge_input::buttons::CELL_PAD_CTRL_DOWN, press("down"));
+                        input.set_button(0, false, cellforge_input::buttons::CELL_PAD_CTRL_RIGHT, press("right"));
+                    }
                     if session.step_until_flip_or_budget(cfg.max_steps - session.steps).is_some() {
                         flips += 1;
                     } else if session.halted.is_some() {

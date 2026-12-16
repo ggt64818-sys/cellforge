@@ -427,6 +427,8 @@ fn raster_triangle(
     let dw0_dx = v2.pos[1] - v1.pos[1];
     let dw1_dx = v0.pos[1] - v2.pos[1];
     let dw2_dx = v1.pos[1] - v0.pos[1];
+    let du_dx = (v0.uv[0] * dw0_dx + v1.uv[0] * dw1_dx + v2.uv[0] * dw2_dx) * inv_area;
+    let dv_dx = (v0.uv[1] * dw0_dx + v1.uv[1] * dw1_dx + v2.uv[1] * dw2_dx) * inv_area;
 
     let uniform_white = v0.color == [1.0; 4] && v1.color == [1.0; 4] && v2.color == [1.0; 4];
 
@@ -440,6 +442,8 @@ fn raster_triangle(
         let mut w0 = edge(v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1], start_fx, fy);
         let mut w1 = edge(v2.pos[0], v2.pos[1], v0.pos[0], v0.pos[1], start_fx, fy);
         let mut w2 = edge(v0.pos[0], v0.pos[1], v1.pos[0], v1.pos[1], start_fx, fy);
+        let mut cur_u = (v0.uv[0] * w0 + v1.uv[0] * w1 + v2.uv[0] * w2) * inv_area;
+        let mut cur_v = (v0.uv[1] * w0 + v1.uv[1] * w1 + v2.uv[1] * w2) * inv_area;
         let row_base = surf_off.saturating_add((py as usize).saturating_mul(pitch_usize));
         let mut entered = false;
 
@@ -454,34 +458,43 @@ fn raster_triangle(
                 w0 += dw0_dx;
                 w1 += dw1_dx;
                 w2 += dw2_dx;
+                cur_u += du_dx;
+                cur_v += dv_dx;
                 continue;
             }
             entered = true;
 
-            let b0 = w0 * inv_area;
-            let b1 = w1 * inv_area;
-            let b2 = w2 * inv_area;
-            w0 += dw0_dx;
-            w1 += dw1_dx;
-            w2 += dw2_dx;
-
-            let (p0, p1, p2) = if use_persp {
+            let (p0, p1, p2, u, v) = if use_persp {
+                let b0 = w0 * inv_area;
+                let b1 = w1 * inv_area;
+                let b2 = w2 * inv_area;
                 let k0 = b0 * iw0;
                 let k1 = b1 * iw1;
                 let k2 = b2 * iw2;
                 let sum = k0 + k1 + k2;
-                if sum > 1e-12 {
+                let (p0, p1, p2) = if sum > 1e-12 {
                     let inv_sum = 1.0 / sum;
                     (k0 * inv_sum, k1 * inv_sum, k2 * inv_sum)
                 } else {
                     (b0, b1, b2)
-                }
+                };
+                (
+                    p0,
+                    p1,
+                    p2,
+                    v0.uv[0] * p0 + v1.uv[0] * p1 + v2.uv[0] * p2,
+                    v0.uv[1] * p0 + v1.uv[1] * p1 + v2.uv[1] * p2,
+                )
+            } else if uniform_white {
+                (0.0, 0.0, 0.0, cur_u, cur_v)
             } else {
-                (b0, b1, b2)
+                (w0 * inv_area, w1 * inv_area, w2 * inv_area, cur_u, cur_v)
             };
-
-            let u = v0.uv[0] * p0 + v1.uv[0] * p1 + v2.uv[0] * p2;
-            let v = v0.uv[1] * p0 + v1.uv[1] * p1 + v2.uv[1] * p2;
+            w0 += dw0_dx;
+            w1 += dw1_dx;
+            w2 += dw2_dx;
+            cur_u += du_dx;
+            cur_v += dv_dx;
 
             let tc_u8 = if tex0_in_vram {
                 crate::texture::sample_texture_vram_u8(tex0, vram, u, v, c0)

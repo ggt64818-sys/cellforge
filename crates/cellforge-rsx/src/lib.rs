@@ -143,6 +143,9 @@ pub struct RsxEngine {
     pub last_flip_time: Option<std::time::Instant>,
     pub last_flip_draws: u64,
     pub last_flip_fps: f32,
+    pub prof_raster_ns: u64,
+    pub prof_blit_ns: u64,
+    pub prof_vp_ns: u64,
 }
 
 impl Default for RsxEngine {
@@ -233,6 +236,9 @@ impl RsxEngine {
             last_flip_time: None,
             last_flip_draws: 0,
             last_flip_fps: 0.0,
+            prof_raster_ns: 0,
+            prof_blit_ns: 0,
+            prof_vp_ns: 0,
         }
     }
 
@@ -287,6 +293,7 @@ impl RsxEngine {
             return Err(RsxError::OutOfBounds);
         }
 
+        let flip_t0 = std::time::Instant::now();
         let mut rgba = vec![0u8; (buf.width as usize) * (buf.height as usize) * 4];
         let w_usize = buf.width as usize;
         let pitch_usize = buf.pitch as usize;
@@ -307,6 +314,7 @@ impl RsxEngine {
                     }
                 });
         })?;
+        let flip_elapsed_ms = flip_t0.elapsed().as_secs_f64() * 1000.0;
 
         let now = std::time::Instant::now();
         let dt_ms = self
@@ -353,11 +361,24 @@ impl RsxEngine {
                 let path = format!("{dir}/frame_{f:05}.ppm");
                 let _ = std::fs::write(&path, out);
                 eprintln!(
-                    "[CAP flip={} fps={:.1} inst_fps={:.1} dt_ms={:.1} draws={} buf={} off=0x{:X}]",
-                    f, self.last_flip_fps, inst_fps, dt_ms, frame_draws, buffer_id, buf.offset
+                    "[CAP flip={} fps={:.1} inst_fps={:.1} dt_ms={:.1} (raster={:.1}ms blit={:.1}ms vp={:.1}ms flip={:.1}ms) draws={} buf={} off=0x{:X}]",
+                    f,
+                    self.last_flip_fps,
+                    inst_fps,
+                    dt_ms,
+                    self.prof_raster_ns as f64 / 1e6,
+                    self.prof_blit_ns as f64 / 1e6,
+                    self.prof_vp_ns as f64 / 1e6,
+                    flip_elapsed_ms,
+                    frame_draws,
+                    buffer_id,
+                    buf.offset
                 );
             }
         }
+        self.prof_raster_ns = 0;
+        self.prof_blit_ns = 0;
+        self.prof_vp_ns = 0;
         static SAVE_PPM: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
         if let Some((target_flip, path)) = SAVE_PPM.get_or_init(|| {
             let val = std::env::var("CELLFORGE_SAVE_PPM").ok()?;
