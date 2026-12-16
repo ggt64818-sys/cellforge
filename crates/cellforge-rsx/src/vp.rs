@@ -64,19 +64,69 @@ fn fetch_src(
 }
 
 #[inline]
-fn apply_mask(dst: &mut [f32; 4], val: [f32; 4], mask: u32) {
-    // NV40 writemask: bit 3 = X, bit 2 = Y, bit 1 = Z, bit 0 = W
-    if (mask & 8) != 0 {
+fn apply_mask_cond(
+    dst: &mut [f32; 4],
+    val: [f32; 4],
+    mask: u32,
+    cond_test: bool,
+    cond_op: u32,
+    cond_swz: u32,
+    cc: [i8; 4],
+) {
+    let pass = |comp: usize| -> bool {
+        if !cond_test {
+            return true;
+        }
+        // cond_swz layout: x=(swz>>6)&3, y=(swz>>4)&3, z=(swz>>2)&3, w=swz&3
+        let shift = (3 - comp) * 2;
+        let c = cc[((cond_swz >> shift) & 3) as usize];
+        match cond_op {
+            0 => false,    // FL
+            1 => c < 0,    // LT
+            2 => c == 0,   // EQ
+            3 => c <= 0,   // LE
+            4 => c > 0,    // GT
+            5 => c != 0,   // NE
+            6 => c >= 0,   // GE
+            _ => true,     // TR
+        }
+    };
+    if (mask & 8) != 0 && pass(0) {
         dst[0] = val[0];
     }
-    if (mask & 4) != 0 {
+    if (mask & 4) != 0 && pass(1) {
         dst[1] = val[1];
     }
-    if (mask & 2) != 0 {
+    if (mask & 2) != 0 && pass(2) {
         dst[2] = val[2];
     }
-    if (mask & 1) != 0 {
+    if (mask & 1) != 0 && pass(3) {
         dst[3] = val[3];
+    }
+}
+
+#[inline]
+fn update_cc(cc: &mut [i8; 4], val: [f32; 4], mask: u32) {
+    let cmp = |v: f32| -> i8 {
+        if v < 0.0 {
+            -1
+        } else if v > 0.0 {
+            1
+        } else {
+            0
+        }
+    };
+    if (mask & 8) != 0 {
+        cc[0] = cmp(val[0]);
+    }
+    if (mask & 4) != 0 {
+        cc[1] = cmp(val[1]);
+    }
+    if (mask & 2) != 0 {
+        cc[2] = cmp(val[2]);
+    }
+    if (mask & 1) != 0 {
+        cc[3] = cmp(val[3]);
     }
 }
 
@@ -87,12 +137,27 @@ pub fn execute_vp(
     inputs: &[[f32; 4]; 16],
     consts: &[[f32; 4]; VP_MAX_CONSTS],
 ) -> VpOutput {
+    static DUMP_VP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dump_vp = *DUMP_VP.get_or_init(|| std::env::var("CELLFORGE_DUMP_VP").is_ok());
+    static SEEN_PCS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    let do_dump = if dump_vp {
+        let mut set = SEEN_PCS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .unwrap();
+        set.insert(start_pc)
+    } else {
+        false
+    };
+
     let mut regs = [[0.0f32; 4]; 32];
     let mut outputs = [[0.0f32; 4]; 16];
     outputs[0] = inputs[0];
     outputs[1] = inputs[3];
     outputs[7] = inputs[8];
-    let mut addr_reg = [[0i32; 4]; 2];
+    let mut addr_reg = [0i32; 4];
+    let mut cc = [0i8; 4];
 
     let mut pc = start_pc % VP_MAX_INSNS;
     for _ in 0..256 {
@@ -100,22 +165,21 @@ pub fn execute_vp(
 
         let vec_op = (d1 >> 22) & 0x1F;
         let sca_op = (d1 >> 27) & 0x1F;
-        let base_input = ((d1 >> 8) & 0xF) as usize;
+        let input_src = ((d1 >> 8) & 0xF) as usize;
         let base_const = ((d1 >> 12) & 0x3FF) as usize;
 
-        let addr_sel = ((d0 >> 24) & 1) as usize;
-        let index_const = ((d0 >> 25) & 1) != 0;
-        let addr_swz = ((d0 >> 26) & 3) as usize;
-        let index_input = (d3 & 2) != 0;
-        let addr_val = addr_reg[addr_sel][addr_swz];
+        // Verified against real PS3 RSX NV40/G70 microcode:
+        // d3[1] = indexed_const, d0[1:0] = addr_swz (0=x,1=y,2=z,3=w),
+        // d0[9:2] = cond_swz, d0[12:10] = cond_op, d0[13] = cond_test_en, d0[14] = cond_update_en
+        let index_const = (d3 & 2) != 0;
+        let addr_swz = (d0 & 3) as usize;
+        let cond_swz = (d0 >> 2) & 0xFF;
+        let cond_op = (d0 >> 10) & 7;
+        let cond_test = ((d0 >> 13) & 1) != 0;
+        let cond_update = ((d0 >> 14) & 1) != 0;
 
-        let input_src = if index_input {
-            (base_input as i32).wrapping_add(addr_val).clamp(0, 15) as usize
-        } else {
-            base_input
-        };
         let const_src = if index_const {
-            (base_const as i32).wrapping_add(addr_val).max(0) as usize
+            (base_const as i32).wrapping_add(addr_reg[addr_swz]).max(0) as usize
         } else {
             base_const
         };
@@ -192,20 +256,19 @@ pub fn execute_vp(
                 if s0[3] >= s1[3] { 1.0 } else { 0.0 },
             ]), // SGE
             13 => {
-                // ARL: write floor(s0) into address register `a0`/`a1` under `vec_mask`
+                // ARL: write floor(s0) into address register `a0` under `vec_mask`
                 let mask = (d3 >> 13) & 0xF;
-                let a_idx = addr_sel;
                 if (mask & 8) != 0 {
-                    addr_reg[a_idx][0] = s0[0].floor() as i32;
+                    addr_reg[0] = s0[0].floor() as i32;
                 }
                 if (mask & 4) != 0 {
-                    addr_reg[a_idx][1] = s0[1].floor() as i32;
+                    addr_reg[1] = s0[1].floor() as i32;
                 }
                 if (mask & 2) != 0 {
-                    addr_reg[a_idx][2] = s0[2].floor() as i32;
+                    addr_reg[2] = s0[2].floor() as i32;
                 }
                 if (mask & 1) != 0 {
-                    addr_reg[a_idx][3] = s0[3].floor() as i32;
+                    addr_reg[3] = s0[3].floor() as i32;
                 }
                 None
             }
@@ -255,22 +318,35 @@ pub fn execute_vp(
         let vec_mask = (d3 >> 13) & 0xF;
         let sca_mask = (d3 >> 17) & 0xF;
 
+        if do_dump {
+            eprintln!(
+                "[VP start={} pc={}] d0={:08X} d1={:08X} d2={:08X} d3={:08X} | vop={} sop={} in={} c={} idx_c={} a_swz={} cond=({},{},{}) out={} vt={} st={} vm={:X} sm={:X}",
+                start_pc, pc, d0, d1, d2, d3, vec_op, sca_op, input_src, base_const, index_const as u8, addr_swz, cond_test as u8, cond_op, cond_update as u8, dst_out, vec_tmp, sca_tmp, vec_mask, sca_mask
+            );
+        }
+
         if let Some(v) = vec_res {
             let v = clamp_sat(v);
+            if cond_update {
+                update_cc(&mut cc, v, vec_mask);
+            }
             if vec_tmp < 32 {
-                apply_mask(&mut regs[vec_tmp], v, vec_mask);
+                apply_mask_cond(&mut regs[vec_tmp], v, vec_mask, cond_test, cond_op, cond_swz, cc);
             }
             if dst_out < 16 {
-                apply_mask(&mut outputs[dst_out], v, vec_mask);
+                apply_mask_cond(&mut outputs[dst_out], v, vec_mask, cond_test, cond_op, cond_swz, cc);
             }
         }
         if let Some(v) = sca_res {
             let v = clamp_sat(v);
+            if cond_update && vec_op == 0 {
+                update_cc(&mut cc, v, sca_mask);
+            }
             if sca_tmp < 32 {
-                apply_mask(&mut regs[sca_tmp], v, sca_mask);
+                apply_mask_cond(&mut regs[sca_tmp], v, sca_mask, cond_test, cond_op, cond_swz, cc);
             }
             if dst_out < 16 && vec_op == 0 {
-                apply_mask(&mut outputs[dst_out], v, sca_mask);
+                apply_mask_cond(&mut outputs[dst_out], v, sca_mask, cond_test, cond_op, cond_swz, cc);
             }
         }
 
