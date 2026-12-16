@@ -195,10 +195,14 @@ impl EmulatorSession {
         };
         if !src_methods.is_empty() {
             let mut methods: Vec<_> = src_methods.iter().map(|(&m, &c)| (m, c)).collect();
-            methods.sort_by(|a, b| b.1.cmp(&a.1));
-            out.push_str("Last-frame RSX NV4097 methods (top 30):\n");
-            for (m, c) in methods.iter().take(30) {
-                out.push_str(&format!("  0x{m:04X}: {c}x\n"));
+            methods.sort_by_key(|&(m, _)| m);
+            out.push_str(&format!("Last-frame RSX NV4097 methods ({} unique):\n", methods.len()));
+            for chunk in methods.chunks(8) {
+                out.push_str("  ");
+                for (m, c) in chunk {
+                    out.push_str(&format!("0x{m:04X}:{c} "));
+                }
+                out.push('\n');
             }
         }
         out

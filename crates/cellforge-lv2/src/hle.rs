@@ -76,6 +76,7 @@ pub enum HleFunction {
     CellSpursLFQueuePushBody = 64,
     CellGcmDefaultCallback = 65,
     CellSailGetFrameEos = 66,
+    CellSaveDataAutoLoad2 = 67,
 }
 
 impl HleFunction {
@@ -151,6 +152,7 @@ impl HleFunction {
             64 => Some(Self::CellSpursLFQueuePushBody),
             65 => Some(Self::CellGcmDefaultCallback),
             66 => Some(Self::CellSailGetFrameEos),
+            67 => Some(Self::CellSaveDataAutoLoad2),
             _ => None,
         }
     }
@@ -259,6 +261,7 @@ impl HleRegistry {
             ("cellGcmSys", 0xFFFF_0001, HleFunction::CellGcmDefaultCallback),
             ("cellSail", 0x0247_C69E, HleFunction::CellSailGetFrameEos),
             ("cellSail", 0x7EB8_D6B5, HleFunction::CellSailGetFrameEos),
+            ("cellSysutil", 0xFBD5_C856, HleFunction::CellSaveDataAutoLoad2),
             // Real PS3 Sony PRX export name for cellFs* is "sys_fs"
             ("sys_fs", 0x718B_F5F8, HleFunction::CellFsOpen),
             ("sys_fs", 0x4D5F_F8E2, HleFunction::CellFsRead),

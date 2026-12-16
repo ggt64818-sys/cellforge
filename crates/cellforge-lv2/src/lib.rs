@@ -152,7 +152,7 @@ impl Lv2Kernel {
             })
             .collect();
         for (tid, addr) in to_wake {
-            if addr < 0xFFFF_FFFE {
+            if addr < 0xFFFF_FFFC {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }
@@ -175,7 +175,7 @@ impl Lv2Kernel {
             })
             .min_by_key(|&(w, _, _)| w);
         if let Some((_, tid, addr)) = earliest {
-            if addr < 0xFFFF_FFFE {
+            if addr < 0xFFFF_FFFC {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }

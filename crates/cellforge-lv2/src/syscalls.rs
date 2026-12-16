@@ -231,10 +231,28 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
-        // sys_timer_usleep
-        141 => {
+        // sys_timer_usleep (141) / sys_timer_sleep (142)
+        n @ (141 | 142) => {
+            let usec = if n == 142 {
+                args[0].saturating_mul(1_000_000)
+            } else {
+                args[0]
+            };
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
-            kernel.threads.yield_current();
+            let has_other_ready = kernel
+                .threads
+                .threads
+                .iter()
+                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
+            if has_other_ready && usec > 0 {
+                let wait_steps = usec.saturating_mul(50).clamp(5_000, 2_000_000);
+                kernel.threads.block_current(WaitReason::LwCondTimed {
+                    addr: 0xFFFF_FFFD,
+                    wake_step: kernel.current_step.saturating_add(wait_steps),
+                });
+            } else {
+                kernel.threads.yield_current();
+            }
             SyscallOutcome::Continue
         }
         // sys_event_queue_create (128): (*equeue_id, attr, key, size)
@@ -1624,6 +1642,40 @@ fn dispatch_hle(
         HleFunction::CellSailGetFrameEos => {
             // Return CELL_SAIL_ERROR_INVALID_STATE (0x80610703) so intro video cleanly ends and game enters Title Screen
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 0x8061_0703;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSaveDataAutoLoad2 => {
+            // (version, dirName, errDialog, setBuf, funcStat_opd, funcFile_opd, container, userdata)
+            const SAVEDATA_SCRATCH: u32 = 0x2F93_0000;
+            let func_stat_opd = args[4] as u32;
+            let userdata = kernel.threads.threads[&tid].state.gpr[10] as u32;
+            if func_stat_opd != 0 && mem.is_mapped(func_stat_opd, 8) {
+                let opd_pc = mem.read_u32(func_stat_opd).unwrap_or(0);
+                let opd_toc = mem.read_u32(func_stat_opd + 4).unwrap_or(0);
+                if opd_pc != 0 {
+                    if !mem.is_mapped(SAVEDATA_SCRATCH, PAGE_SIZE) {
+                        let _ = mem.map_region(SAVEDATA_SCRATCH, PAGE_SIZE);
+                    }
+                    let _ = mem.write_bytes(SAVEDATA_SCRATCH, &[0u8; 512]);
+                    // CellSaveDataCBResult @ +0x00: result(i32)=0, progressBarInc(u32)=0, errNeedSizeKB(i32)=0, invalidMsg(u32)=0, userdata(u32)
+                    let _ = mem.write_u32(SAVEDATA_SCRATCH + 16, userdata);
+                    // CellSaveDataStatGet @ +0x40: hddFreeSizeKB(u32)=10_000_000, isNewData(u32)=1
+                    let stat_get = SAVEDATA_SCRATCH + 0x40;
+                    let _ = mem.write_u32(stat_get, 10_000_000);
+                    let _ = mem.write_u32(stat_get + 4, 1); // isNewData = TRUE
+                    let stat_set = SAVEDATA_SCRATCH + 0x180;
+                    if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                        // Tail-jump directly into funcStat(cbResult, statGet, statSet); its blr returns to caller
+                        t.state.gpr[3] = u64::from(SAVEDATA_SCRATCH);
+                        t.state.gpr[4] = u64::from(stat_get);
+                        t.state.gpr[5] = u64::from(stat_set);
+                        t.state.gpr[2] = u64::from(opd_toc);
+                        t.state.pc = u64::from(opd_pc);
+                    }
+                    return SyscallOutcome::Continue;
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
         HleFunction::CellFsFstat => {
