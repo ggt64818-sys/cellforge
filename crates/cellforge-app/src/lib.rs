@@ -188,17 +188,16 @@ impl EmulatorSession {
                 out.push_str(&format!("  [{}] {p}\n", if *ok { "OK" } else { "ERR" }));
             }
         }
-        if !self.kernel.rsx.method_counts.is_empty() {
-            let mut methods: Vec<_> = self
-                .kernel
-                .rsx
-                .method_counts
-                .iter()
-                .map(|(&m, &c)| (m, c))
-                .collect();
+        let src_methods = if !self.kernel.rsx.last_frame_methods.is_empty() {
+            &self.kernel.rsx.last_frame_methods
+        } else {
+            &self.kernel.rsx.method_counts
+        };
+        if !src_methods.is_empty() {
+            let mut methods: Vec<_> = src_methods.iter().map(|(&m, &c)| (m, c)).collect();
             methods.sort_by(|a, b| b.1.cmp(&a.1));
-            out.push_str("Top RSX NV4097 methods:\n");
-            for (m, c) in methods.iter().take(15) {
+            out.push_str("Last-frame RSX NV4097 methods (top 30):\n");
+            for (m, c) in methods.iter().take(30) {
                 out.push_str(&format!("  0x{m:04X}: {c}x\n"));
             }
         }

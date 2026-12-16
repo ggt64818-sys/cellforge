@@ -73,6 +73,7 @@ pub struct RsxEngine {
     pub io_base: u32,
     pub semaphore_offset: u32,
     pub method_counts: HashMap<u32, u64>,
+    pub last_frame_methods: HashMap<u32, u64>,
 }
 
 impl Default for RsxEngine {
@@ -107,6 +108,7 @@ impl RsxEngine {
             io_base: 0,
             semaphore_offset: 0,
             method_counts: HashMap::new(),
+            last_frame_methods: HashMap::new(),
         }
     }
 
@@ -179,6 +181,7 @@ impl RsxEngine {
 
         self.stats.flip_count += 1;
         self.flip_status = 0;
+        self.last_frame_methods = std::mem::take(&mut self.method_counts);
         self.latest_frame = Some(PresentedFrame {
             width: buf.width,
             height: buf.height,
