@@ -4,7 +4,7 @@ mod syscalls;
 pub mod thread;
 pub mod vfs;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cellforge_audio::AudioEngine;
 use cellforge_input::InputManager;
@@ -47,6 +47,7 @@ pub struct Lv2Kernel {
     pub(crate) shm_blocks: HashMap<u32, u32>,
     pub(crate) gcm_io_address: u32,
     pub(crate) gcm_io_size: u32,
+    pub(crate) logged_unresolved: HashSet<u64>,
     pub threads: ThreadManager,
     pub sync: SyncTable,
     pub vfs: VfsMountTable,
@@ -77,6 +78,7 @@ impl Lv2Kernel {
             shm_blocks: HashMap::new(),
             gcm_io_address: 0,
             gcm_io_size: 0x0010_0000,
+            logged_unresolved: HashSet::new(),
             threads: ThreadManager::new(),
             sync: SyncTable::new(),
             vfs: VfsMountTable::new(),

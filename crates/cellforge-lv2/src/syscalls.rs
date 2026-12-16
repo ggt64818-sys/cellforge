@@ -408,8 +408,16 @@ fn sys_ppu_thread_create(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus
     if mem.read_bytes(entry_opd_addr, &mut opd).is_err() {
         return CELL_EFAULT;
     }
-    let entry_pc = u64::from_be_bytes(opd[0..8].try_into().unwrap());
-    let entry_toc = u64::from_be_bytes(opd[8..16].try_into().unwrap());
+    let w0 = u32::from_be_bytes(opd[0..4].try_into().unwrap());
+    let w1 = u32::from_be_bytes(opd[4..8].try_into().unwrap());
+    let (entry_pc, entry_toc) = if w0 != 0 {
+        (u64::from(w0), u64::from(w1))
+    } else {
+        (
+            u64::from_be_bytes(opd[0..8].try_into().unwrap()),
+            u64::from_be_bytes(opd[8..16].try_into().unwrap()),
+        )
+    };
     let arg = args[2];
     let Ok(raw_stack) = u32::try_from(args[4]) else {
         return CELL_EINVAL;
@@ -435,9 +443,20 @@ fn sys_ppu_thread_create(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus
         return CELL_ENOMEM;
     }
 
+    let parent_r13 = kernel
+        .threads
+        .current
+        .and_then(|c| kernel.threads.threads.get(&c))
+        .map(|t| t.state.gpr[13])
+        .unwrap_or(0);
     let new_tid = kernel
         .threads
         .spawn_with_stack_ownership(entry_pc, entry_toc, arg, stack_addr, stack_size, true);
+    if parent_r13 != 0 {
+        if let Some(nt) = kernel.threads.threads.get_mut(&new_tid) {
+            nt.state.gpr[13] = parent_r13;
+        }
+    }
     if mem.write_u64(out_tid_addr, new_tid).is_err() {
         return CELL_EFAULT;
     }
@@ -931,7 +950,10 @@ fn dispatch_hle(
     mem: &MemoryBus,
 ) -> SyscallOutcome {
     if let Some((module, nid)) = kernel.hle.lookup_unresolved(num) {
-        eprintln!("[HLE-STUB] unresolved {module}::0x{nid:08X} -> returning CELL_OK");
+        let module = module.to_owned();
+        if kernel.logged_unresolved.insert(num) {
+            eprintln!("[HLE-STUB] unresolved {module}::0x{nid:08X} -> returning CELL_OK");
+        }
         kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
         return SyscallOutcome::Continue;
     }
@@ -1168,6 +1190,150 @@ fn dispatch_hle(
             let idx = (args[0] as u32) & 0xFF;
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] =
                 u64::from(GCM_LABELS_ADDR + idx * 16);
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmGetControlRegister => {
+            const GCM_CTRL_ADDR: u32 = 0x2F92_0000;
+            if !mem.is_mapped(GCM_CTRL_ADDR, PAGE_SIZE) {
+                let _ = mem.map_region(GCM_CTRL_ADDR, PAGE_SIZE);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = u64::from(GCM_CTRL_ADDR);
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellVideoOutGetState => {
+            // (videoOut, deviceIndex, CellVideoOutState* state)
+            let ret = if let Ok(addr) = u32::try_from(args[2]) {
+                if addr != 0 && mem.is_mapped(addr, 16) {
+                    let mut buf = [0u8; 16];
+                    buf[0] = 0; // CELL_VIDEO_OUT_OUTPUT_STATE_ENABLED
+                    buf[1] = 1; // CELL_VIDEO_OUT_COLOR_SPACE_RGB
+                    buf[8] = 2; // CELL_VIDEO_OUT_RESOLUTION_720
+                    buf[9] = 0; // PROGRESSIVE
+                    buf[10] = 0; // CONVERSION_NONE
+                    buf[11] = 2; // ASPECT_16_9
+                    buf[14..16].copy_from_slice(&1u16.to_be_bytes()); // 59.94Hz
+                    if mem.write_bytes(addr, &buf).is_ok() {
+                        CELL_OK
+                    } else {
+                        CELL_EFAULT
+                    }
+                } else {
+                    CELL_EFAULT
+                }
+            } else {
+                CELL_EFAULT
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellVideoOutGetResolution => {
+            // (resolutionId, CellVideoOutResolution* resolution)
+            let (w, h): (u16, u16) = match args[0] as u32 {
+                1 => (1920, 1080),
+                2 => (1280, 720),
+                4 => (720, 480),
+                5 => (720, 576),
+                _ => (1280, 720),
+            };
+            let ret = if let Ok(addr) = u32::try_from(args[1]) {
+                if addr != 0 && mem.is_mapped(addr, 4) {
+                    let mut buf = [0u8; 4];
+                    buf[0..2].copy_from_slice(&w.to_be_bytes());
+                    buf[2..4].copy_from_slice(&h.to_be_bytes());
+                    if mem.write_bytes(addr, &buf).is_ok() {
+                        CELL_OK
+                    } else {
+                        CELL_EFAULT
+                    }
+                } else {
+                    CELL_EFAULT
+                }
+            } else {
+                CELL_EFAULT
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysPpuThreadCreate => {
+            let ret = sys_ppu_thread_create(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGameBootCheck => {
+            // (u32* type, u32* attributes, CellGameContentSize* size, char* dirName)
+            if let Ok(type_ptr) = u32::try_from(args[0]) {
+                if type_ptr != 0 && mem.is_mapped(type_ptr, 4) {
+                    let _ = mem.write_u32(type_ptr, 1); // CELL_GAME_GAMETYPE_DISC
+                }
+            }
+            if let Ok(attr_ptr) = u32::try_from(args[1]) {
+                if attr_ptr != 0 && mem.is_mapped(attr_ptr, 4) {
+                    let _ = mem.write_u32(attr_ptr, 0);
+                }
+            }
+            if let Ok(dir_ptr) = u32::try_from(args[3]) {
+                if dir_ptr != 0 && mem.is_mapped(dir_ptr, 16) {
+                    let _ = mem.write_bytes(dir_ptr, b"BLES01863\0");
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGameContentPermit => {
+            // (char* contentInfoPath, char* usrdirPath)
+            if let Ok(info_ptr) = u32::try_from(args[0]) {
+                if info_ptr != 0 && mem.is_mapped(info_ptr, 32) {
+                    let _ = mem.write_bytes(info_ptr, b"/dev_bdvd/PS3_GAME\0");
+                }
+            }
+            if let Ok(usr_ptr) = u32::try_from(args[1]) {
+                if usr_ptr != 0 && mem.is_mapped(usr_ptr, 32) {
+                    let _ = mem.write_bytes(usr_ptr, b"/dev_bdvd/PS3_GAME/USRDIR\0");
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmSetFlipCommand => {
+            // _cellGcmSetFlipCommand(CellGcmContextData* ctx, uint8_t id)
+            let buf_id = u32::from(args[1] as u8);
+            let _ = kernel.rsx.flip(mem, buf_id);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysLwcondWait => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            kernel.threads.yield_current();
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsFstat => {
+            let ret = match kernel.vfs.fstat(args[0] as u32) {
+                Ok((mode, size)) => write_cell_fs_stat(mem, args[1], mode, size),
+                Err(code) => code,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmGetTiledPitchSize => {
+            const TILED_PITCHES: &[u32] = &[
+                0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0xA00, 0xC00, 0xD00, 0xE00,
+                0x1000, 0x1400, 0x1800, 0x1A00, 0x1C00, 0x2000, 0x2800, 0x3000, 0x3400, 0x3800,
+                0x4000, 0x5000, 0x6000, 0x6800, 0x7000, 0x8000, 0xA000, 0xC000, 0xD000, 0xE000,
+                0x10000,
+            ];
+            let req = args[0] as u32;
+            let pitch = TILED_PITCHES
+                .iter()
+                .copied()
+                .find(|&p| p >= req)
+                .unwrap_or(0);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = u64::from(pitch);
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmMapMainMemory => {
+            // (const void* ea, uint32_t size, uint32_t* offset)
+            let ret = hle_gcm_address_to_offset(kernel, args[0], args[2], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
     }
