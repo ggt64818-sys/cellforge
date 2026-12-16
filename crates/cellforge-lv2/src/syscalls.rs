@@ -1328,6 +1328,18 @@ fn dispatch_hle(
             let buf_id = u32::from(args[1] as u8);
             let _ = kernel.rsx.flip(mem, buf_id);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            // 60 Hz VSync pacing: yield/sleep ~1M steps between flips when other threads are actively loading
+            let has_other_ready = kernel
+                .threads
+                .threads
+                .iter()
+                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
+            if has_other_ready {
+                kernel.threads.block_current(WaitReason::LwCondTimed {
+                    addr: 0xFFFF_FFFF,
+                    wake_step: kernel.current_step.saturating_add(1_000_000),
+                });
+            }
             SyscallOutcome::Continue
         }
         HleFunction::SysLwcondWait => {

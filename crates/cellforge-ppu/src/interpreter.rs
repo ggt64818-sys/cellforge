@@ -387,11 +387,29 @@ impl PpuBackend for PpuInterpreter {
                 state.gpr[ra] = state.gpr[rs] ^ ui;
                 state.pc = next_pc;
             }
+            // xoris
+            27 => {
+                let rs = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                let ui = u64::from(bits(insn, 16, 31)) << 16;
+                state.gpr[ra] = state.gpr[rs] ^ ui;
+                state.pc = next_pc;
+            }
             // andi.
             28 => {
                 let rs = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let ui = u64::from(bits(insn, 16, 31));
+                let res = state.gpr[rs] & ui;
+                state.gpr[ra] = res;
+                update_cr0(state, res);
+                state.pc = next_pc;
+            }
+            // andis.
+            29 => {
+                let rs = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                let ui = u64::from(bits(insn, 16, 31)) << 16;
                 let res = state.gpr[rs] & ui;
                 state.gpr[ra] = res;
                 update_cr0(state, res);
@@ -499,6 +517,11 @@ impl PpuBackend for PpuInterpreter {
                         let addr = ea_indexed(state, ra, rb)?;
                         let val = mem.reserve_line(state.thread_id, addr)?;
                         state.gpr[rt] = u64::from(val);
+                    }
+                    // ldarx
+                    84 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        state.gpr[rt] = mem.reserve_line_u64(state.thread_id, addr)?;
                     }
                     // ldx
                     21 => {
@@ -643,6 +666,20 @@ impl PpuBackend for PpuInterpreter {
                         let addr = ea_indexed(state, ra, rb)?;
                         let ok =
                             mem.store_conditional_u32(state.thread_id, addr, state.gpr[rt] as u32)?;
+                        let mut f = if ok { 0b0010 } else { 0b0000 };
+                        if state.xer_so() {
+                            f |= 0b0001;
+                        }
+                        state.set_cr_field(0, f);
+                    }
+                    // stdcx. (strict Rc == 1)
+                    214 => {
+                        if !rc {
+                            return Ok(StepOutcome::Unimplemented(insn));
+                        }
+                        let addr = ea_indexed(state, ra, rb)?;
+                        let ok =
+                            mem.store_conditional_u64(state.thread_id, addr, state.gpr[rt])?;
                         let mut f = if ok { 0b0010 } else { 0b0000 };
                         if state.xer_so() {
                             f |= 0b0001;

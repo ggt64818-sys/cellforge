@@ -213,14 +213,15 @@ pub fn exec_op63(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             }
             // frsp
             12 => state.fpr[frt] = f64::from(b as f32),
-            // fctiwz
-            15 => {
-                let v: i32 = if b.is_nan() || b <= f64::from(i32::MIN) {
+            // fctiw / fctiwz
+            14 | 15 => {
+                let rounded = if xo10 == 14 { b.round_ties_even() } else { b.trunc() };
+                let v: i32 = if b.is_nan() || rounded <= f64::from(i32::MIN) {
                     i32::MIN
-                } else if b >= f64::from(i32::MAX) {
+                } else if rounded >= f64::from(i32::MAX) {
                     i32::MAX
                 } else {
-                    b.trunc() as i32
+                    rounded as i32
                 };
                 state.fpr[frt] = f64::from_bits(u64::from(v as u32));
             }
@@ -234,14 +235,15 @@ pub fn exec_op63(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             264 => state.fpr[frt] = b.abs(),
             // mffs
             583 => state.fpr[frt] = f64::from_bits(u64::from(state.fpscr)),
-            // fctidz
-            815 => {
-                let v: i64 = if b.is_nan() || b <= (i64::MIN as f64) {
+            // fctid / fctidz
+            814 | 815 => {
+                let rounded = if xo10 == 814 { b.round_ties_even() } else { b.trunc() };
+                let v: i64 = if b.is_nan() || rounded <= (i64::MIN as f64) {
                     i64::MIN
-                } else if b >= (i64::MAX as f64) {
+                } else if rounded >= (i64::MAX as f64) {
                     i64::MAX
                 } else {
-                    b.trunc() as i64
+                    rounded as i64
                 };
                 state.fpr[frt] = f64::from_bits(v as u64);
             }

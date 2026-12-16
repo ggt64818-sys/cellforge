@@ -386,6 +386,46 @@ impl MemoryBus {
         Ok(succeeded)
     }
 
+    pub fn reserve_line_u64(&self, thread_id: u32, addr: u32) -> Result<u64, MemoryError> {
+        if (addr & 7) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: 8 });
+        }
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, 8)?;
+        self.reservations.reserve(thread_id, addr);
+        fence(Ordering::SeqCst);
+        let src =
+            unsafe { slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), 8) };
+        let mut bytes = [0u8; 8];
+        for (dst_b, src_b) in bytes.iter_mut().zip(src.iter()) {
+            *dst_b = src_b.load(Ordering::Relaxed);
+        }
+        Ok(u64::from_be_bytes(bytes))
+    }
+
+    pub fn store_conditional_u64(
+        &self,
+        thread_id: u32,
+        addr: u32,
+        val: u64,
+    ) -> Result<bool, MemoryError> {
+        if (addr & 7) != 0 {
+            return Err(MemoryError::InvalidRange { addr, len: 8 });
+        }
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, 8)?;
+        let bytes = val.to_be_bytes();
+        let succeeded = self.reservations.try_commit(thread_id, addr, || {
+            let dst = unsafe {
+                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), 8)
+            };
+            for (dst_b, &src_b) in dst.iter().zip(bytes.iter()) {
+                dst_b.store(src_b, Ordering::Relaxed);
+            }
+        });
+        Ok(succeeded)
+    }
+
     /// Atomically reserves a 128-byte cache line and loads all 128 bytes (SPU MFC `GETLLAR`).
     pub fn reserve_line_128(
         &self,

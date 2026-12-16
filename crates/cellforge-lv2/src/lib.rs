@@ -136,22 +136,24 @@ impl Lv2Kernel {
 
     pub fn tick_timers(&mut self, step: u64) {
         self.current_step = step;
-        let to_wake: Vec<u64> = self
+        let to_wake: Vec<(u64, u32)> = self
             .threads
             .threads
             .iter()
             .filter_map(|(&tid, t)| match t.status {
-                ThreadStatus::Blocked(WaitReason::LwCondTimed { wake_step, .. })
+                ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step })
                     if step >= wake_step =>
                 {
-                    Some(tid)
+                    Some((tid, addr))
                 }
                 _ => None,
             })
             .collect();
-        for tid in to_wake {
-            if let Some(t) = self.threads.threads.get_mut(&tid) {
-                t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+        for (tid, addr) in to_wake {
+            if addr != 0xFFFF_FFFF {
+                if let Some(t) = self.threads.threads.get_mut(&tid) {
+                    t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+                }
             }
             self.threads.wake(tid);
         }
@@ -164,15 +166,17 @@ impl Lv2Kernel {
             .threads
             .iter()
             .filter_map(|(&tid, t)| match t.status {
-                ThreadStatus::Blocked(WaitReason::LwCondTimed { wake_step, .. }) => {
-                    Some((wake_step, tid))
+                ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step }) => {
+                    Some((wake_step, tid, addr))
                 }
                 _ => None,
             })
-            .min_by_key(|&(w, _)| w);
-        if let Some((_, tid)) = earliest {
-            if let Some(t) = self.threads.threads.get_mut(&tid) {
-                t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+            .min_by_key(|&(w, _, _)| w);
+        if let Some((_, tid, addr)) = earliest {
+            if addr != 0xFFFF_FFFF {
+                if let Some(t) = self.threads.threads.get_mut(&tid) {
+                    t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+                }
             }
             self.threads.wake(tid);
             true
