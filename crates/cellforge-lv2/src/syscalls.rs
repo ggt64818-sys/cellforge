@@ -1690,13 +1690,31 @@ fn dispatch_hle(
         }
         HleFunction::CellGcmDefaultCallback => {
             // CellGcmContextCallback(CellGcmContextData* ctx, uint32_t count)
-            drain_gcm_fifo(kernel, mem);
+            // Flush ALL commands written up to ctx->current BEFORE resetting ring buffer to begin!
+            // Without syncing put = ctx->current - io_base first, ~100 draw calls right before a
+            // FIFO wrap were silently discarded, causing periodic 10-draw flickering frames.
             if let Ok(ctx_addr) = u32::try_from(args[0]) {
                 if ctx_addr != 0 && mem.is_mapped(ctx_addr, 16) {
-                    if let Ok(begin) = mem.read_u32(ctx_addr) {
+                    if let (Ok(begin), Ok(current)) =
+                        (mem.read_u32(ctx_addr), mem.read_u32(ctx_addr + 8))
+                    {
+                        let io_base = kernel.gcm_io_address;
+                        if io_base != 0 && current >= io_base {
+                            let cur_off = current.wrapping_sub(io_base);
+                            if cur_off < kernel.gcm_io_size && mem.is_mapped(GCM_CTRL_ADDR, 12) {
+                                let _ = mem.write_u32(GCM_CTRL_ADDR, cur_off);
+                            }
+                        }
+                        drain_gcm_fifo(kernel, mem);
                         let _ = mem.write_u32(ctx_addr + 8, begin); // current = begin
+                    } else {
+                        drain_gcm_fifo(kernel, mem);
                     }
+                } else {
+                    drain_gcm_fifo(kernel, mem);
                 }
+            } else {
+                drain_gcm_fifo(kernel, mem);
             }
             if mem.is_mapped(GCM_CTRL_ADDR, 12) {
                 let _ = mem.write_u32(GCM_CTRL_ADDR, 0); // put = 0

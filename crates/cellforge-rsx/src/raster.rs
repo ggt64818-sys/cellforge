@@ -428,6 +428,8 @@ fn raster_triangle(
     let dw1_dx = v0.pos[1] - v2.pos[1];
     let dw2_dx = v1.pos[1] - v0.pos[1];
 
+    let uniform_white = v0.color == [1.0; 4] && v1.color == [1.0; 4] && v2.color == [1.0; 4];
+
     let vram_len = vram.len();
     let surf_off = rsx.surface_color_offset as usize;
     let pitch_usize = pitch as usize;
@@ -493,8 +495,12 @@ fn raster_triangle(
                 ]
             };
 
-            let vc_a = (v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2).clamp(0.0, 1.0);
-            let sa = (vc_a * f32::from(tc_u8[3]) + 0.5) as u8;
+            let sa = if uniform_white {
+                tc_u8[3]
+            } else {
+                let vc_a = (v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2).clamp(0.0, 1.0);
+                (vc_a * f32::from(tc_u8[3]) + 0.5) as u8
+            };
             if !passes_alpha_test(sa, &rsx.alpha_test) {
                 continue;
             }
@@ -508,12 +514,18 @@ fn raster_triangle(
                 continue;
             }
 
-            let vc_r = (v0.color[0] * p0 + v1.color[0] * p1 + v2.color[0] * p2).clamp(0.0, 1.0);
-            let vc_g = (v0.color[1] * p0 + v1.color[1] * p1 + v2.color[1] * p2).clamp(0.0, 1.0);
-            let vc_b = (v0.color[2] * p0 + v1.color[2] * p1 + v2.color[2] * p2).clamp(0.0, 1.0);
-            let mut sr = (vc_r * f32::from(tc_u8[0]) + 0.5) as u8;
-            let mut sg = (vc_g * f32::from(tc_u8[1]) + 0.5) as u8;
-            let mut sb = (vc_b * f32::from(tc_u8[2]) + 0.5) as u8;
+            let (mut sr, mut sg, mut sb) = if uniform_white {
+                (tc_u8[0], tc_u8[1], tc_u8[2])
+            } else {
+                let vc_r = (v0.color[0] * p0 + v1.color[0] * p1 + v2.color[0] * p2).clamp(0.0, 1.0);
+                let vc_g = (v0.color[1] * p0 + v1.color[1] * p1 + v2.color[1] * p2).clamp(0.0, 1.0);
+                let vc_b = (v0.color[2] * p0 + v1.color[2] * p1 + v2.color[2] * p2).clamp(0.0, 1.0);
+                (
+                    (vc_r * f32::from(tc_u8[0]) + 0.5) as u8,
+                    (vc_g * f32::from(tc_u8[1]) + 0.5) as u8,
+                    (vc_b * f32::from(tc_u8[2]) + 0.5) as u8,
+                )
+            };
             let mut out_a = sa;
 
             if is_lightmap_composite {
@@ -635,7 +647,7 @@ fn raster_triangle(
         }
     };
 
-    if (max_y - min_y) >= 64 && (max_x - min_x) >= 64 {
+    if (max_y - min_y) >= 48 && (max_x - min_x) >= 48 {
         (min_y..max_y).into_par_iter().for_each_init(
             || (TexBlockCache::default(), TexBlockCache::default()),
             |(c0, c1), py| raster_row(py, c0, c1),

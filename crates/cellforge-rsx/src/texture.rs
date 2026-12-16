@@ -181,11 +181,14 @@ fn wrap_uv(coord: f32, wrap: u8) -> f32 {
         3 | 4 | 5 => coord.clamp(0.0, 0.999_999),
         // 2 = MIRROR
         2 => {
-            let t = coord.rem_euclid(2.0);
+            let t = coord - (coord * 0.5).floor() * 2.0;
             if t > 1.0 { 2.0 - t } else { t }.clamp(0.0, 0.999_999)
         }
-        // 1 = WRAP (default)
-        _ => coord.rem_euclid(1.0),
+        // 1 = WRAP (default): fast fractional part without fmodf
+        _ => {
+            let f = coord - coord.floor();
+            if f >= 1.0 { 0.0 } else { f }
+        }
     }
 }
 
@@ -198,6 +201,8 @@ pub struct TexBlockCache {
     pub palette: [[u8; 3]; 4],
     pub color_bits: u32,
     pub alpha_bytes: [u8; 8],
+    pub dxt5_alpha_lut: [u8; 8],
+    pub dxt5_alpha_bits: u64,
 }
 
 impl Default for TexBlockCache {
@@ -209,11 +214,36 @@ impl Default for TexBlockCache {
             palette: [[0; 3]; 4],
             color_bits: 0,
             alpha_bytes: [0; 8],
+            dxt5_alpha_lut: [255; 8],
+            dxt5_alpha_bits: 0,
         }
     }
 }
 
 impl TexBlockCache {
+    #[inline]
+    fn load_dxt5_alpha(&mut self) {
+        let a0 = u16::from(self.alpha_bytes[0]);
+        let a1 = u16::from(self.alpha_bytes[1]);
+        self.dxt5_alpha_lut[0] = a0 as u8;
+        self.dxt5_alpha_lut[1] = a1 as u8;
+        if a0 > a1 {
+            for c in 2..8u16 {
+                self.dxt5_alpha_lut[c as usize] = (((8 - c) * a0 + (c - 1) * a1) / 7) as u8;
+            }
+        } else {
+            for c in 2..6u16 {
+                self.dxt5_alpha_lut[c as usize] = (((6 - c) * a0 + (c - 1) * a1) / 5) as u8;
+            }
+            self.dxt5_alpha_lut[6] = 0;
+            self.dxt5_alpha_lut[7] = 255;
+        }
+        let mut bits: u64 = 0;
+        for i in 0..6 {
+            bits |= u64::from(self.alpha_bytes[2 + i]) << (i * 8);
+        }
+        self.dxt5_alpha_bits = bits;
+    }
     #[inline]
     fn load_color_block(&mut self, blk: &[u8; 8], is_dxt1: bool) {
         let c0_raw = u16::from_le_bytes([blk[0], blk[1]]);
@@ -324,6 +354,9 @@ pub fn sample_texture_vram_u8(
                 for i in 0..8 {
                     cache.alpha_bytes[i] = vram[off + i].load(Ordering::Relaxed);
                 }
+                if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT45 {
+                    cache.load_dxt5_alpha();
+                }
                 let mut blk8 = [0u8; 8];
                 for i in 0..8 {
                     blk8[i] = vram[off + 8 + i].load(Ordering::Relaxed);
@@ -339,21 +372,8 @@ pub fn sample_texture_vram_u8(
                 let nibble = if (idx & 1) == 0 { byte & 0xF } else { byte >> 4 };
                 (nibble << 4) | nibble
             } else {
-                let a0 = u16::from(cache.alpha_bytes[0]);
-                let a1 = u16::from(cache.alpha_bytes[1]);
-                let mut a_bits: u64 = 0;
-                for i in 0..6 {
-                    a_bits |= u64::from(cache.alpha_bytes[2 + i]) << (i * 8);
-                }
-                let a_code = ((a_bits >> (idx * 3)) & 0x7) as u16;
-                match (a0 > a1, a_code) {
-                    (_, 0) => a0 as u8,
-                    (_, 1) => a1 as u8,
-                    (true, c) => (((8 - c) * a0 + (c - 1) * a1) / 7) as u8,
-                    (false, 6) => 0,
-                    (false, 7) => 255,
-                    (false, c) => (((6 - c) * a0 + (c - 1) * a1) / 5) as u8,
-                }
+                let a_code = ((cache.dxt5_alpha_bits >> (idx * 3)) & 0x7) as usize;
+                cache.dxt5_alpha_lut[a_code]
             };
             let mut rgba = cache.sample_color(lx, ly);
             rgba[3] = alpha;

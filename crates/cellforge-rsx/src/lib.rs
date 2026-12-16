@@ -140,6 +140,9 @@ pub struct RsxEngine {
     pub method_counts: HashMap<u32, u64>,
     pub last_frame_methods: HashMap<u32, u64>,
     pub unhandled_methods: HashMap<u32, u64>,
+    pub last_flip_time: Option<std::time::Instant>,
+    pub last_flip_draws: u64,
+    pub last_flip_fps: f32,
 }
 
 impl Default for RsxEngine {
@@ -227,6 +230,9 @@ impl RsxEngine {
             method_counts: HashMap::new(),
             last_frame_methods: HashMap::new(),
             unhandled_methods: HashMap::new(),
+            last_flip_time: None,
+            last_flip_draws: 0,
+            last_flip_fps: 0.0,
         }
     }
 
@@ -282,24 +288,76 @@ impl RsxEngine {
         }
 
         let mut rgba = vec![0u8; (buf.width as usize) * (buf.height as usize) * 4];
-        let mut row_buf = vec![0u8; (buf.width as usize) * 4];
-        for y in 0..buf.height {
-            let row_addr = start_u32 + y * buf.pitch;
-            mem.read_bytes(row_addr, &mut row_buf)?;
-            let dst_row = &mut rgba[(y as usize) * (buf.width as usize) * 4
-                ..((y + 1) as usize) * (buf.width as usize) * 4];
-            // PS3 GCM ARGB8 (Big-Endian bytes: [A, R, G, B]) -> Vulkan RGBA8 ([R, G, B, A])
-            for (src_px, dst_px) in row_buf.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                dst_px[0] = src_px[1]; // R
-                dst_px[1] = src_px[2]; // G
-                dst_px[2] = src_px[3]; // B
-                dst_px[3] = 0xFF;      // Opaque display scanout
-            }
-        }
+        let w_usize = buf.width as usize;
+        let pitch_usize = buf.pitch as usize;
+        mem.with_mapped_atomic(start_u32, total_bytes as u32, |src| {
+            use rayon::prelude::*;
+            use std::sync::atomic::Ordering;
+            rgba.par_chunks_exact_mut(w_usize * 4)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let row_off = y * pitch_usize;
+                    for x in 0..w_usize {
+                        let s = row_off + (x << 2);
+                        let d = x << 2;
+                        dst_row[d] = src[s + 1].load(Ordering::Relaxed); // R
+                        dst_row[d + 1] = src[s + 2].load(Ordering::Relaxed); // G
+                        dst_row[d + 2] = src[s + 3].load(Ordering::Relaxed); // B
+                        dst_row[d + 3] = 0xFF; // Opaque display scanout
+                    }
+                });
+        })?;
+
+        let now = std::time::Instant::now();
+        let dt_ms = self
+            .last_flip_time
+            .map(|t| now.duration_since(t).as_secs_f32() * 1000.0)
+            .unwrap_or(16.67);
+        self.last_flip_time = Some(now);
+        let inst_fps = if dt_ms > 0.01 { 1000.0 / dt_ms } else { 0.0 };
+        self.last_flip_fps = if self.last_flip_fps == 0.0 {
+            inst_fps
+        } else {
+            self.last_flip_fps * 0.7 + inst_fps * 0.3
+        };
+        let frame_draws = self.stats.draw_calls.saturating_sub(self.last_flip_draws);
+        self.last_flip_draws = self.stats.draw_calls;
 
         self.stats.flip_count += 1;
         self.flip_status = 0;
         self.last_frame_methods = std::mem::take(&mut self.method_counts);
+        static CAPTURE_CFG: std::sync::OnceLock<Option<(String, u64, u64)>> =
+            std::sync::OnceLock::new();
+        if let Some((dir, start, count)) = CAPTURE_CFG.get_or_init(|| {
+            let val = std::env::var("CELLFORGE_CAPTURE").ok()?;
+            let mut parts = val.rsplitn(3, ':');
+            let count = parts.next()?.parse::<u64>().ok()?;
+            let start = parts.next()?.parse::<u64>().ok()?;
+            let dir = parts.next()?.to_owned();
+            let _ = std::fs::create_dir_all(&dir);
+            Some((dir, start, count))
+        }) {
+            let f = self.stats.flip_count;
+            if f >= *start && f < start.saturating_add(*count) {
+                let mut stamped = rgba.clone();
+                let label = format!(
+                    "F{} {:.1}FPS D{} B{}",
+                    f, self.last_flip_fps, frame_draws, buffer_id
+                );
+                draw_osd_banner(&mut stamped, buf.width as usize, buf.height as usize, &label);
+                let mut out = format!("P6\n{} {}\n255\n", buf.width, buf.height).into_bytes();
+                out.reserve((buf.width as usize) * (buf.height as usize) * 3);
+                for px in stamped.chunks_exact(4) {
+                    out.extend_from_slice(&px[0..3]);
+                }
+                let path = format!("{dir}/frame_{f:05}.ppm");
+                let _ = std::fs::write(&path, out);
+                eprintln!(
+                    "[CAP flip={} fps={:.1} inst_fps={:.1} dt_ms={:.1} draws={} buf={} off=0x{:X}]",
+                    f, self.last_flip_fps, inst_fps, dt_ms, frame_draws, buffer_id, buf.offset
+                );
+            }
+        }
         static SAVE_PPM: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
         if let Some((target_flip, path)) = SAVE_PPM.get_or_init(|| {
             let val = std::env::var("CELLFORGE_SAVE_PPM").ok()?;
@@ -334,6 +392,64 @@ impl RsxEngine {
 
     pub fn take_latest_frame(&mut self) -> Option<PresentedFrame> {
         self.latest_frame.take()
+    }
+}
+
+/// Draws a tiny 3x5 pixel bitmap OSD label (scaled 3x) in the top-left corner of an RGBA buffer.
+fn draw_osd_banner(rgba: &mut [u8], w: usize, h: usize, text: &str) {
+    let scale = 3usize;
+    let pad = 6usize;
+    let bw = (text.len() * 4 * scale + pad * 2).min(w);
+    let bh = (5 * scale + pad * 2).min(h);
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = (y * w + x) * 4;
+            rgba[i] = rgba[i] / 4;
+            rgba[i + 1] = rgba[i + 1] / 4;
+            rgba[i + 2] = rgba[i + 2] / 4;
+            rgba[i + 3] = 255;
+        }
+    }
+    for (ci, ch) in text.bytes().enumerate() {
+        let glyph: [u8; 5] = match ch {
+            b'0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+            b'1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+            b'2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+            b'3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+            b'4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+            b'5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+            b'6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+            b'7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+            b'8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+            b'9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+            b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+            b'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
+            b'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
+            b'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+            b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+            b'.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+            _ => [0, 0, 0, 0, 0],
+        };
+        let ox = pad + ci * 4 * scale;
+        for (gy, &row) in glyph.iter().enumerate() {
+            for gx in 0..3 {
+                if ((row >> (2 - gx)) & 1) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = ox + gx * scale + sx;
+                            let py = pad + gy * scale + sy;
+                            if px < w && py < h {
+                                let i = (py * w + px) * 4;
+                                rgba[i] = 255;
+                                rgba[i + 1] = 240;
+                                rgba[i + 2] = 60;
+                                rgba[i + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
