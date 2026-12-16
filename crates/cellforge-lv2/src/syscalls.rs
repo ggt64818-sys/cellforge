@@ -1442,6 +1442,21 @@ fn dispatch_hle(
         }
         HleFunction::CellGcmSetFlipCommand => {
             // _cellGcmSetFlipCommand(CellGcmContextData* ctx, uint8_t id)
+            // Sync ctrl->put with ctx->current before draining so commands written after a
+            // mid-frame FIFO wrap (CellGcmDefaultCallback) are never split across two flips.
+            if let Ok(ctx_addr) = u32::try_from(args[0]) {
+                if ctx_addr != 0 && mem.is_mapped(ctx_addr, 12) {
+                    if let Ok(current) = mem.read_u32(ctx_addr + 8) {
+                        let io_base = kernel.gcm_io_address;
+                        if io_base != 0 && current >= io_base {
+                            let cur_off = current.wrapping_sub(io_base);
+                            if cur_off < kernel.gcm_io_size && mem.is_mapped(GCM_CTRL_ADDR, 12) {
+                                let _ = mem.write_u32(GCM_CTRL_ADDR, cur_off);
+                            }
+                        }
+                    }
+                }
+            }
             drain_gcm_fifo(kernel, mem);
             let buf_id = u32::from(args[1] as u8);
             let _ = kernel.rsx.flip(mem, buf_id);
