@@ -70,6 +70,10 @@ pub enum HleFunction {
     SysLwcondCreate = 58,
     SysLwcondSignal = 59,
     SysLwcondSignalAll = 60,
+    CellGameGetParamString = 61,
+    CellGameGetParamInt = 62,
+    SysProcessIsStack = 63,
+    CellSpursLFQueuePushBody = 64,
 }
 
 impl HleFunction {
@@ -139,6 +143,10 @@ impl HleFunction {
             58 => Some(Self::SysLwcondCreate),
             59 => Some(Self::SysLwcondSignal),
             60 => Some(Self::SysLwcondSignalAll),
+            61 => Some(Self::CellGameGetParamString),
+            62 => Some(Self::CellGameGetParamInt),
+            63 => Some(Self::SysProcessIsStack),
+            64 => Some(Self::CellSpursLFQueuePushBody),
             _ => None,
         }
     }
@@ -240,6 +248,10 @@ impl HleRegistry {
             ("sysPrxForUser", 0xDA0E_B71A, HleFunction::SysLwcondCreate),
             ("sysPrxForUser", 0xEF87_A695, HleFunction::SysLwcondSignal),
             ("sysPrxForUser", 0xE9A1_BD84, HleFunction::SysLwcondSignalAll),
+            ("cellGame", 0x3A5D_726A, HleFunction::CellGameGetParamString),
+            ("cellGame", 0xB7A4_5CAF, HleFunction::CellGameGetParamInt),
+            ("sysPrxForUser", 0x4F71_72C9, HleFunction::SysProcessIsStack),
+            ("cellSpurs", 0x8A85_674D, HleFunction::CellSpursLFQueuePushBody),
             // Real PS3 Sony PRX export name for cellFs* is "sys_fs"
             ("sys_fs", 0x718B_F5F8, HleFunction::CellFsOpen),
             ("sys_fs", 0x4D5F_F8E2, HleFunction::CellFsRead),

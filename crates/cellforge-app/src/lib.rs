@@ -178,8 +178,8 @@ impl EmulatorSession {
         for tid in tids {
             let t = &self.kernel.threads.threads[&tid];
             out.push_str(&format!(
-                "  tid={tid} status={:?} PC=0x{:08X} LR=0x{:08X}\n",
-                t.status, t.state.pc, t.state.lr
+                "  tid={tid} status={:?} PC=0x{:08X} LR=0x{:08X} r3=0x{:X} r4=0x{:X} r5=0x{:X}\n",
+                t.status, t.state.pc, t.state.lr, t.state.gpr[3], t.state.gpr[4], t.state.gpr[5]
             ));
         }
         if !self.kernel.opened_files.is_empty() {

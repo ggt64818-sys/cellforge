@@ -10,3 +10,4 @@ cellforge-spu = { path = "../cellforge-spu" }
 cellforge-input = { path = "../cellforge-input" }
 cellforge-audio = { path = "../cellforge-audio" }
 cellforge-rsx = { path = "../cellforge-rsx" }
+flate2 = "1"

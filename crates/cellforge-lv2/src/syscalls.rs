@@ -1379,6 +1379,78 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
+        HleFunction::CellGameGetParamString => {
+            // (id, char* buf, u32 bufsize)
+            let s: &[u8] = match args[0] as u32 {
+                100 => b"BLES01863\0",      // CELL_GAME_PARAMID_TITLE_ID
+                101 => b"Rayman Legends\0", // CELL_GAME_PARAMID_TITLE
+                106 => b"01.00\0",          // CELL_GAME_PARAMID_APP_VER
+                _ => b"\0",
+            };
+            let max_len = (args[2] as usize).min(s.len());
+            if let Ok(dst) = u32::try_from(args[1]) {
+                if dst != 0 && max_len > 0 && mem.is_mapped(dst, max_len as u32) {
+                    let _ = mem.write_bytes(dst, &s[..max_len]);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGameGetParamInt => {
+            if let Ok(dst) = u32::try_from(args[1]) {
+                if dst != 0 && mem.is_mapped(dst, 4) {
+                    let _ = mem.write_u32(dst, 0);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysProcessIsStack => {
+            let addr = args[0] as u32;
+            let is_stack = u64::from(addr >= 0xD000_0000);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = is_stack;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursLFQueuePushBody => {
+            // Sony EdgeZlibInflateQElement (32 bytes BE):
+            // [0] compressed_ea, [1] output_ea, [2] compressed_size, [3] output_size
+            let buf = args[1] as u32;
+            if buf != 0 && mem.is_mapped(buf, 32) {
+                let src_ea = mem.read_u32(buf).unwrap_or(0);
+                let dst_ea = mem.read_u32(buf + 4).unwrap_or(0);
+                let src_len = mem.read_u32(buf + 8).unwrap_or(0);
+                let dst_len = mem.read_u32(buf + 12).unwrap_or(0);
+                if src_ea != 0
+                    && dst_ea != 0
+                    && src_len > 0
+                    && dst_len > 0
+                    && dst_len <= 64 * 1024 * 1024
+                    && mem.is_mapped(src_ea, src_len)
+                    && mem.is_mapped(dst_ea, dst_len)
+                {
+                    let mut compressed = vec![0u8; src_len as usize];
+                    if mem.read_bytes(src_ea, &mut compressed).is_ok() {
+                        use std::io::Read;
+                        let mut out = Vec::with_capacity(dst_len as usize);
+                        let ok = flate2::read::DeflateDecoder::new(&compressed[..])
+                            .read_to_end(&mut out)
+                            .is_ok()
+                            && !out.is_empty();
+                        if !ok {
+                            out.clear();
+                            let _ = flate2::read::ZlibDecoder::new(&compressed[..])
+                                .read_to_end(&mut out);
+                        }
+                        if !out.is_empty() {
+                            let write_len = out.len().min(dst_len as usize);
+                            let _ = mem.write_bytes(dst_ea, &out[..write_len]);
+                        }
+                    }
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         HleFunction::CellFsFstat => {
             let ret = match kernel.vfs.fstat(args[0] as u32) {
                 Ok((mode, size)) => write_cell_fs_stat(mem, args[1], mode, size),
