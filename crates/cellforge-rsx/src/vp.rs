@@ -92,7 +92,7 @@ pub fn execute_vp(
     outputs[0] = inputs[0];
     outputs[1] = inputs[3];
     outputs[7] = inputs[8];
-    let mut addr_reg = [0i32; 4];
+    let mut addr_reg = [[0i32; 4]; 2];
 
     let mut pc = start_pc % VP_MAX_INSNS;
     for _ in 0..256 {
@@ -100,13 +100,22 @@ pub fn execute_vp(
 
         let vec_op = (d1 >> 22) & 0x1F;
         let sca_op = (d1 >> 27) & 0x1F;
-        let input_src = ((d1 >> 8) & 0xF) as usize;
+        let base_input = ((d1 >> 8) & 0xF) as usize;
         let base_const = ((d1 >> 12) & 0x3FF) as usize;
 
-        let index_const = (d3 & 2) != 0;
-        let addr_swz = ((d0 >> 22) & 3) as usize;
+        let addr_sel = ((d0 >> 24) & 1) as usize;
+        let index_const = ((d0 >> 25) & 1) != 0;
+        let addr_swz = ((d0 >> 26) & 3) as usize;
+        let index_input = (d3 & 2) != 0;
+        let addr_val = addr_reg[addr_sel][addr_swz];
+
+        let input_src = if index_input {
+            (base_input as i32).wrapping_add(addr_val).clamp(0, 15) as usize
+        } else {
+            base_input
+        };
         let const_src = if index_const {
-            (base_const as i32).wrapping_add(addr_reg[addr_swz]).max(0) as usize
+            (base_const as i32).wrapping_add(addr_val).max(0) as usize
         } else {
             base_const
         };
@@ -183,9 +192,20 @@ pub fn execute_vp(
                 if s0[3] >= s1[3] { 1.0 } else { 0.0 },
             ]), // SGE
             13 => {
-                // ARL
-                for i in 0..4 {
-                    addr_reg[i] = s0[i].floor() as i32;
+                // ARL: write floor(s0) into address register `a0`/`a1` under `vec_mask`
+                let mask = (d3 >> 13) & 0xF;
+                let a_idx = addr_sel;
+                if (mask & 8) != 0 {
+                    addr_reg[a_idx][0] = s0[0].floor() as i32;
+                }
+                if (mask & 4) != 0 {
+                    addr_reg[a_idx][1] = s0[1].floor() as i32;
+                }
+                if (mask & 2) != 0 {
+                    addr_reg[a_idx][2] = s0[2].floor() as i32;
+                }
+                if (mask & 1) != 0 {
+                    addr_reg[a_idx][3] = s0[3].floor() as i32;
                 }
                 None
             }
