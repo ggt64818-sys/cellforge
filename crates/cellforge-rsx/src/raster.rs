@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cellforge_memory::MemoryBus;
+use rayon::prelude::*;
 
 use crate::texture::TexBlockCache;
 use crate::{RsxEngine, RSX_VRAM_BASE, RSX_VRAM_INITIAL_SIZE};
@@ -293,13 +294,16 @@ fn raster_triangle(
     if (rsx.color_mask & 0x0101_0101) == 0 {
         return;
     }
-    // Reject NaN/Inf vertex coordinates immediately
+    // Reject NaN/Inf or behind-camera (w <= 0 -> inv_w <= 0) vertices immediately
     if !v0.pos[0].is_finite()
         || !v0.pos[1].is_finite()
         || !v1.pos[0].is_finite()
         || !v1.pos[1].is_finite()
         || !v2.pos[0].is_finite()
         || !v2.pos[1].is_finite()
+        || v0.pos[3] <= 0.0
+        || v1.pos[3] <= 0.0
+        || v2.pos[3] <= 0.0
     {
         return;
     }
@@ -429,7 +433,7 @@ fn raster_triangle(
     let pitch_usize = pitch as usize;
     let start_fx = (min_x as f32) + 0.5;
 
-    for py in min_y..max_y {
+    let raster_row = |py: i32, c0: &mut TexBlockCache, c1: &mut TexBlockCache| {
         let fy = (py as f32) + 0.5;
         let mut w0 = edge(v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1], start_fx, fy);
         let mut w1 = edge(v2.pos[0], v2.pos[1], v0.pos[0], v0.pos[1], start_fx, fy);
@@ -478,7 +482,7 @@ fn raster_triangle(
             let v = v0.uv[1] * p0 + v1.uv[1] * p1 + v2.uv[1] * p2;
 
             let tc_u8 = if tex0_in_vram {
-                crate::texture::sample_texture_vram_u8(tex0, vram, u, v, cache0)
+                crate::texture::sample_texture_vram_u8(tex0, vram, u, v, c0)
             } else {
                 let tc = crate::texture::sample_texture(tex0, rsx.io_base, mem, u, v);
                 [
@@ -515,7 +519,7 @@ fn raster_triangle(
             if is_lightmap_composite {
                 let scene = if use_tex1_scene {
                     if tex1_in_vram {
-                        crate::texture::sample_texture_vram_u8(tex1, vram, u, v, cache1)
+                        crate::texture::sample_texture_vram_u8(tex1, vram, u, v, c1)
                     } else {
                         let s = crate::texture::sample_texture(tex1, rsx.io_base, mem, u, v);
                         [
@@ -628,6 +632,17 @@ fn raster_triangle(
                     vram[vram_off + 3].store(sb, Ordering::Relaxed);
                 }
             }
+        }
+    };
+
+    if (max_y - min_y) >= 64 && (max_x - min_x) >= 64 {
+        (min_y..max_y).into_par_iter().for_each_init(
+            || (TexBlockCache::default(), TexBlockCache::default()),
+            |(c0, c1), py| raster_row(py, c0, c1),
+        );
+    } else {
+        for py in min_y..max_y {
+            raster_row(py, cache0, cache1);
         }
     }
 }

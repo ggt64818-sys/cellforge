@@ -189,19 +189,71 @@ fn wrap_uv(coord: f32, wrap: u8) -> f32 {
     }
 }
 
-/// Single-block 16-byte cache for DXT1/DXT3/DXT5 scanline sampling.
+/// Single-block decoded DXT palette cache for fast scanline sampling.
 #[derive(Clone, Copy)]
 pub struct TexBlockCache {
     pub last_off: u32,
-    pub blk: [u8; 16],
+    pub is_dxt1: bool,
+    pub dxt1_transparent: bool,
+    pub palette: [[u8; 3]; 4],
+    pub color_bits: u32,
+    pub alpha_bytes: [u8; 8],
 }
 
 impl Default for TexBlockCache {
     fn default() -> Self {
         Self {
             last_off: u32::MAX,
-            blk: [0u8; 16],
+            is_dxt1: false,
+            dxt1_transparent: false,
+            palette: [[0; 3]; 4],
+            color_bits: 0,
+            alpha_bytes: [0; 8],
         }
+    }
+}
+
+impl TexBlockCache {
+    #[inline]
+    fn load_color_block(&mut self, blk: &[u8; 8], is_dxt1: bool) {
+        let c0_raw = u16::from_le_bytes([blk[0], blk[1]]);
+        let c1_raw = u16::from_le_bytes([blk[2], blk[3]]);
+        let c0 = rgb565_to_rgb8(c0_raw);
+        let c1 = rgb565_to_rgb8(c1_raw);
+        self.is_dxt1 = is_dxt1;
+        self.dxt1_transparent = is_dxt1 && c0_raw <= c1_raw;
+        self.palette[0] = c0;
+        self.palette[1] = c1;
+        if self.dxt1_transparent {
+            self.palette[2] = [
+                ((u16::from(c0[0]) + u16::from(c1[0])) >> 1) as u8,
+                ((u16::from(c0[1]) + u16::from(c1[1])) >> 1) as u8,
+                ((u16::from(c0[2]) + u16::from(c1[2])) >> 1) as u8,
+            ];
+            self.palette[3] = [0, 0, 0];
+        } else {
+            self.palette[2] = [
+                ((2 * u16::from(c0[0]) + u16::from(c1[0])) / 3) as u8,
+                ((2 * u16::from(c0[1]) + u16::from(c1[1])) / 3) as u8,
+                ((2 * u16::from(c0[2]) + u16::from(c1[2])) / 3) as u8,
+            ];
+            self.palette[3] = [
+                ((u16::from(c0[0]) + 2 * u16::from(c1[0])) / 3) as u8,
+                ((u16::from(c0[1]) + 2 * u16::from(c1[1])) / 3) as u8,
+                ((u16::from(c0[2]) + 2 * u16::from(c1[2])) / 3) as u8,
+            ];
+        }
+        self.color_bits = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+    }
+
+    #[inline]
+    fn sample_color(&self, lx: usize, ly: usize) -> [u8; 4] {
+        let code = ((self.color_bits >> ((ly * 4 + lx) * 2)) & 0x3) as usize;
+        if self.dxt1_transparent && code == 3 {
+            return [0, 0, 0, 0];
+        }
+        let rgb = self.palette[code];
+        [rgb[0], rgb[1], rgb[2], 255]
     }
 }
 
@@ -244,13 +296,14 @@ pub fn sample_texture_vram_u8(
                 return [255, 255, 255, 255];
             }
             if cache.last_off != off as u32 {
+                let mut blk8 = [0u8; 8];
                 for i in 0..8 {
-                    cache.blk[i] = vram[off + i].load(Ordering::Relaxed);
+                    blk8[i] = vram[off + i].load(Ordering::Relaxed);
                 }
+                cache.load_color_block(&blk8, true);
                 cache.last_off = off as u32;
             }
-            let blk8: &[u8; 8] = cache.blk[0..8].try_into().unwrap();
-            decode_dxt1_texel(blk8, (tx & 3) as usize, (ty & 3) as usize)
+            cache.sample_color((tx & 3) as usize, (ty & 3) as usize)
         }
         CELL_GCM_TEXTURE_COMPRESSED_DXT23 | CELL_GCM_TEXTURE_COMPRESSED_DXT45 => {
             let bx = tx >> 2;
@@ -268,16 +321,43 @@ pub fn sample_texture_vram_u8(
                 return [255, 255, 255, 255];
             }
             if cache.last_off != off as u32 {
-                for i in 0..16 {
-                    cache.blk[i] = vram[off + i].load(Ordering::Relaxed);
+                for i in 0..8 {
+                    cache.alpha_bytes[i] = vram[off + i].load(Ordering::Relaxed);
                 }
+                let mut blk8 = [0u8; 8];
+                for i in 0..8 {
+                    blk8[i] = vram[off + 8 + i].load(Ordering::Relaxed);
+                }
+                cache.load_color_block(&blk8, false);
                 cache.last_off = off as u32;
             }
-            if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT23 {
-                decode_dxt3_texel(&cache.blk, (tx & 3) as usize, (ty & 3) as usize)
+            let lx = (tx & 3) as usize;
+            let ly = (ty & 3) as usize;
+            let idx = ly * 4 + lx;
+            let alpha = if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT23 {
+                let byte = cache.alpha_bytes[idx >> 1];
+                let nibble = if (idx & 1) == 0 { byte & 0xF } else { byte >> 4 };
+                (nibble << 4) | nibble
             } else {
-                decode_dxt5_texel(&cache.blk, (tx & 3) as usize, (ty & 3) as usize)
-            }
+                let a0 = u16::from(cache.alpha_bytes[0]);
+                let a1 = u16::from(cache.alpha_bytes[1]);
+                let mut a_bits: u64 = 0;
+                for i in 0..6 {
+                    a_bits |= u64::from(cache.alpha_bytes[2 + i]) << (i * 8);
+                }
+                let a_code = ((a_bits >> (idx * 3)) & 0x7) as u16;
+                match (a0 > a1, a_code) {
+                    (_, 0) => a0 as u8,
+                    (_, 1) => a1 as u8,
+                    (true, c) => (((8 - c) * a0 + (c - 1) * a1) / 7) as u8,
+                    (false, 6) => 0,
+                    (false, 7) => 255,
+                    (false, c) => (((6 - c) * a0 + (c - 1) * a1) / 5) as u8,
+                }
+            };
+            let mut rgba = cache.sample_color(lx, ly);
+            rgba[3] = alpha;
+            rgba
         }
         CELL_GCM_TEXTURE_B8 => {
             let off = if is_linear {
