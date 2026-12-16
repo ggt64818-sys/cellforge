@@ -156,7 +156,7 @@ impl ApplicationHandler for AppWindow {
 
                 // Advance PS3 emulation
                 if !self.paused {
-                    if let Some(frame) = self.session.step_until_flip_or_budget(400_000) {
+                    if let Some(frame) = self.session.step_until_flip_or_budget(1_200_000) {
                         self.latest_frame = Some(frame);
                     }
                 } else if self.step_once {
@@ -212,6 +212,12 @@ impl ApplicationHandler for AppWindow {
                             ui.label(format!(
                                 "PPU Steps: {steps} | RSX Flips: {}",
                                 rsx_stats.flip_count
+                            ));
+                            ui.label(format!(
+                                "RSX FIFO: {} cmds | Draws: {} ({} verts)",
+                                rsx_stats.fifo_commands,
+                                rsx_stats.draw_calls,
+                                rsx_stats.drawn_vertices
                             ));
                             ui.label(format!(
                                 "Pad0: d1=0x{:04X} d2=0x{:04X}",

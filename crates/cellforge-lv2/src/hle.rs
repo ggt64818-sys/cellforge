@@ -75,6 +75,7 @@ pub enum HleFunction {
     SysProcessIsStack = 63,
     CellSpursLFQueuePushBody = 64,
     CellGcmDefaultCallback = 65,
+    CellSailGetFrameEos = 66,
 }
 
 impl HleFunction {
@@ -149,6 +150,7 @@ impl HleFunction {
             63 => Some(Self::SysProcessIsStack),
             64 => Some(Self::CellSpursLFQueuePushBody),
             65 => Some(Self::CellGcmDefaultCallback),
+            66 => Some(Self::CellSailGetFrameEos),
             _ => None,
         }
     }
@@ -255,6 +257,8 @@ impl HleRegistry {
             ("sysPrxForUser", 0x4F71_72C9, HleFunction::SysProcessIsStack),
             ("cellSpurs", 0x8A85_674D, HleFunction::CellSpursLFQueuePushBody),
             ("cellGcmSys", 0xFFFF_0001, HleFunction::CellGcmDefaultCallback),
+            ("cellSail", 0x0247_C69E, HleFunction::CellSailGetFrameEos),
+            ("cellSail", 0x7EB8_D6B5, HleFunction::CellSailGetFrameEos),
             // Real PS3 Sony PRX export name for cellFs* is "sys_fs"
             ("sys_fs", 0x718B_F5F8, HleFunction::CellFsOpen),
             ("sys_fs", 0x4D5F_F8E2, HleFunction::CellFsRead),

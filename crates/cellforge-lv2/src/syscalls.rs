@@ -1621,6 +1621,11 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
+        HleFunction::CellSailGetFrameEos => {
+            // Return CELL_SAIL_ERROR_INVALID_STATE (0x80610703) so intro video cleanly ends and game enters Title Screen
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 0x8061_0703;
+            SyscallOutcome::Continue
+        }
         HleFunction::CellFsFstat => {
             let ret = match kernel.vfs.fstat(args[0] as u32) {
                 Ok((mode, size)) => write_cell_fs_stat(mem, args[1], mode, size),
