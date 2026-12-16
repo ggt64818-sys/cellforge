@@ -861,16 +861,11 @@ fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u
         return;
     }
     let n = count.min(4096);
-    let mut verts = Vec::with_capacity(n as usize);
+    rsx.immediate_verts.reserve(n as usize);
     for i in 0..n {
         if let Some(v) = fetch_vertex(rsx, mem, first.wrapping_add(i)) {
-            verts.push(v);
+            rsx.immediate_verts.push(v);
         }
-    }
-    if !verts.is_empty() {
-        rsx.stats.draw_calls += 1;
-        rsx.stats.drawn_vertices += verts.len() as u64;
-        crate::raster::draw_primitives(rsx, mem, mode, &verts);
     }
 }
 
@@ -887,7 +882,7 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
         RSX_VRAM_BASE
     };
     let n = count.min(4096);
-    let mut verts = Vec::with_capacity(n as usize);
+    rsx.immediate_verts.reserve(n as usize);
     for i in 0..n {
         let idx_i = first.wrapping_add(i);
         let v_idx = if rsx.index_array_type == 1 {
@@ -916,12 +911,7 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
             }
         };
         if let Some(v) = fetch_vertex(rsx, mem, v_idx.wrapping_add(rsx.vertex_base_index)) {
-            verts.push(v);
+            rsx.immediate_verts.push(v);
         }
-    }
-    if !verts.is_empty() {
-        rsx.stats.draw_calls += 1;
-        rsx.stats.drawn_vertices += verts.len() as u64;
-        crate::raster::draw_primitives(rsx, mem, mode, &verts);
     }
 }

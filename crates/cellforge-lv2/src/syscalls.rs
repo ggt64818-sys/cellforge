@@ -1644,8 +1644,8 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellSpursLFQueuePushBody => {
-            // Sony EdgeZlibInflateQElement (32 bytes BE):
-            // [0] compressed_ea, [1] output_ea, [2] compressed_size, [3] output_size
+            // Sony EdgeZlibInflateQElement / SPU VRAM DMA copy element (32 bytes BE):
+            // [0] src_ea, [1] dst_ea, [2] src_len, [3] dst_len
             let buf = args[1] as u32;
             if buf != 0 && mem.is_mapped(buf, 32) {
                 let src_ea = mem.read_u32(buf).unwrap_or(0);
@@ -1660,22 +1660,27 @@ fn dispatch_hle(
                     && mem.is_mapped(src_ea, src_len)
                     && mem.is_mapped(dst_ea, dst_len)
                 {
-                    let mut compressed = vec![0u8; src_len as usize];
-                    if mem.read_bytes(src_ea, &mut compressed).is_ok() {
-                        use std::io::Read;
-                        let mut out = Vec::with_capacity(dst_len as usize);
-                        let ok = flate2::read::DeflateDecoder::new(&compressed[..])
-                            .read_to_end(&mut out)
-                            .is_ok()
-                            && !out.is_empty();
-                        if !ok {
-                            out.clear();
-                            let _ = flate2::read::ZlibDecoder::new(&compressed[..])
+                    let mut src_data = vec![0u8; src_len as usize];
+                    if mem.read_bytes(src_ea, &mut src_data).is_ok() {
+                        // Direct raw DMA copy (e.g. UbiArt SPU 64KB chunk upload to RSX VRAM 0xC000_0000+)
+                        if src_len == dst_len && dst_ea >= 0xC000_0000 {
+                            let _ = mem.write_bytes(dst_ea, &src_data);
+                        } else {
+                            use std::io::Read;
+                            let mut out = Vec::with_capacity(dst_len as usize);
+                            let _ = flate2::read::DeflateDecoder::new(&src_data[..])
                                 .read_to_end(&mut out);
-                        }
-                        if !out.is_empty() {
-                            let write_len = out.len().min(dst_len as usize);
-                            let _ = mem.write_bytes(dst_ea, &out[..write_len]);
+                            if out.is_empty() {
+                                let _ = flate2::read::ZlibDecoder::new(&src_data[..])
+                                    .read_to_end(&mut out);
+                            }
+                            if !out.is_empty() {
+                                let write_len = out.len().min(dst_len as usize);
+                                let _ = mem.write_bytes(dst_ea, &out[..write_len]);
+                            } else if src_len == dst_len {
+                                // Fallback: raw copy when uncompressed SPU copy element is pushed
+                                let _ = mem.write_bytes(dst_ea, &src_data);
+                            }
                         }
                     }
                 }

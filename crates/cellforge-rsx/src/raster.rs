@@ -126,12 +126,24 @@ pub fn draw_primitives(
     });
     if dump_target == Some(rsx.stats.flip_count) {
         let v0 = verts.first().copied().unwrap_or_default();
+        let v1 = verts.get(1).copied().unwrap_or_default();
+        let v2 = verts.get(2).copied().unwrap_or_default();
         let tc0 = sample_tex0(rsx, mem, v0.uv[0], v0.uv[1]);
         let t0 = &rsx.textures[0];
-        let t1 = &rsx.textures[1];
+        let mut nz = 0usize;
+        if t0.enabled {
+            let base = if t0.location == 1 && rsx.io_base != 0 {
+                rsx.io_base
+            } else {
+                RSX_VRAM_BASE
+            };
+            let mut probe = [0u8; 4096];
+            if mem.read_bytes(base.wrapping_add(t0.offset), &mut probe).is_ok() {
+                nz = probe.iter().filter(|&&b| b != 0).count();
+            }
+        }
         eprintln!(
-            "[DRAW flip={} #{}] mode={} n={} surf=(off=0x{:X} clip={}x{}) tex0=(en={} off=0x{:X} fmt=0x{:02X} {}x{} remap=0x{:04X}) tex1=(en={} off=0x{:X} fmt=0x{:02X} {}x{}) blend=(en={} s=0x{:X} d=0x{:X}) v0=(pos={:.1},{:.1} uv={:.3},{:.3}) tc0={:.2},{:.2},{:.2},{:.2}",
-            rsx.stats.flip_count,
+            "[AUDIT #{}] m={} n={} surf=0x{:X}({}x{}) t0=(en={} off=0x{:X} loc={} fmt=0x{:02X} {}x{} p={} rm=0x{:04X} nz4k={}) bl=({},{:X},{:X}) at=({},{:X},{}) v0=({:.0},{:.0} uv={:.3},{:.3}) v1=({:.0},{:.0} uv={:.3},{:.3}) v2=({:.0},{:.0} uv={:.3},{:.3}) tc0={:.2},{:.2},{:.2},{:.2}",
             rsx.stats.draw_calls,
             mode,
             verts.len(),
@@ -140,22 +152,31 @@ pub fn draw_primitives(
             rsx.surface_clip_h,
             t0.enabled,
             t0.offset,
+            t0.location,
             t0.format,
             t0.width,
             t0.height,
+            t0.pitch,
             t0.remap & 0xFFFF,
-            t1.enabled,
-            t1.offset,
-            t1.format,
-            t1.width,
-            t1.height,
+            nz,
             rsx.blend.enabled,
             rsx.blend.sfactor,
             rsx.blend.dfactor,
+            rsx.alpha_test.enabled,
+            rsx.alpha_test.func,
+            rsx.alpha_test.ref_val,
             v0.pos[0],
             v0.pos[1],
             v0.uv[0],
             v0.uv[1],
+            v1.pos[0],
+            v1.pos[1],
+            v1.uv[0],
+            v1.uv[1],
+            v2.pos[0],
+            v2.pos[1],
+            v2.uv[0],
+            v2.uv[1],
             tc0[0],
             tc0[1],
             tc0[2],
