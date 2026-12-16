@@ -4,6 +4,8 @@ pub mod spirv;
 pub mod texture;
 pub mod vulkan;
 
+use std::collections::HashMap;
+
 use cellforge_memory::{MemoryBus, MemoryError};
 use thiserror::Error;
 
@@ -69,6 +71,7 @@ pub struct RsxEngine {
     pub immediate_verts: Vec<raster::RsxVertex>,
     pub io_base: u32,
     pub semaphore_offset: u32,
+    pub method_counts: HashMap<u32, u64>,
 }
 
 impl Default for RsxEngine {
@@ -102,6 +105,7 @@ impl RsxEngine {
             immediate_verts: Vec::new(),
             io_base: 0,
             semaphore_offset: 0,
+            method_counts: HashMap::new(),
         }
     }
 

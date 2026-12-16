@@ -104,6 +104,7 @@ pub fn process_fifo(
 }
 
 fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
+    *rsx.method_counts.entry(method).or_insert(0) += 1;
     match method {
         NV4097_SET_SURFACE_CLIP_HORIZONTAL => {
             rsx.surface_clip_x = arg & 0xFFFF;

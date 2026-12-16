@@ -167,6 +167,44 @@ impl EmulatorSession {
         self.kernel.rsx.stats
     }
 
+    pub fn diagnostic_summary(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Threads ({}):\n",
+            self.kernel.threads.threads.len()
+        ));
+        let mut tids: Vec<_> = self.kernel.threads.threads.keys().copied().collect();
+        tids.sort_unstable();
+        for tid in tids {
+            let t = &self.kernel.threads.threads[&tid];
+            out.push_str(&format!(
+                "  tid={tid} status={:?} PC=0x{:08X} LR=0x{:08X}\n",
+                t.status, t.state.pc, t.state.lr
+            ));
+        }
+        if !self.kernel.opened_files.is_empty() {
+            out.push_str("Opened files (first 20):\n");
+            for (p, ok) in self.kernel.opened_files.iter().take(20) {
+                out.push_str(&format!("  [{}] {p}\n", if *ok { "OK" } else { "ERR" }));
+            }
+        }
+        if !self.kernel.rsx.method_counts.is_empty() {
+            let mut methods: Vec<_> = self
+                .kernel
+                .rsx
+                .method_counts
+                .iter()
+                .map(|(&m, &c)| (m, c))
+                .collect();
+            methods.sort_by(|a, b| b.1.cmp(&a.1));
+            out.push_str("Top RSX NV4097 methods:\n");
+            for (m, c) in methods.iter().take(15) {
+                out.push_str(&format!("  0x{m:04X}: {c}x\n"));
+            }
+        }
+        out
+    }
+
     pub fn mix_audio_block(&mut self) -> [f32; cellforge_audio::AUDIO_BLOCK_SAMPLES * 2] {
         self.kernel.audio.mix_block(&self.mem).unwrap_or([0.0; 512])
     }

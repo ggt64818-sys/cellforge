@@ -64,6 +64,31 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             sys_ppu_thread_join(kernel, tid, args[0], args[1], mem);
             SyscallOutcome::Continue
         }
+        // sys_ppu_thread_detach (45) / sys_ppu_thread_set_priority (47)
+        45 | 47 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_ppu_thread_get_join_state (46)
+        46 => {
+            if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 4) {
+                    let _ = mem.write_u32(out_addr, 1);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_ppu_thread_get_priority (48)
+        48 => {
+            if let Ok(out_addr) = u32::try_from(args[1]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 4) {
+                    let _ = mem.write_u32(out_addr, 1001);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         // sys_ppu_thread_get_id
         49 => {
             let ret = if let Ok(out_addr) = u32::try_from(args[0]) {
@@ -1306,8 +1331,52 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::SysLwcondWait => {
+            let lwcond_addr = args[0] as u32;
+            let timeout = args[1];
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
-            kernel.threads.yield_current();
+            let has_other_ready = kernel
+                .threads
+                .threads
+                .iter()
+                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
+            if timeout == 0 && has_other_ready {
+                kernel.threads.block_current(WaitReason::LwCond(lwcond_addr));
+            } else {
+                kernel.threads.yield_current();
+            }
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysLwcondCreate => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysLwcondSignal => {
+            let lwcond_addr = args[0] as u32;
+            let waiter = kernel
+                .threads
+                .threads
+                .iter()
+                .find(|(_, t)| t.status == ThreadStatus::Blocked(WaitReason::LwCond(lwcond_addr)))
+                .map(|(&id, _)| id);
+            if let Some(w_tid) = waiter {
+                kernel.threads.wake(w_tid);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysLwcondSignalAll => {
+            let lwcond_addr = args[0] as u32;
+            let waiters: Vec<u64> = kernel
+                .threads
+                .threads
+                .iter()
+                .filter(|(_, t)| t.status == ThreadStatus::Blocked(WaitReason::LwCond(lwcond_addr)))
+                .map(|(&id, _)| id)
+                .collect();
+            for w_tid in waiters {
+                kernel.threads.wake(w_tid);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
         HleFunction::CellFsFstat => {
@@ -1796,13 +1865,21 @@ fn sys_fs_open(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
     }
     match kernel.vfs.open(&path, flags) {
         Ok(fd) => {
+            if kernel.opened_files.len() < 64 {
+                kernel.opened_files.push((path, true));
+            }
             if mem.write_u32(out_fd_addr, fd).is_err() {
                 let _ = kernel.vfs.close(fd);
                 return CELL_EFAULT;
             }
             CELL_OK
         }
-        Err(code) => code,
+        Err(code) => {
+            if kernel.opened_files.len() < 64 {
+                kernel.opened_files.push((path, false));
+            }
+            code
+        }
     }
 }
 

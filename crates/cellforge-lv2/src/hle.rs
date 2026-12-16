@@ -67,6 +67,9 @@ pub enum HleFunction {
     CellFsFstat = 55,
     CellGcmGetTiledPitchSize = 56,
     CellGcmMapMainMemory = 57,
+    SysLwcondCreate = 58,
+    SysLwcondSignal = 59,
+    SysLwcondSignalAll = 60,
 }
 
 impl HleFunction {
@@ -133,6 +136,9 @@ impl HleFunction {
             55 => Some(Self::CellFsFstat),
             56 => Some(Self::CellGcmGetTiledPitchSize),
             57 => Some(Self::CellGcmMapMainMemory),
+            58 => Some(Self::SysLwcondCreate),
+            59 => Some(Self::SysLwcondSignal),
+            60 => Some(Self::SysLwcondSignalAll),
             _ => None,
         }
     }
@@ -231,6 +237,9 @@ impl HleRegistry {
             ("cellFs", 0xEF3E_FA34, HleFunction::CellFsFstat),
             ("cellGcmSys", 0x055B_D74D, HleFunction::CellGcmGetTiledPitchSize),
             ("cellGcmSys", 0xA114_EC67, HleFunction::CellGcmMapMainMemory),
+            ("sysPrxForUser", 0xDA0E_B71A, HleFunction::SysLwcondCreate),
+            ("sysPrxForUser", 0xEF87_A695, HleFunction::SysLwcondSignal),
+            ("sysPrxForUser", 0xE9A1_BD84, HleFunction::SysLwcondSignalAll),
             // Real PS3 Sony PRX export name for cellFs* is "sys_fs"
             ("sys_fs", 0x718B_F5F8, HleFunction::CellFsOpen),
             ("sys_fs", 0x4D5F_F8E2, HleFunction::CellFsRead),

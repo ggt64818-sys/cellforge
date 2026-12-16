@@ -12,6 +12,7 @@ pub enum WaitReason {
         saved_lock_count: u32,
     },
     Semaphore(u32),
+    LwCond(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
