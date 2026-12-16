@@ -496,6 +496,35 @@ fn execute_nv3089_blit(rsx: &mut RsxEngine, mem: &MemoryBus, in_point: u32) {
     };
     let w = rsx.blit_clip_w.min(rsx.blit_out_w).min(4096);
     let h = rsx.blit_clip_h.min(rsx.blit_out_h).min(4096);
+    static DUMP_BLITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DUMP_BLITS.get_or_init(|| std::env::var("CELLFORGE_DUMP_BLITS").is_ok())
+        && rsx.blit_count < 25
+    {
+        eprintln!(
+            "[BLIT #{}] src=(loc={} off=0x{:X} pitch={} {}x{}) dst=(loc={} off=0x{:X} pitch={} fmt={}) out=({},{},{}x{}) clip=({},{},{}x{}) dsdx=0x{:X} dtdy=0x{:X} in_pt=0x{:X}",
+            rsx.blit_count,
+            rsx.blit_src_loc,
+            rsx.blit_in_offset,
+            rsx.blit_in_pitch,
+            rsx.blit_in_w,
+            rsx.blit_in_h,
+            rsx.blit_dst_loc,
+            rsx.blit_dst_offset,
+            rsx.blit_dst_pitch,
+            rsx.blit_dst_fmt,
+            rsx.blit_out_x,
+            rsx.blit_out_y,
+            rsx.blit_out_w,
+            rsx.blit_out_h,
+            rsx.blit_clip_x,
+            rsx.blit_clip_y,
+            rsx.blit_clip_w,
+            rsx.blit_clip_h,
+            rsx.blit_ds_dx,
+            rsx.blit_dt_dy,
+            in_point,
+        );
+    }
     if w == 0 || h == 0 || rsx.blit_in_pitch == 0 || rsx.blit_dst_pitch == 0 {
         return;
     }
@@ -522,28 +551,39 @@ fn execute_nv3089_blit(rsx: &mut RsxEngine, mem: &MemoryBus, in_point: u32) {
             }
         }
     } else {
-        // Scaled 2D blit (12.20 fixed point step)
-        let mut px_buf = [0u8; 4];
+        // Scaled 2D blit (12.20 fixed point step) using row-buffered I/O for high FPS
+        let bpp_usize = bpp as usize;
+        let src_row_bytes = (rsx.blit_in_w.min(4096) * bpp) as usize;
+        let dst_row_bytes = (w * bpp) as usize;
+        if src_row_bytes == 0 || dst_row_bytes == 0 {
+            return;
+        }
+        let mut src_row = vec![0u8; src_row_bytes];
+        let mut dst_row = vec![0u8; dst_row_bytes];
         let mut sy_fp = (u64::from(in_point >> 16) << 16) as i64;
         let dt_dy = i64::from(rsx.blit_dt_dy as i32);
         let ds_dx = i64::from(rsx.blit_ds_dx as i32);
+        let max_sx = rsx.blit_in_w.min(4096).saturating_sub(1) as i64;
+        let max_sy = rsx.blit_in_h.saturating_sub(1) as i64;
         for y in 0..h {
-            let sy = (sy_fp >> 20).clamp(0, rsx.blit_in_h.saturating_sub(1) as i64) as u32;
-            let mut sx_fp = (u64::from(in_point & 0xFFFF) << 16) as i64;
-            let d_row = rsx
-                .blit_dst_offset
-                .wrapping_add((dst_y0 + y).wrapping_mul(rsx.blit_dst_pitch));
-            let s_row = rsx
-                .blit_in_offset
+            let sy = (sy_fp >> 20).clamp(0, max_sy) as u32;
+            let s_row_addr = src_base
+                .wrapping_add(rsx.blit_in_offset)
                 .wrapping_add(sy.wrapping_mul(rsx.blit_in_pitch));
-            for x in 0..w {
-                let sx = (sx_fp >> 20).clamp(0, rsx.blit_in_w.saturating_sub(1) as i64) as u32;
-                let s_addr = src_base.wrapping_add(s_row.wrapping_add(sx.wrapping_mul(bpp)));
-                let d_addr = dst_base.wrapping_add(d_row.wrapping_add((dst_x0 + x).wrapping_mul(bpp)));
-                if mem.read_bytes(s_addr, &mut px_buf[..bpp as usize]).is_ok() {
-                    let _ = mem.write_bytes(d_addr, &px_buf[..bpp as usize]);
+            let d_row_addr = dst_base
+                .wrapping_add(rsx.blit_dst_offset)
+                .wrapping_add((dst_y0 + y).wrapping_mul(rsx.blit_dst_pitch))
+                .wrapping_add(dst_x0.wrapping_mul(bpp));
+            if mem.read_bytes(s_row_addr, &mut src_row).is_ok() {
+                let mut sx_fp = (u64::from(in_point & 0xFFFF) << 16) as i64;
+                for x in 0..(w as usize) {
+                    let sx = (sx_fp >> 20).clamp(0, max_sx) as usize;
+                    let s_i = sx * bpp_usize;
+                    let d_i = x * bpp_usize;
+                    dst_row[d_i..d_i + bpp_usize].copy_from_slice(&src_row[s_i..s_i + bpp_usize]);
+                    sx_fp += ds_dx;
                 }
-                sx_fp += ds_dx;
+                let _ = mem.write_bytes(d_row_addr, &dst_row);
             }
             sy_fp += dt_dy;
         }

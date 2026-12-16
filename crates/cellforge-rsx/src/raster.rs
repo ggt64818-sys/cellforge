@@ -398,8 +398,8 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
             }
             let addr = RSX_VRAM_BASE + (vram_off as u32);
 
-            // UbiArt fullscreen lightmap composite (blend=false, half-res tex0 over full-res color buffer):
-            // multiply existing scene with lightmap instead of overwriting the rendered scene!
+            // UbiArt fullscreen bloom/lightmap composite (blend=false, half-res tex0 over full-res color buffer):
+            // sample full-res scene from tex1 (if bound) or existing dst, and add bloom/lightmap from tex0.
             let is_lightmap_composite = !rsx.blend.enabled
                 && rsx.textures[0].enabled
                 && rsx.textures[0].width > 0
@@ -407,20 +407,26 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
                 && rsx.textures[0].height * 2 == surf_h
                 && rsx.textures[0].offset != rsx.surface_color_offset;
             if is_lightmap_composite {
-                if let Ok(dst_argb) = mem.read_u32(addr) {
+                let scene = if rsx.textures[1].enabled
+                    && rsx.textures[1].width == surf_w
+                    && rsx.textures[1].height == surf_h
+                {
+                    crate::texture::sample_texture(&rsx.textures[1], rsx.io_base, mem, u, v)
+                } else if let Ok(dst_argb) = mem.read_u32(addr) {
                     let [da, dr, dg, db] = dst_argb.to_be_bytes();
-                    let dst = [
+                    [
                         f32::from(dr) / 255.0,
                         f32::from(dg) / 255.0,
                         f32::from(db) / 255.0,
                         f32::from(da) / 255.0,
-                    ];
-                    // Ambient lightmap boost (2x linear lighting scale)
-                    src[0] = clamp01(dst[0] * (src[0] * 2.0 + 0.55));
-                    src[1] = clamp01(dst[1] * (src[1] * 2.0 + 0.55));
-                    src[2] = clamp01(dst[2] * (src[2] * 2.0 + 0.55));
-                    src[3] = dst[3];
-                }
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                };
+                src[0] = clamp01(scene[0] + src[0] * 0.45);
+                src[1] = clamp01(scene[1] + src[1] * 0.45);
+                src[2] = clamp01(scene[2] + src[2] * 0.45);
+                src[3] = scene[3];
             }
 
             if rsx.blend.enabled {
