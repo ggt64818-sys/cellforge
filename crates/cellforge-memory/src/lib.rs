@@ -167,6 +167,27 @@ impl MemoryBus {
         Ok(())
     }
 
+    /// Holds `map_lock.read()` once and passes a validated `&[AtomicU8]` slice over
+    /// `[addr, addr + len)` to `f`. Ideal for high-throughput RSX rasterization and blits
+    /// without per-pixel lock acquisitions or page-table walks.
+    pub fn with_mapped_atomic<R>(
+        &self,
+        addr: u32,
+        len: u32,
+        f: impl FnOnce(&[AtomicU8]) -> R,
+    ) -> Result<R, MemoryError> {
+        let _guard = self.map_lock.read().unwrap();
+        self.check_range(addr, len)?;
+        let slice = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `_guard` prevents concurrent `unmap_region` decommit, `check_range`
+            // verified every covered page is committed, and `AtomicU8` avoids data-race UB.
+            unsafe { slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), len as usize) }
+        };
+        Ok(f(slice))
+    }
+
     pub fn read_bytes(&self, addr: u32, out: &mut [u8]) -> Result<(), MemoryError> {
         let len = u32::try_from(out.len()).map_err(|_| MemoryError::InvalidRange {
             addr,

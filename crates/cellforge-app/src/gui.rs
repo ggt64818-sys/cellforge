@@ -98,6 +98,9 @@ struct AppWindow {
     step_once: bool,
     last_frame_time: Instant,
     fps_smooth: f32,
+    game_fps: f32,
+    last_flip_sample_time: Instant,
+    last_flip_sample_count: u64,
     detected_games: Vec<DetectedGame>,
     path_input: String,
     launcher_error: Option<String>,
@@ -124,6 +127,9 @@ impl AppWindow {
             step_once: false,
             last_frame_time: Instant::now(),
             fps_smooth: 60.0,
+            game_fps: 0.0,
+            last_flip_sample_time: Instant::now(),
+            last_flip_sample_count: 0,
             detected_games,
             path_input: default_path,
             launcher_error: None,
@@ -345,7 +351,7 @@ impl ApplicationHandler for AppWindow {
                 // Advance PS3 emulation when a game is running
                 if let Some(sess) = &mut self.session {
                     if !self.paused {
-                        if let Some(frame) = sess.step_until_flip_or_budget(1_200_000) {
+                        if let Some(frame) = sess.step_until_flip_or_budget(3_000_000) {
                             self.latest_frame = Some(frame);
                         }
                     } else if self.step_once {
@@ -354,6 +360,14 @@ impl ApplicationHandler for AppWindow {
                         if let Some(frame) = sess.take_latest_frame() {
                             self.latest_frame = Some(frame);
                         }
+                    }
+                    let flips_now = sess.rsx_stats().flip_count;
+                    let sample_dt = now.duration_since(self.last_flip_sample_time).as_secs_f32();
+                    if sample_dt >= 0.5 {
+                        let df = flips_now.saturating_sub(self.last_flip_sample_count);
+                        self.game_fps = (df as f32) / sample_dt;
+                        self.last_flip_sample_time = now;
+                        self.last_flip_sample_count = flips_now;
                     }
                 }
 
@@ -382,6 +396,7 @@ impl ApplicationHandler for AppWindow {
                 let show_dbg = self.show_debugger;
                 let paused = self.paused;
                 let fps = self.fps_smooth;
+                let game_fps = self.game_fps;
                 let active_title = self.active_title.clone();
                 let sess_snap = self.session.as_ref().map(|s| {
                     (
@@ -466,7 +481,8 @@ impl ApplicationHandler for AppWindow {
                             ui.strong(&active_title);
                             ui.label(format!("GPU: {gpu_name}"));
                             ui.label(format!(
-                                "FPS: {:.1} | State: {}",
+                                "Game: {:.1} FPS | UI: {:.1} FPS | {}",
+                                game_fps,
                                 fps,
                                 if paused { "PAUSED (F5/F10)" } else { "RUNNING (F5)" }
                             ));
