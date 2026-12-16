@@ -358,6 +358,7 @@ impl RsxEngine {
         }
 
         let flip_t0 = std::time::Instant::now();
+        let mut emit_frame = true;
         let (rgba, hw_frame) = if self.hw_vulkan && !self.hw_draws.is_empty() {
             let hw = HwFrame {
                 width: buf.width,
@@ -368,6 +369,11 @@ impl RsxEngine {
                 new_textures: std::mem::take(&mut self.hw_pending_textures),
             };
             (Vec::new(), Some(hw))
+        } else if self.hw_vulkan && !self.hw_uploaded_textures.is_empty() {
+            // Hardware Vulkan is active, and this flip landed on a FIFO wrap with 0 new draws:
+            // keep the previous presented frame on screen instead of flashing an empty CPU VRAM buffer!
+            emit_frame = false;
+            (Vec::new(), None)
         } else {
             // Clear any unused hw buffers when falling back to software scanout (e.g. boot screen)
             self.hw_vertices.clear();
@@ -482,13 +488,15 @@ impl RsxEngine {
                 eprintln!("[UNHANDLED_SUBCH flip={}] {}", self.stats.flip_count, sub_hex.join(" "));
             }
         }
-        self.latest_frame = Some(PresentedFrame {
-            width: buf.width,
-            height: buf.height,
-            rgba,
-            flip_count: self.stats.flip_count,
-            hw_frame,
-        });
+        if emit_frame {
+            self.latest_frame = Some(PresentedFrame {
+                width: buf.width,
+                height: buf.height,
+                rgba,
+                flip_count: self.stats.flip_count,
+                hw_frame,
+            });
+        }
         Ok(())
     }
 
