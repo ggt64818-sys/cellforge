@@ -47,6 +47,17 @@ pub struct PresentedFrame {
 pub struct RsxStats {
     pub flip_count: u64,
     pub fifo_commands: u64,
+    pub draw_calls: u64,
+    pub drawn_vertices: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VertexArraySlot {
+    pub offset: u32,
+    pub location: u8, // 0 = Local VRAM, 1 = Main RAM IO
+    pub stride: u8,
+    pub size: u8,     // components 0..=4
+    pub vtype: u8,    // 1=S1, 2=F32, 3=F16, 4=U8, 5=S32K, 6=CMP, 7=U8_RAW
 }
 
 pub struct RsxEngine {
@@ -72,6 +83,12 @@ pub struct RsxEngine {
     pub immediate_verts: Vec<raster::RsxVertex>,
     pub io_base: u32,
     pub semaphore_offset: u32,
+    pub vertex_arrays: [VertexArraySlot; 16],
+    pub index_array_offset: u32,
+    pub index_array_loc: u8,
+    pub index_array_type: u8,
+    pub viewport_offset: [f32; 4],
+    pub viewport_scale: [f32; 4],
     pub method_counts: HashMap<u32, u64>,
     pub last_frame_methods: HashMap<u32, u64>,
 }
@@ -107,6 +124,12 @@ impl RsxEngine {
             immediate_verts: Vec::new(),
             io_base: 0,
             semaphore_offset: 0,
+            vertex_arrays: [VertexArraySlot::default(); 16],
+            index_array_offset: 0,
+            index_array_loc: 0,
+            index_array_type: 1,
+            viewport_offset: [640.0, 360.0, 0.5, 0.0],
+            viewport_scale: [640.0, -360.0, 0.5, 1.0],
             method_counts: HashMap::new(),
             last_frame_methods: HashMap::new(),
         }
