@@ -17,6 +17,7 @@ pub enum WaitReason {
         addr: u32,
         wake_step: u64,
     },
+    LwMutex(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

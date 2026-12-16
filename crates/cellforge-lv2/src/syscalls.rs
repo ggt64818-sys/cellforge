@@ -237,6 +237,45 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             kernel.threads.yield_current();
             SyscallOutcome::Continue
         }
+        // sys_event_queue_create (128): (*equeue_id, attr, key, size)
+        128 => {
+            if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 4) {
+                    let _ = mem.write_u32(out_addr, 1);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_queue_destroy (129) / tryreceive (131) / drain (132) / port_* (134..=138)
+        129 | 131 | 132 | 134..=138 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_queue_receive (130): (equeue_id, *event, timeout)
+        130 => {
+            if let Ok(ev_addr) = u32::try_from(args[1]) {
+                if ev_addr != 0 && mem.is_mapped(ev_addr, 32) {
+                    let _ = mem.write_bytes(ev_addr, &[0u8; 32]);
+                }
+            }
+            let has_other_ready = kernel
+                .threads
+                .threads
+                .iter()
+                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            if has_other_ready {
+                let wait = if args[2] == 0 { 500_000 } else { args[2].clamp(10_000, 1_000_000) };
+                kernel.threads.block_current(WaitReason::LwCondTimed {
+                    addr: 0xFFFF_FFFE,
+                    wake_step: kernel.current_step.saturating_add(wait),
+                });
+            } else {
+                kernel.threads.yield_current();
+            }
+            SyscallOutcome::Continue
+        }
         // sys_time_get_current_time (145)
         145 => {
             let ret = sys_time_get_current_time(args[0], args[1], mem);
@@ -1173,11 +1212,58 @@ fn dispatch_hle(
         }
         HleFunction::SysLwmutexCreate
         | HleFunction::SysLwmutexDestroy
-        | HleFunction::SysLwmutexLock
-        | HleFunction::SysLwmutexUnlock
         | HleFunction::SysMmapperUnmapMemory
         | HleFunction::SysMmapperFreeMemory
         | HleFunction::SysInitializeTls => {
+            if matches!(func, HleFunction::SysLwmutexDestroy) {
+                kernel.lwmutex_owners.remove(&(args[0] as u32));
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysLwmutexLock => {
+            let addr = args[0] as u32;
+            match kernel.lwmutex_owners.get_mut(&addr) {
+                None => {
+                    kernel.lwmutex_owners.insert(addr, (tid, 1));
+                    kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+                }
+                Some((owner, count)) if *owner == tid => {
+                    *count = count.saturating_add(1);
+                    kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+                }
+                Some(_) => {
+                    kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+                    kernel.threads.block_current(WaitReason::LwMutex(addr));
+                }
+            }
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysLwmutexUnlock => {
+            let addr = args[0] as u32;
+            let mut released = false;
+            if let Some((owner, count)) = kernel.lwmutex_owners.get_mut(&addr) {
+                if *owner == tid {
+                    if *count > 1 {
+                        *count -= 1;
+                    } else {
+                        kernel.lwmutex_owners.remove(&addr);
+                        released = true;
+                    }
+                }
+            }
+            if released {
+                let waiter = kernel
+                    .threads
+                    .threads
+                    .iter()
+                    .find(|(_, t)| t.status == ThreadStatus::Blocked(WaitReason::LwMutex(addr)))
+                    .map(|(&id, _)| id);
+                if let Some(w_tid) = waiter {
+                    kernel.lwmutex_owners.insert(addr, (w_tid, 1));
+                    kernel.threads.wake(w_tid);
+                }
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
@@ -1345,6 +1431,27 @@ fn dispatch_hle(
         HleFunction::SysLwcondWait => {
             let lwcond_addr = args[0] as u32;
             let timeout = args[1];
+            // Release the associated sys_lwmutex_t (stored at lwcond_addr + 0) while waiting
+            let assoc_mtx = mem.read_u32(lwcond_addr).unwrap_or(0);
+            if assoc_mtx != 0 {
+                if let Some(&(owner, _)) = kernel.lwmutex_owners.get(&assoc_mtx) {
+                    if owner == tid {
+                        kernel.lwmutex_owners.remove(&assoc_mtx);
+                        let waiter = kernel
+                            .threads
+                            .threads
+                            .iter()
+                            .find(|(_, t)| {
+                                t.status == ThreadStatus::Blocked(WaitReason::LwMutex(assoc_mtx))
+                            })
+                            .map(|(&id, _)| id);
+                        if let Some(w_tid) = waiter {
+                            kernel.lwmutex_owners.insert(assoc_mtx, (w_tid, 1));
+                            kernel.threads.wake(w_tid);
+                        }
+                    }
+                }
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             let has_other_ready = kernel
                 .threads
@@ -1368,6 +1475,11 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::SysLwcondCreate => {
+            if let Ok(lwcond_addr) = u32::try_from(args[0]) {
+                if lwcond_addr != 0 && mem.is_mapped(lwcond_addr, 4) {
+                    let _ = mem.write_u32(lwcond_addr, args[1] as u32);
+                }
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }

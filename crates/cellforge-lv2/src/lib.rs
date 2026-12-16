@@ -50,6 +50,7 @@ pub struct Lv2Kernel {
     pub(crate) logged_unresolved: HashSet<u64>,
     pub opened_files: Vec<(String, bool)>,
     pub current_step: u64,
+    pub(crate) lwmutex_owners: HashMap<u32, (u64, u32)>,
     pub threads: ThreadManager,
     pub sync: SyncTable,
     pub vfs: VfsMountTable,
@@ -83,6 +84,7 @@ impl Lv2Kernel {
             logged_unresolved: HashSet::new(),
             opened_files: Vec::new(),
             current_step: 0,
+            lwmutex_owners: HashMap::new(),
             threads: ThreadManager::new(),
             sync: SyncTable::new(),
             vfs: VfsMountTable::new(),
@@ -150,7 +152,7 @@ impl Lv2Kernel {
             })
             .collect();
         for (tid, addr) in to_wake {
-            if addr != 0xFFFF_FFFF {
+            if addr < 0xFFFF_FFFE {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }
@@ -173,7 +175,7 @@ impl Lv2Kernel {
             })
             .min_by_key(|&(w, _, _)| w);
         if let Some((_, tid, addr)) = earliest {
-            if addr != 0xFFFF_FFFF {
+            if addr < 0xFFFF_FFFE {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }
