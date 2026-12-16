@@ -2,6 +2,7 @@ pub mod fifo;
 pub mod raster;
 pub mod spirv;
 pub mod texture;
+pub mod vp;
 pub mod vulkan;
 
 use std::collections::HashMap;
@@ -89,6 +90,15 @@ pub struct RsxEngine {
     pub index_array_type: u8,
     pub viewport_offset: [f32; 4],
     pub viewport_scale: [f32; 4],
+    pub vp_program: Box<[[u32; 4]; vp::VP_MAX_INSNS]>,
+    pub vp_load_idx: usize,
+    pub vp_load_word: usize,
+    pub vp_start_pc: usize,
+    pub vp_loaded: bool,
+    pub vp_consts: Box<[[f32; 4]; vp::VP_MAX_CONSTS]>,
+    pub vp_const_idx: usize,
+    pub vp_const_comp: usize,
+    pub inline_words: Vec<u32>,
     pub method_counts: HashMap<u32, u64>,
     pub last_frame_methods: HashMap<u32, u64>,
 }
@@ -130,6 +140,15 @@ impl RsxEngine {
             index_array_type: 1,
             viewport_offset: [640.0, 360.0, 0.5, 0.0],
             viewport_scale: [640.0, -360.0, 0.5, 1.0],
+            vp_program: Box::new([[0u32; 4]; vp::VP_MAX_INSNS]),
+            vp_load_idx: 0,
+            vp_load_word: 0,
+            vp_start_pc: 0,
+            vp_loaded: false,
+            vp_consts: Box::new([[0.0f32; 4]; vp::VP_MAX_CONSTS]),
+            vp_const_idx: 0,
+            vp_const_comp: 0,
+            inline_words: Vec::new(),
             method_counts: HashMap::new(),
             last_frame_methods: HashMap::new(),
         }

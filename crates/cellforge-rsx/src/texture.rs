@@ -1,13 +1,20 @@
-//! PS3 RSX texture format decoders (A8R8G8B8, DXT1, DXT5) for 2D/2.5D sprites (UbiArt / Rayman Legends).
+//! PS3 RSX texture format decoders (A8R8G8B8, R5G6B5, A1R5G5B5, B8, DXT1, DXT3, DXT5)
+//! with both Linear (`LN` bit 0x20) and Morton-Swizzled layout support.
 
 use cellforge_memory::MemoryBus;
 
 use crate::raster::RsxTextureUnit;
 use crate::{RSX_VRAM_APERTURE_SIZE, RSX_VRAM_BASE};
 
+pub const CELL_GCM_TEXTURE_B8: u8 = 0x81;
+pub const CELL_GCM_TEXTURE_A1R5G5B5: u8 = 0x82;
+pub const CELL_GCM_TEXTURE_A4R4G4B4: u8 = 0x83;
+pub const CELL_GCM_TEXTURE_R5G6B5: u8 = 0x84;
 pub const CELL_GCM_TEXTURE_A8R8G8B8: u8 = 0x85;
 pub const CELL_GCM_TEXTURE_COMPRESSED_DXT1: u8 = 0x86;
+pub const CELL_GCM_TEXTURE_COMPRESSED_DXT23: u8 = 0x87;
 pub const CELL_GCM_TEXTURE_COMPRESSED_DXT45: u8 = 0x88;
+pub const CELL_GCM_TEXTURE_LN: u8 = 0x20;
 
 #[inline]
 fn rgb565_to_rgb8(c: u16) -> [u8; 3] {
@@ -15,6 +22,30 @@ fn rgb565_to_rgb8(c: u16) -> [u8; 3] {
     let g = (((c >> 5) & 0x3F) as u32 * 255 / 63) as u8;
     let b = ((c & 0x1F) as u32 * 255 / 31) as u8;
     [r, g, b]
+}
+
+/// Computes the Morton (Z-order) swizzled texel index for a 2D texture of size `w x h`.
+#[inline]
+fn morton_index(mut x: u32, mut y: u32, w: u32, h: u32) -> u32 {
+    let mut log_w = w.next_power_of_two().trailing_zeros();
+    let mut log_h = h.next_power_of_two().trailing_zeros();
+    let mut idx = 0u32;
+    let mut shift = 0u32;
+    while log_w > 0 || log_h > 0 {
+        if log_w > 0 {
+            idx |= (x & 1) << shift;
+            x >>= 1;
+            shift += 1;
+            log_w -= 1;
+        }
+        if log_h > 0 {
+            idx |= (y & 1) << shift;
+            y >>= 1;
+            shift += 1;
+            log_h -= 1;
+        }
+    }
+    idx
 }
 
 /// Decodes a single texel `(lx, ly)` in `0..4` from an 8-byte DXT1 block into `[R, G, B, A]`.
@@ -52,6 +83,18 @@ pub fn decode_dxt1_texel(block: &[u8; 8], lx: usize, ly: usize) -> [u8; 4] {
     }
 }
 
+/// Decodes a single texel `(lx, ly)` in `0..4` from a 16-byte DXT3 block into `[R, G, B, A]`.
+pub fn decode_dxt3_texel(block: &[u8; 16], lx: usize, ly: usize) -> [u8; 4] {
+    let idx = ly * 4 + lx;
+    let byte = block[idx / 2];
+    let nibble = if (idx & 1) == 0 { byte & 0xF } else { byte >> 4 };
+    let alpha = (nibble << 4) | nibble;
+    let color_block: &[u8; 8] = block[8..16].try_into().unwrap();
+    let mut rgba = decode_dxt1_texel(color_block, lx, ly);
+    rgba[3] = alpha;
+    rgba
+}
+
 /// Decodes a single texel `(lx, ly)` in `0..4` from a 16-byte DXT5 block into `[R, G, B, A]`.
 pub fn decode_dxt5_texel(block: &[u8; 16], lx: usize, ly: usize) -> [u8; 4] {
     let a0 = u16::from(block[0]);
@@ -85,18 +128,19 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
     } else {
         RSX_VRAM_BASE
     };
-    let u_c = if u.is_finite() { u.clamp(0.0, 0.9999) } else { 0.0 };
-    let v_c = if v.is_finite() { v.clamp(0.0, 0.9999) } else { 0.0 };
+    let u_c = if u.is_finite() { u.rem_euclid(1.0) } else { 0.0 };
+    let v_c = if v.is_finite() { v.rem_euclid(1.0) } else { 0.0 };
     let tx = ((u_c * (tex.width as f32)) as u32).min(tex.width - 1);
     let ty = ((v_c * (tex.height as f32)) as u32).min(tex.height - 1);
 
+    let is_linear = (tex.format & CELL_GCM_TEXTURE_LN) != 0;
     let base_fmt = tex.format & 0x9F; // strip LN/UN flags
     let rgba = match base_fmt {
         CELL_GCM_TEXTURE_COMPRESSED_DXT1 => {
             let bx = tx / 4;
             let by = ty / 4;
             let row_blocks = tex.width.div_ceil(4);
-            let pitch = if tex.pitch >= row_blocks * 8 {
+            let pitch = if is_linear && tex.pitch >= row_blocks * 8 {
                 tex.pitch
             } else {
                 row_blocks * 8
@@ -104,7 +148,7 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
             let off = u64::from(tex.offset)
                 .saturating_add(u64::from(by).saturating_mul(u64::from(pitch)))
                 .saturating_add(u64::from(bx).saturating_mul(8));
-            if off.saturating_add(8) > u64::from(RSX_VRAM_APERTURE_SIZE) {
+            if tex.location == 0 && off.saturating_add(8) > u64::from(RSX_VRAM_APERTURE_SIZE) {
                 return [1.0, 1.0, 1.0, 1.0];
             }
             let mut blk = [0u8; 8];
@@ -113,11 +157,11 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
             }
             decode_dxt1_texel(&blk, (tx % 4) as usize, (ty % 4) as usize)
         }
-        CELL_GCM_TEXTURE_COMPRESSED_DXT45 => {
+        CELL_GCM_TEXTURE_COMPRESSED_DXT23 | CELL_GCM_TEXTURE_COMPRESSED_DXT45 => {
             let bx = tx / 4;
             let by = ty / 4;
             let row_blocks = tex.width.div_ceil(4);
-            let pitch = if tex.pitch >= row_blocks * 16 {
+            let pitch = if is_linear && tex.pitch >= row_blocks * 16 {
                 tex.pitch
             } else {
                 row_blocks * 16
@@ -125,24 +169,74 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
             let off = u64::from(tex.offset)
                 .saturating_add(u64::from(by).saturating_mul(u64::from(pitch)))
                 .saturating_add(u64::from(bx).saturating_mul(16));
-            if off.saturating_add(16) > u64::from(RSX_VRAM_APERTURE_SIZE) {
+            if tex.location == 0 && off.saturating_add(16) > u64::from(RSX_VRAM_APERTURE_SIZE) {
                 return [1.0, 1.0, 1.0, 1.0];
             }
             let mut blk = [0u8; 16];
             if mem.read_bytes(base_addr.wrapping_add(off as u32), &mut blk).is_err() {
                 return [1.0, 1.0, 1.0, 1.0];
             }
-            decode_dxt5_texel(&blk, (tx % 4) as usize, (ty % 4) as usize)
+            if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT23 {
+                decode_dxt3_texel(&blk, (tx % 4) as usize, (ty % 4) as usize)
+            } else {
+                decode_dxt5_texel(&blk, (tx % 4) as usize, (ty % 4) as usize)
+            }
+        }
+        CELL_GCM_TEXTURE_B8 => {
+            let off = if is_linear {
+                let pitch = tex.pitch.max(tex.width);
+                u64::from(tex.offset) + u64::from(ty) * u64::from(pitch) + u64::from(tx)
+            } else {
+                u64::from(tex.offset) + u64::from(morton_index(tx, ty, tex.width, tex.height))
+            };
+            let Ok(v) = mem.read_u8(base_addr.wrapping_add(off as u32)) else {
+                return [1.0, 1.0, 1.0, 1.0];
+            };
+            [v, v, v, v]
+        }
+        CELL_GCM_TEXTURE_R5G6B5 | CELL_GCM_TEXTURE_A1R5G5B5 | CELL_GCM_TEXTURE_A4R4G4B4 => {
+            let off = if is_linear {
+                let pitch = tex.pitch.max(tex.width.saturating_mul(2));
+                u64::from(tex.offset) + u64::from(ty) * u64::from(pitch) + u64::from(tx) * 2
+            } else {
+                u64::from(tex.offset) + u64::from(morton_index(tx, ty, tex.width, tex.height)) * 2
+            };
+            let Ok(px) = mem.read_u16(base_addr.wrapping_add(off as u32)) else {
+                return [1.0, 1.0, 1.0, 1.0];
+            };
+            match base_fmt {
+                CELL_GCM_TEXTURE_R5G6B5 => {
+                    let rgb = rgb565_to_rgb8(px);
+                    [rgb[0], rgb[1], rgb[2], 255]
+                }
+                CELL_GCM_TEXTURE_A1R5G5B5 => {
+                    let a = if (px & 0x8000) != 0 { 255 } else { 0 };
+                    let r = (((px >> 10) & 0x1F) as u32 * 255 / 31) as u8;
+                    let g = (((px >> 5) & 0x1F) as u32 * 255 / 31) as u8;
+                    let b = ((px & 0x1F) as u32 * 255 / 31) as u8;
+                    [r, g, b, a]
+                }
+                _ => {
+                    let a = (((px >> 12) & 0xF) * 17) as u8;
+                    let r = (((px >> 8) & 0xF) * 17) as u8;
+                    let g = (((px >> 4) & 0xF) * 17) as u8;
+                    let b = ((px & 0xF) * 17) as u8;
+                    [r, g, b, a]
+                }
+            }
         }
         _ => {
-            // Default: A8R8G8B8 Big-Endian
-            if tex.pitch < tex.width.saturating_mul(4) {
-                return [1.0, 1.0, 1.0, 1.0];
-            }
-            let off = u64::from(tex.offset)
-                .saturating_add(u64::from(ty).saturating_mul(u64::from(tex.pitch)))
-                .saturating_add(u64::from(tx).saturating_mul(4));
-            if off.saturating_add(4) > u64::from(RSX_VRAM_APERTURE_SIZE) {
+            // Default: A8R8G8B8 Big-Endian (Linear or Morton-Swizzled)
+            let off = if is_linear {
+                let pitch = tex.pitch.max(tex.width.saturating_mul(4));
+                u64::from(tex.offset)
+                    .saturating_add(u64::from(ty).saturating_mul(u64::from(pitch)))
+                    .saturating_add(u64::from(tx).saturating_mul(4))
+            } else {
+                u64::from(tex.offset)
+                    .saturating_add(u64::from(morton_index(tx, ty, tex.width, tex.height)) * 4)
+            };
+            if tex.location == 0 && off.saturating_add(4) > u64::from(RSX_VRAM_APERTURE_SIZE) {
                 return [1.0, 1.0, 1.0, 1.0];
             }
             let Ok(argb) = mem.read_u32(base_addr.wrapping_add(off as u32)) else {
@@ -166,18 +260,19 @@ mod tests {
 
     #[test]
     fn test_dxt1_and_dxt5_block_decode() {
-        // DXT1 block: c0 = pure red (0xF800), c1 = pure blue (0x001F), index 0 => red, index 1 => blue
-        let dxt1: [u8; 8] = [0x00, 0xF8, 0x1F, 0x00, 0x04, 0x00, 0x00, 0x00];
+        // DXT1: c0 = pure red (0xF800), c1 = pure blue (0x001F), pixel (0,0)=code 0 (red), (1,0)=code 1 (blue), (2,0)=code 2 (2/3 red + 1/3 blue)
+        let dxt1: [u8; 8] = [0x00, 0xF8, 0x1F, 0x00, 0b00_10_01_00, 0, 0, 0];
         assert_eq!(decode_dxt1_texel(&dxt1, 0, 0), [255, 0, 0, 255]);
         assert_eq!(decode_dxt1_texel(&dxt1, 1, 0), [0, 0, 255, 255]);
+        assert_eq!(decode_dxt1_texel(&dxt1, 2, 0), [170, 0, 85, 255]);
 
-        // DXT5 block: alpha a0=255, a1=0, texel(0,0)=code 0 (255), texel(1,0)=code 1 (0)
+        // DXT5: a0 = 200, a1 = 50, pixel (0,0)=alpha code 0 (200), (1,0)=alpha code 1 (50)
         let mut dxt5 = [0u8; 16];
-        dxt5[0] = 255;
-        dxt5[1] = 0;
-        dxt5[2] = 0b00_001_000; // texel 0 = 0 (255), texel 1 = 1 (0)
+        dxt5[0] = 200;
+        dxt5[1] = 50;
+        dxt5[2] = 0b00_001_000; // texel 0 -> code 0, texel 1 -> code 1
         dxt5[8..16].copy_from_slice(&dxt1);
-        assert_eq!(decode_dxt5_texel(&dxt5, 0, 0), [255, 0, 0, 255]);
-        assert_eq!(decode_dxt5_texel(&dxt5, 1, 0), [0, 0, 255, 0]);
+        assert_eq!(decode_dxt5_texel(&dxt5, 0, 0), [255, 0, 0, 200]);
+        assert_eq!(decode_dxt5_texel(&dxt5, 1, 0), [0, 0, 255, 50]);
     }
 }

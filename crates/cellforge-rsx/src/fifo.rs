@@ -19,10 +19,12 @@ pub const NV4097_SET_SCISSOR_HORIZONTAL: u32 = 0x08C0;
 pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x08C4;
 pub const NV4097_SET_VIEWPORT_OFFSET: u32 = 0x0A20;
 pub const NV4097_SET_VIEWPORT_SCALE: u32 = 0x0A30;
+pub const NV4097_SET_TRANSFORM_PROGRAM: u32 = 0x0B80;
 pub const NV4097_SET_VERTEX_DATA_ARRAY_OFFSET: u32 = 0x1680;
 pub const NV4097_SET_VERTEX_DATA_ARRAY_FORMAT: u32 = 0x1740;
 pub const NV4097_SET_BEGIN_END: u32 = 0x1808;
 pub const NV4097_DRAW_ARRAYS: u32 = 0x1814;
+pub const NV4097_INLINE_ARRAY: u32 = 0x1818;
 pub const NV4097_SET_INDEX_ARRAY_ADDRESS: u32 = 0x181C;
 pub const NV4097_SET_INDEX_ARRAY_DMA: u32 = 0x1820;
 pub const NV4097_DRAW_INDEX_ARRAY: u32 = 0x1824;
@@ -37,6 +39,10 @@ pub const NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE: u32 = 0x1D70;
 pub const NV4097_TEXTURE_READ_SEMAPHORE_RELEASE: u32 = 0x1D74;
 pub const NV4097_SET_COLOR_CLEAR_VALUE: u32 = 0x1D90;
 pub const NV4097_CLEAR_SURFACE: u32 = 0x1D94;
+pub const NV4097_SET_TRANSFORM_PROGRAM_LOAD: u32 = 0x1E9C;
+pub const NV4097_SET_TRANSFORM_PROGRAM_START: u32 = 0x1EA0;
+pub const NV4097_SET_TRANSFORM_CONSTANT_LOAD: u32 = 0x1EFC;
+pub const NV4097_SET_TRANSFORM_CONSTANT: u32 = 0x1F00;
 
 // FIFO packet flags
 const CELL_GCM_METHOD_FLAG_NON_INCREMENT: u32 = 0x4000_0000;
@@ -168,6 +174,39 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             let idx = ((m - NV4097_SET_VIEWPORT_SCALE) / 4) as usize;
             rsx.viewport_scale[idx] = f32::from_bits(arg);
         }
+        NV4097_SET_TRANSFORM_PROGRAM_LOAD => {
+            rsx.vp_load_idx = (arg as usize) % crate::vp::VP_MAX_INSNS;
+            rsx.vp_load_word = 0;
+        }
+        NV4097_SET_TRANSFORM_PROGRAM_START => {
+            rsx.vp_start_pc = (arg as usize) % crate::vp::VP_MAX_INSNS;
+        }
+        m if (NV4097_SET_TRANSFORM_PROGRAM..NV4097_SET_TRANSFORM_PROGRAM + 128).contains(&m) => {
+            rsx.vp_program[rsx.vp_load_idx][rsx.vp_load_word] = arg;
+            rsx.vp_load_word += 1;
+            if rsx.vp_load_word == 4 {
+                rsx.vp_load_word = 0;
+                rsx.vp_load_idx = (rsx.vp_load_idx + 1) % crate::vp::VP_MAX_INSNS;
+                rsx.vp_loaded = true;
+            }
+        }
+        NV4097_SET_TRANSFORM_CONSTANT_LOAD => {
+            rsx.vp_const_idx = (arg as usize).min(crate::vp::VP_MAX_CONSTS - 1);
+            rsx.vp_const_comp = 0;
+        }
+        m if (NV4097_SET_TRANSFORM_CONSTANT..NV4097_SET_TRANSFORM_CONSTANT + 128).contains(&m) => {
+            let word_off = ((m - NV4097_SET_TRANSFORM_CONSTANT) / 4) as usize;
+            let c_idx = rsx.vp_const_idx + (word_off / 4);
+            let comp = word_off % 4;
+            if c_idx < crate::vp::VP_MAX_CONSTS {
+                rsx.vp_consts[c_idx][comp] = f32::from_bits(arg);
+            }
+        }
+        NV4097_INLINE_ARRAY => {
+            if rsx.inline_words.len() < 65536 {
+                rsx.inline_words.push(arg);
+            }
+        }
         m if (NV4097_SET_VERTEX_DATA_ARRAY_OFFSET..NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 64)
             .contains(&m) =>
         {
@@ -222,11 +261,20 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             if arg == 0 {
                 let mode = rsx.begin_mode;
                 let verts = std::mem::take(&mut rsx.immediate_verts);
-                crate::raster::draw_primitives(rsx, mem, mode, &verts);
+                if !verts.is_empty() {
+                    rsx.stats.draw_calls += 1;
+                    rsx.stats.drawn_vertices += verts.len() as u64;
+                    crate::raster::draw_primitives(rsx, mem, mode, &verts);
+                }
+                let inline = std::mem::take(&mut rsx.inline_words);
+                if !inline.is_empty() {
+                    draw_inline_array(rsx, mem, mode, &inline);
+                }
                 rsx.begin_mode = 0;
             } else {
                 rsx.begin_mode = arg;
                 rsx.immediate_verts.clear();
+                rsx.inline_words.clear();
             }
         }
         m if (NV4097_SET_VERTEX_DATA4F_M..NV4097_SET_VERTEX_DATA4F_M + 0x100).contains(&m) => {
@@ -396,9 +444,36 @@ fn read_vertex_attr(
     Some(out)
 }
 
-fn fetch_vertex(rsx: &RsxEngine, mem: &MemoryBus, vert_idx: u32) -> Option<crate::raster::RsxVertex> {
-    let raw_pos = read_vertex_attr(rsx, mem, 0, vert_idx)?;
-    // Apply RSX viewport transform when positions are in NDC (-2..2)
+fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::RsxVertex {
+    if rsx.vp_loaded {
+        let out = crate::vp::execute_vp(&rsx.vp_program, rsx.vp_start_pc, inputs, &rsx.vp_consts);
+        let inv_w = if out.pos[3].is_finite() && out.pos[3].abs() > 1e-6 {
+            1.0 / out.pos[3]
+        } else {
+            1.0
+        };
+        let ndc_x = out.pos[0] * inv_w;
+        let ndc_y = out.pos[1] * inv_w;
+        let ndc_z = out.pos[2] * inv_w;
+        let pos = [
+            ndc_x * rsx.viewport_scale[0] + rsx.viewport_offset[0],
+            ndc_y * rsx.viewport_scale[1] + rsx.viewport_offset[1],
+            ndc_z * rsx.viewport_scale[2] + rsx.viewport_offset[2],
+            inv_w,
+        ];
+        let color = if out.color == [0.0; 4] {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            out.color
+        };
+        return crate::raster::RsxVertex {
+            pos,
+            color,
+            uv: out.uv,
+        };
+    }
+
+    let raw_pos = inputs[0];
     let pos = if raw_pos[0].abs() <= 2.0 && raw_pos[1].abs() <= 2.0 {
         [
             raw_pos[0] * rsx.viewport_scale[0] + rsx.viewport_offset[0],
@@ -409,15 +484,97 @@ fn fetch_vertex(rsx: &RsxEngine, mem: &MemoryBus, vert_idx: u32) -> Option<crate
     } else {
         raw_pos
     };
-    let color = read_vertex_attr(rsx, mem, 3, vert_idx).unwrap_or([1.0, 1.0, 1.0, 1.0]);
-    let uv_attr = read_vertex_attr(rsx, mem, 8, vert_idx)
-        .or_else(|| read_vertex_attr(rsx, mem, 1, vert_idx))
-        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    Some(crate::raster::RsxVertex {
-        pos,
-        color,
-        uv: [uv_attr[0], uv_attr[1]],
-    })
+    let color = inputs[3];
+    let uv = [inputs[8][0], inputs[8][1]];
+    crate::raster::RsxVertex { pos, color, uv }
+}
+
+fn fetch_vertex(rsx: &RsxEngine, mem: &MemoryBus, vert_idx: u32) -> Option<crate::raster::RsxVertex> {
+    let mut inputs = [[0.0f32, 0.0, 0.0, 1.0]; 16];
+    inputs[3] = [1.0, 1.0, 1.0, 1.0];
+    let mut has_pos = false;
+    for (slot_idx, dst) in inputs.iter_mut().enumerate() {
+        if let Some(v) = read_vertex_attr(rsx, mem, slot_idx, vert_idx) {
+            *dst = v;
+            if slot_idx == 0 {
+                has_pos = true;
+            }
+        }
+    }
+    if !has_pos {
+        return None;
+    }
+    Some(transform_vertex(rsx, &inputs))
+}
+
+fn draw_inline_array(rsx: &mut RsxEngine, mem: &MemoryBus, mode: u32, words: &[u32]) {
+    if mode == 0 || words.is_empty() {
+        return;
+    }
+    // Calculate per-vertex word stride from active vertex attribute slots (size > 0)
+    let mut active: Vec<(usize, u8, u8, usize)> = Vec::new();
+    let mut words_per_vert = 0usize;
+    for i in 0..16 {
+        let s = rsx.vertex_arrays[i];
+        if s.size > 0 {
+            let n_words = match s.vtype {
+                2 => usize::from(s.size),                    // F32
+                1 | 3 | 5 => usize::from(s.size).div_ceil(2), // 16-bit
+                4 | 7 => usize::from(s.size).div_ceil(4),    // 8-bit
+                _ => usize::from(s.size),
+            };
+            active.push((i, s.vtype, s.size, n_words));
+            words_per_vert += n_words;
+        }
+    }
+    if words_per_vert == 0 {
+        return;
+    }
+    let vert_count = (words.len() / words_per_vert).min(4096);
+    if vert_count == 0 {
+        return;
+    }
+    let mut verts = Vec::with_capacity(vert_count);
+    for v_i in 0..vert_count {
+        let mut inputs = [[0.0f32, 0.0, 0.0, 1.0]; 16];
+        inputs[3] = [1.0, 1.0, 1.0, 1.0];
+        let mut cursor = v_i * words_per_vert;
+        for &(slot_idx, vtype, size, n_words) in &active {
+            let mut val = [0.0f32, 0.0, 0.0, 1.0];
+            let n = usize::from(size.min(4));
+            match vtype {
+                2 => {
+                    for c in 0..n {
+                        val[c] = f32::from_bits(words[cursor + c]);
+                    }
+                }
+                4 => {
+                    let b = words[cursor].to_be_bytes();
+                    for c in 0..n {
+                        val[c] = f32::from(b[c]) / 255.0;
+                    }
+                }
+                3 => {
+                    for c in 0..n {
+                        let w = words[cursor + c / 2];
+                        let h = if (c & 1) == 0 { (w >> 16) as u16 } else { w as u16 };
+                        val[c] = f16_to_f32(h);
+                    }
+                }
+                _ => {
+                    for c in 0..n.min(n_words) {
+                        val[c] = f32::from_bits(words[cursor + c]);
+                    }
+                }
+            }
+            inputs[slot_idx] = val;
+            cursor += n_words;
+        }
+        verts.push(transform_vertex(rsx, &inputs));
+    }
+    rsx.stats.draw_calls += 1;
+    rsx.stats.drawn_vertices += verts.len() as u64;
+    crate::raster::draw_primitives(rsx, mem, mode, &verts);
 }
 
 fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u32) {
