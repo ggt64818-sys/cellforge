@@ -5,7 +5,7 @@ pub mod texture;
 pub mod vp;
 pub mod vulkan;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cellforge_memory::{MemoryBus, MemoryError};
 use thiserror::Error;
@@ -36,12 +36,63 @@ pub struct DisplayBuffer {
     pub height: u32,
 }
 
+/// Hardware Vulkan RSX vertex (matches `EguiVertex` layout: pos2 + uv2 + rgba8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HwVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [u8; 4],
+}
+
+/// Cache key identifying a unique RSX texture in VRAM / Main RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HwTexKey {
+    pub offset: u32,
+    pub location: u8,
+    pub format: u8,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub remap: u32,
+    pub wrap_s: u8,
+    pub wrap_t: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwBlendMode {
+    Opaque,
+    Alpha,
+    Additive,
+}
+
+#[derive(Debug, Clone)]
+pub struct HwDrawCmd {
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub tex_key: Option<HwTexKey>,
+    pub blend: HwBlendMode,
+    pub scissor: Option<[u32; 4]>,
+}
+
+/// Complete hardware-accelerated RSX frame ready for direct Vulkan submission on the host GPU.
+#[derive(Debug, Clone)]
+pub struct HwFrame {
+    pub width: u32,
+    pub height: u32,
+    pub clear_color: [f32; 4],
+    pub vertices: Vec<HwVertex>,
+    pub draws: Vec<HwDrawCmd>,
+    pub new_textures: Vec<(HwTexKey, Vec<u8>)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PresentedFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
     pub flip_count: u64,
+    pub hw_frame: Option<HwFrame>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -146,6 +197,13 @@ pub struct RsxEngine {
     pub prof_raster_ns: u64,
     pub prof_blit_ns: u64,
     pub prof_vp_ns: u64,
+    // Hardware Vulkan RSX command recorder (active in windowed GPU mode)
+    pub hw_vulkan: bool,
+    pub hw_clear_color: [f32; 4],
+    pub hw_vertices: Vec<HwVertex>,
+    pub hw_draws: Vec<HwDrawCmd>,
+    pub hw_uploaded_textures: HashSet<HwTexKey>,
+    pub hw_pending_textures: Vec<(HwTexKey, Vec<u8>)>,
 }
 
 impl Default for RsxEngine {
@@ -239,6 +297,12 @@ impl RsxEngine {
             prof_raster_ns: 0,
             prof_blit_ns: 0,
             prof_vp_ns: 0,
+            hw_vulkan: false,
+            hw_clear_color: [0.0, 0.0, 0.0, 1.0],
+            hw_vertices: Vec::new(),
+            hw_draws: Vec::new(),
+            hw_uploaded_textures: HashSet::new(),
+            hw_pending_textures: Vec::new(),
         }
     }
 
@@ -294,26 +358,42 @@ impl RsxEngine {
         }
 
         let flip_t0 = std::time::Instant::now();
-        let mut rgba = vec![0u8; (buf.width as usize) * (buf.height as usize) * 4];
-        let w_usize = buf.width as usize;
-        let pitch_usize = buf.pitch as usize;
-        mem.with_mapped_atomic(start_u32, total_bytes as u32, |src| {
-            use rayon::prelude::*;
-            use std::sync::atomic::Ordering;
-            rgba.par_chunks_exact_mut(w_usize * 4)
-                .enumerate()
-                .for_each(|(y, dst_row)| {
-                    let row_off = y * pitch_usize;
-                    for x in 0..w_usize {
-                        let s = row_off + (x << 2);
-                        let d = x << 2;
-                        dst_row[d] = src[s + 1].load(Ordering::Relaxed); // R
-                        dst_row[d + 1] = src[s + 2].load(Ordering::Relaxed); // G
-                        dst_row[d + 2] = src[s + 3].load(Ordering::Relaxed); // B
-                        dst_row[d + 3] = 0xFF; // Opaque display scanout
-                    }
-                });
-        })?;
+        let (rgba, hw_frame) = if self.hw_vulkan && !self.hw_draws.is_empty() {
+            let hw = HwFrame {
+                width: buf.width,
+                height: buf.height,
+                clear_color: self.hw_clear_color,
+                vertices: std::mem::take(&mut self.hw_vertices),
+                draws: std::mem::take(&mut self.hw_draws),
+                new_textures: std::mem::take(&mut self.hw_pending_textures),
+            };
+            (Vec::new(), Some(hw))
+        } else {
+            // Clear any unused hw buffers when falling back to software scanout (e.g. boot screen)
+            self.hw_vertices.clear();
+            self.hw_draws.clear();
+            let mut rgba = vec![0u8; (buf.width as usize) * (buf.height as usize) * 4];
+            let w_usize = buf.width as usize;
+            let pitch_usize = buf.pitch as usize;
+            mem.with_mapped_atomic(start_u32, total_bytes as u32, |src| {
+                use rayon::prelude::*;
+                use std::sync::atomic::Ordering;
+                rgba.par_chunks_exact_mut(w_usize * 4)
+                    .enumerate()
+                    .for_each(|(y, dst_row)| {
+                        let row_off = y * pitch_usize;
+                        for x in 0..w_usize {
+                            let s = row_off + (x << 2);
+                            let d = x << 2;
+                            dst_row[d] = src[s + 1].load(Ordering::Relaxed); // R
+                            dst_row[d + 1] = src[s + 2].load(Ordering::Relaxed); // G
+                            dst_row[d + 2] = src[s + 3].load(Ordering::Relaxed); // B
+                            dst_row[d + 3] = 0xFF; // Opaque display scanout
+                        }
+                    });
+            })?;
+            (rgba, None)
+        };
         let flip_elapsed_ms = flip_t0.elapsed().as_secs_f64() * 1000.0;
 
         let now = std::time::Instant::now();
@@ -407,6 +487,7 @@ impl RsxEngine {
             height: buf.height,
             rgba,
             flip_count: self.stats.flip_count,
+            hw_frame,
         });
         Ok(())
     }

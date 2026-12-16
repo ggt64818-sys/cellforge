@@ -140,7 +140,8 @@ impl AppWindow {
         match load_game_or_elf(path).and_then(|(bytes, cfg)| {
             EmulatorSession::new(&bytes, &cfg).map_err(|e| e.to_string())
         }) {
-            Ok(sess) => {
+            Ok(mut sess) => {
+                sess.enable_hw_vulkan(true);
                 self.session = Some(sess);
                 self.active_title = title.to_owned();
                 self.latest_frame = None;
@@ -157,7 +158,8 @@ impl AppWindow {
         let bytes = test_elf::build_demo_2d_elf();
         let cfg = RunConfig::default();
         match EmulatorSession::new(&bytes, &cfg) {
-            Ok(sess) => {
+            Ok(mut sess) => {
+                sess.enable_hw_vulkan(true);
                 self.session = Some(sess);
                 self.active_title = "Built-in 2D PS3 Demo".to_owned();
                 self.latest_frame = None;
@@ -562,7 +564,8 @@ impl ApplicationHandler for AppWindow {
 }
 
 pub fn run_windowed(elf_bytes: &[u8], cfg: &RunConfig) -> Result<(), String> {
-    let session = EmulatorSession::new(elf_bytes, cfg).map_err(|e| e.to_string())?;
+    let mut session = EmulatorSession::new(elf_bytes, cfg).map_err(|e| e.to_string())?;
+    session.enable_hw_vulkan(true);
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = AppWindow::new(Some(session), "PS3 Session".to_owned());

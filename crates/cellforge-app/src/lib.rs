@@ -167,6 +167,10 @@ impl EmulatorSession {
         self.kernel.rsx.stats
     }
 
+    pub fn enable_hw_vulkan(&mut self, enable: bool) {
+        self.kernel.rsx.hw_vulkan = enable;
+    }
+
     pub fn diagnostic_summary(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(

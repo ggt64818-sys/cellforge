@@ -348,7 +348,11 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                     rsx.stats.draw_calls += 1;
                     rsx.stats.drawn_vertices += verts.len() as u64;
                     let t0 = std::time::Instant::now();
-                    crate::raster::draw_primitives(rsx, mem, mode, &verts);
+                    if rsx.hw_vulkan {
+                        record_hw_draw(rsx, mem, mode, &verts);
+                    } else {
+                        crate::raster::draw_primitives(rsx, mem, mode, &verts);
+                    }
                     rsx.prof_raster_ns += t0.elapsed().as_nanos() as u64;
                 }
                 let inline = std::mem::take(&mut rsx.inline_words);
@@ -472,9 +476,11 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         }
         NV3089_IMAGE_IN_OFFSET => rsx.blit_in_offset = arg,
         NV3089_IMAGE_IN => {
-            let t0 = std::time::Instant::now();
-            execute_nv3089_blit(rsx, mem, arg);
-            rsx.prof_blit_ns += t0.elapsed().as_nanos() as u64;
+            if !rsx.hw_vulkan {
+                let t0 = std::time::Instant::now();
+                execute_nv3089_blit(rsx, mem, arg);
+                rsx.prof_blit_ns += t0.elapsed().as_nanos() as u64;
+            }
         }
         _ => {
             *rsx.unhandled_methods.entry(method).or_insert(0) += 1;
@@ -595,7 +601,178 @@ fn execute_nv3089_blit(rsx: &mut RsxEngine, mem: &MemoryBus, in_point: u32) {
     rsx.blit_count += 1;
 }
 
-fn clear_surface_color(rsx: &RsxEngine, mem: &MemoryBus) {
+fn record_hw_draw(
+    rsx: &mut RsxEngine,
+    mem: &MemoryBus,
+    mode: u32,
+    verts: &[crate::raster::RsxVertex],
+) {
+    if (rsx.color_mask & 0x0101_0101) == 0 {
+        return;
+    }
+    let surf_w = rsx.surface_clip_w;
+    let surf_h = rsx.surface_clip_h;
+    // Only record draws targeting the primary full-res display surface (skip offscreen half-res bloom buffers)
+    if surf_w < 640 || surf_h < 480 {
+        return;
+    }
+    let tex0 = rsx.textures[0];
+    // Skip half-res lightmap/bloom fullscreen overwrite pass (scene is already rendered directly to swapchain)
+    if !rsx.blend.enabled
+        && tex0.enabled
+        && tex0.width > 0
+        && tex0.width * 2 == surf_w
+        && tex0.height * 2 == surf_h
+    {
+        return;
+    }
+
+    let tex_key = if tex0.enabled && tex0.width > 0 && tex0.height > 0 {
+        let key = crate::HwTexKey {
+            offset: tex0.offset,
+            location: tex0.location,
+            format: tex0.format,
+            width: tex0.width,
+            height: tex0.height,
+            pitch: tex0.pitch,
+            remap: tex0.remap & 0xFFFF,
+            wrap_s: tex0.wrap_s,
+            wrap_t: tex0.wrap_t,
+        };
+        if !rsx.hw_uploaded_textures.contains(&key) {
+            if let Some(rgba) = crate::texture::decode_texture_rgba8(&tex0, rsx.io_base, mem) {
+                rsx.hw_uploaded_textures.insert(key);
+                rsx.hw_pending_textures.push((key, rgba));
+            }
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let to_hw = |v: &crate::raster::RsxVertex| crate::HwVertex {
+        pos: [v.pos[0], v.pos[1]],
+        uv: v.uv,
+        color: [
+            (v.color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (v.color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (v.color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (v.color[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        ],
+    };
+    let valid_tri = |a: &crate::raster::RsxVertex,
+                     b: &crate::raster::RsxVertex,
+                     c: &crate::raster::RsxVertex| {
+        a.pos[0].is_finite()
+            && a.pos[1].is_finite()
+            && b.pos[0].is_finite()
+            && b.pos[1].is_finite()
+            && c.pos[0].is_finite()
+            && c.pos[1].is_finite()
+            && a.pos[3] > 0.0
+            && b.pos[3] > 0.0
+            && c.pos[3] > 0.0
+    };
+
+    let first_vertex = rsx.hw_vertices.len() as u32;
+    match mode {
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLES => {
+            for tri in verts.chunks_exact(3) {
+                if valid_tri(&tri[0], &tri[1], &tri[2]) {
+                    rsx.hw_vertices.push(to_hw(&tri[0]));
+                    rsx.hw_vertices.push(to_hw(&tri[1]));
+                    rsx.hw_vertices.push(to_hw(&tri[2]));
+                }
+            }
+        }
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_STRIP => {
+            for i in 0..verts.len().saturating_sub(2) {
+                let (a, b, c) = if i % 2 == 0 {
+                    (&verts[i], &verts[i + 1], &verts[i + 2])
+                } else {
+                    (&verts[i + 1], &verts[i], &verts[i + 2])
+                };
+                if valid_tri(a, b, c) {
+                    rsx.hw_vertices.push(to_hw(a));
+                    rsx.hw_vertices.push(to_hw(b));
+                    rsx.hw_vertices.push(to_hw(c));
+                }
+            }
+        }
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_FAN => {
+            if verts.len() >= 3 {
+                for i in 1..(verts.len() - 1) {
+                    if valid_tri(&verts[0], &verts[i], &verts[i + 1]) {
+                        rsx.hw_vertices.push(to_hw(&verts[0]));
+                        rsx.hw_vertices.push(to_hw(&verts[i]));
+                        rsx.hw_vertices.push(to_hw(&verts[i + 1]));
+                    }
+                }
+            }
+        }
+        crate::raster::CELL_GCM_PRIMITIVE_QUADS => {
+            for quad in verts.chunks_exact(4) {
+                if valid_tri(&quad[0], &quad[1], &quad[2]) {
+                    rsx.hw_vertices.push(to_hw(&quad[0]));
+                    rsx.hw_vertices.push(to_hw(&quad[1]));
+                    rsx.hw_vertices.push(to_hw(&quad[2]));
+                }
+                if valid_tri(&quad[0], &quad[2], &quad[3]) {
+                    rsx.hw_vertices.push(to_hw(&quad[0]));
+                    rsx.hw_vertices.push(to_hw(&quad[2]));
+                    rsx.hw_vertices.push(to_hw(&quad[3]));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let vertex_count = (rsx.hw_vertices.len() as u32) - first_vertex;
+    if vertex_count == 0 {
+        return;
+    }
+
+    let s_rgb = rsx.blend.sfactor & 0xFFFF;
+    let d_rgb = rsx.blend.dfactor & 0xFFFF;
+    let blend = if !rsx.blend.enabled {
+        crate::HwBlendMode::Opaque
+    } else if d_rgb == crate::raster::NV40_BLEND_ONE
+        || (s_rgb == crate::raster::NV40_BLEND_ONE
+            && d_rgb == crate::raster::NV40_BLEND_ONE_MINUS_SRC_COLOR)
+    {
+        crate::HwBlendMode::Additive
+    } else {
+        crate::HwBlendMode::Alpha
+    };
+
+    let scissor = if rsx.scissor.enabled {
+        Some([rsx.scissor.x, rsx.scissor.y, rsx.scissor.w, rsx.scissor.h])
+    } else {
+        None
+    };
+
+    rsx.hw_draws.push(crate::HwDrawCmd {
+        first_vertex,
+        vertex_count,
+        tex_key,
+        blend,
+        scissor,
+    });
+}
+
+fn clear_surface_color(rsx: &mut RsxEngine, mem: &MemoryBus) {
+    if rsx.hw_vulkan && rsx.surface_clip_w >= 640 && rsx.surface_clip_h >= 480 {
+        let [a, r, g, b] = rsx.clear_color_argb.to_be_bytes();
+        rsx.hw_clear_color = [
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        ];
+        rsx.hw_vertices.clear();
+        rsx.hw_draws.clear();
+        return;
+    }
     let w = rsx.surface_clip_w.min(1920);
     let h = rsx.surface_clip_h.min(1080);
     let pitch = rsx.surface_color_pitch;
@@ -856,7 +1033,11 @@ fn draw_inline_array(rsx: &mut RsxEngine, mem: &MemoryBus, mode: u32, words: &[u
     }
     rsx.stats.draw_calls += 1;
     rsx.stats.drawn_vertices += verts.len() as u64;
-    crate::raster::draw_primitives(rsx, mem, mode, &verts);
+    if rsx.hw_vulkan {
+        record_hw_draw(rsx, mem, mode, &verts);
+    } else {
+        crate::raster::draw_primitives(rsx, mem, mode, &verts);
+    }
 }
 
 fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u32) {

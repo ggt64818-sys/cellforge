@@ -447,6 +447,192 @@ pub fn sample_texture_vram_u8(
     apply_texture_remap(rgba, tex.remap)
 }
 
+/// Decodes an entire RSX texture into tightly-packed `RGBA8` bytes (width * height * 4)
+/// for one-time upload into a Vulkan `vk::Image` on the host GPU.
+pub fn decode_texture_rgba8(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus) -> Option<Vec<u8>> {
+    if !tex.enabled || tex.width == 0 || tex.height == 0 || tex.width > 4096 || tex.height > 4096 {
+        return None;
+    }
+    let w = tex.width;
+    let h = tex.height;
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let is_linear = (tex.format & CELL_GCM_TEXTURE_LN) != 0;
+    let base_fmt = tex.format & 0x9F;
+
+    if tex.location == 0 || io_base == 0 {
+        let _ = mem.with_mapped_atomic(RSX_VRAM_BASE, crate::RSX_VRAM_INITIAL_SIZE, |vram| {
+            use rayon::prelude::*;
+            let vram_len = vram.len();
+            out.par_chunks_exact_mut((w as usize) * 4)
+                .enumerate()
+                .for_each(|(ty_usize, row)| {
+                    let ty = ty_usize as u32;
+                    let mut cache = TexBlockCache::default();
+                    for tx in 0..w {
+                        let rgba = match base_fmt {
+                            CELL_GCM_TEXTURE_COMPRESSED_DXT1 => {
+                                let bx = tx >> 2;
+                                let by = ty >> 2;
+                                let row_blocks = w.div_ceil(4);
+                                let pitch = if is_linear && tex.pitch >= row_blocks * 8 {
+                                    tex.pitch
+                                } else {
+                                    row_blocks * 8
+                                };
+                                let off = (tex.offset as usize)
+                                    .saturating_add((by as usize).saturating_mul(pitch as usize))
+                                    .saturating_add((bx as usize) << 3);
+                                if off + 8 <= vram_len {
+                                    if cache.last_off != off as u32 {
+                                        let mut blk8 = [0u8; 8];
+                                        for i in 0..8 {
+                                            blk8[i] = vram[off + i].load(Ordering::Relaxed);
+                                        }
+                                        cache.load_color_block(&blk8, true);
+                                        cache.last_off = off as u32;
+                                    }
+                                    cache.sample_color((tx & 3) as usize, (ty & 3) as usize)
+                                } else {
+                                    [255, 255, 255, 255]
+                                }
+                            }
+                            CELL_GCM_TEXTURE_COMPRESSED_DXT23 | CELL_GCM_TEXTURE_COMPRESSED_DXT45 => {
+                                let bx = tx >> 2;
+                                let by = ty >> 2;
+                                let row_blocks = w.div_ceil(4);
+                                let pitch = if is_linear && tex.pitch >= row_blocks * 16 {
+                                    tex.pitch
+                                } else {
+                                    row_blocks * 16
+                                };
+                                let off = (tex.offset as usize)
+                                    .saturating_add((by as usize).saturating_mul(pitch as usize))
+                                    .saturating_add((bx as usize) << 4);
+                                if off + 16 <= vram_len {
+                                    if cache.last_off != off as u32 {
+                                        for i in 0..8 {
+                                            cache.alpha_bytes[i] = vram[off + i].load(Ordering::Relaxed);
+                                        }
+                                        if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT45 {
+                                            cache.load_dxt5_alpha();
+                                        }
+                                        let mut blk8 = [0u8; 8];
+                                        for i in 0..8 {
+                                            blk8[i] = vram[off + 8 + i].load(Ordering::Relaxed);
+                                        }
+                                        cache.load_color_block(&blk8, false);
+                                        cache.last_off = off as u32;
+                                    }
+                                    let lx = (tx & 3) as usize;
+                                    let ly = (ty & 3) as usize;
+                                    let idx = ly * 4 + lx;
+                                    let alpha = if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT23 {
+                                        let byte = cache.alpha_bytes[idx >> 1];
+                                        let nibble = if (idx & 1) == 0 { byte & 0xF } else { byte >> 4 };
+                                        (nibble << 4) | nibble
+                                    } else {
+                                        let a_code = ((cache.dxt5_alpha_bits >> (idx * 3)) & 0x7) as usize;
+                                        cache.dxt5_alpha_lut[a_code]
+                                    };
+                                    let mut c = cache.sample_color(lx, ly);
+                                    c[3] = alpha;
+                                    c
+                                } else {
+                                    [255, 255, 255, 255]
+                                }
+                            }
+                            CELL_GCM_TEXTURE_B8 => {
+                                let off = if is_linear {
+                                    let pitch = tex.pitch.max(w) as usize;
+                                    (tex.offset as usize) + (ty as usize) * pitch + (tx as usize)
+                                } else {
+                                    (tex.offset as usize) + morton_index(tx, ty, w, h) as usize
+                                };
+                                if off < vram_len {
+                                    let v = vram[off].load(Ordering::Relaxed);
+                                    [v, v, v, v]
+                                } else {
+                                    [255, 255, 255, 255]
+                                }
+                            }
+                            CELL_GCM_TEXTURE_R5G6B5 | CELL_GCM_TEXTURE_A1R5G5B5 | CELL_GCM_TEXTURE_A4R4G4B4 => {
+                                let off = if is_linear {
+                                    let pitch = tex.pitch.max(w.saturating_mul(2)) as usize;
+                                    (tex.offset as usize) + (ty as usize) * pitch + (tx as usize) * 2
+                                } else {
+                                    (tex.offset as usize) + (morton_index(tx, ty, w, h) as usize) * 2
+                                };
+                                if off + 2 <= vram_len {
+                                    let px = u16::from_be_bytes([
+                                        vram[off].load(Ordering::Relaxed),
+                                        vram[off + 1].load(Ordering::Relaxed),
+                                    ]);
+                                    match base_fmt {
+                                        CELL_GCM_TEXTURE_R5G6B5 => {
+                                            let rgb = rgb565_to_rgb8(px);
+                                            [rgb[0], rgb[1], rgb[2], 255]
+                                        }
+                                        CELL_GCM_TEXTURE_A1R5G5B5 => {
+                                            let a = if (px & 0x8000) != 0 { 255 } else { 0 };
+                                            let r = (((px >> 10) & 0x1F) as u32 * 255 / 31) as u8;
+                                            let g = (((px >> 5) & 0x1F) as u32 * 255 / 31) as u8;
+                                            let b = ((px & 0x1F) as u32 * 255 / 31) as u8;
+                                            [r, g, b, a]
+                                        }
+                                        _ => {
+                                            let a = (((px >> 12) & 0xF) * 17) as u8;
+                                            let r = (((px >> 8) & 0xF) * 17) as u8;
+                                            let g = (((px >> 4) & 0xF) * 17) as u8;
+                                            let b = ((px & 0xF) * 17) as u8;
+                                            [r, g, b, a]
+                                        }
+                                    }
+                                } else {
+                                    [255, 255, 255, 255]
+                                }
+                            }
+                            _ => {
+                                let off = if is_linear {
+                                    let pitch = tex.pitch.max(w.saturating_mul(4)) as usize;
+                                    (tex.offset as usize) + (ty as usize) * pitch + ((tx as usize) << 2)
+                                } else {
+                                    (tex.offset as usize) + ((morton_index(tx, ty, w, h) as usize) << 2)
+                                };
+                                if off + 4 <= vram_len {
+                                    [
+                                        vram[off + 1].load(Ordering::Relaxed),
+                                        vram[off + 2].load(Ordering::Relaxed),
+                                        vram[off + 3].load(Ordering::Relaxed),
+                                        vram[off].load(Ordering::Relaxed),
+                                    ]
+                                } else {
+                                    [255, 255, 255, 255]
+                                }
+                            }
+                        };
+                        let mapped = apply_texture_remap(rgba, tex.remap);
+                        let d = (tx as usize) * 4;
+                        row[d..d + 4].copy_from_slice(&mapped);
+                    }
+                });
+        });
+    } else {
+        for ty in 0..h {
+            for tx in 0..w {
+                let u = (tx as f32 + 0.5) / (w as f32);
+                let v = (ty as f32 + 0.5) / (h as f32);
+                let c = sample_texture(tex, io_base, mem, u, v);
+                let d = ((ty as usize) * (w as usize) + (tx as usize)) * 4;
+                out[d] = (c[0] * 255.0 + 0.5) as u8;
+                out[d + 1] = (c[1] * 255.0 + 0.5) as u8;
+                out[d + 2] = (c[2] * 255.0 + 0.5) as u8;
+                out[d + 3] = (c[3] * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
 pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
     if !tex.enabled || tex.width == 0 || tex.height == 0 {
         return [1.0, 1.0, 1.0, 1.0];

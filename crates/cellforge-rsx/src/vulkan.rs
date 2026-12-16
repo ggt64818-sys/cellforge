@@ -9,7 +9,7 @@ use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use thiserror::Error;
 
-use crate::{spirv, PresentedFrame};
+use crate::{spirv, HwBlendMode, HwTexKey, HwVertex, PresentedFrame};
 
 #[derive(Debug, Error)]
 pub enum VulkanError {
@@ -102,11 +102,18 @@ pub struct VulkanRenderer {
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     sampler: vk::Sampler,
+    rsx_sampler_repeat: vk::Sampler,
+    rsx_sampler_clamp: vk::Sampler,
     blit_pipeline_layout: vk::PipelineLayout,
     blit_pipeline: vk::Pipeline,
     blit_vb: vk::Buffer,
     blit_vb_mem: vk::DeviceMemory,
     rsx_texture: Option<TextureResource>,
+    rsx_pipeline_opaque: vk::Pipeline,
+    rsx_pipeline_alpha: vk::Pipeline,
+    rsx_pipeline_additive: vk::Pipeline,
+    rsx_hw_textures: HashMap<HwTexKey, TextureResource>,
+    rsx_white_tex: Option<TextureResource>,
     egui_pipeline_layout: vk::PipelineLayout,
     egui_pipeline: vk::Pipeline,
     egui_textures: HashMap<egui::TextureId, TextureResource>,
@@ -237,10 +244,10 @@ impl VulkanRenderer {
 
             let pool_sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(64)];
+                .descriptor_count(1024)];
             let dp_info = vk::DescriptorPoolCreateInfo::default()
                 .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                .max_sets(64)
+                .max_sets(1024)
                 .pool_sizes(&pool_sizes);
             let descriptor_pool = device.create_descriptor_pool(&dp_info, None)?;
 
@@ -252,10 +259,44 @@ impl VulkanRenderer {
                 .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
             let sampler = device.create_sampler(&samp_info, None)?;
 
+            let rsx_samp_repeat_info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                .address_mode_w(vk::SamplerAddressMode::REPEAT);
+            let rsx_sampler_repeat = device.create_sampler(&rsx_samp_repeat_info, None)?;
+
+            let rsx_samp_clamp_info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+            let rsx_sampler_clamp = device.create_sampler(&rsx_samp_clamp_info, None)?;
+
             let (blit_pipeline_layout, blit_pipeline) =
                 Self::create_blit_pipeline(&device, render_pass, descriptor_set_layout)?;
             let (egui_pipeline_layout, egui_pipeline) =
                 Self::create_egui_pipeline(&device, render_pass, descriptor_set_layout)?;
+            let rsx_pipeline_opaque = Self::create_rsx_hw_pipeline(
+                &device,
+                render_pass,
+                egui_pipeline_layout,
+                HwBlendMode::Opaque,
+            )?;
+            let rsx_pipeline_alpha = Self::create_rsx_hw_pipeline(
+                &device,
+                render_pass,
+                egui_pipeline_layout,
+                HwBlendMode::Alpha,
+            )?;
+            let rsx_pipeline_additive = Self::create_rsx_hw_pipeline(
+                &device,
+                render_pass,
+                egui_pipeline_layout,
+                HwBlendMode::Additive,
+            )?;
 
             // Static fullscreen quad vertex buffer for RSX blit
             let quad_verts = [
@@ -303,11 +344,18 @@ impl VulkanRenderer {
                 descriptor_set_layout,
                 descriptor_pool,
                 sampler,
+                rsx_sampler_repeat,
+                rsx_sampler_clamp,
                 blit_pipeline_layout,
                 blit_pipeline,
                 blit_vb,
                 blit_vb_mem,
                 rsx_texture: None,
+                rsx_pipeline_opaque,
+                rsx_pipeline_alpha,
+                rsx_pipeline_additive,
+                rsx_hw_textures: HashMap::new(),
+                rsx_white_tex: None,
                 egui_pipeline_layout,
                 egui_pipeline,
                 egui_textures: HashMap::new(),
@@ -383,8 +431,38 @@ impl VulkanRenderer {
         unsafe {
             self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?;
 
-            if let Some(f) = frame {
-                self.upload_rsx_frame(f)?;
+            let hw_frame = frame.and_then(|f| f.hw_frame.as_ref());
+            if let Some(hw) = hw_frame {
+                if self.rsx_white_tex.is_none() {
+                    let wt = self.create_texture_with_sampler(1, 1, self.rsx_sampler_clamp)?;
+                    self.upload_rgba_to_image(wt.image, 0, 0, 1, 1, &[255, 255, 255, 255], false)?;
+                    self.rsx_white_tex = Some(wt);
+                }
+                for (key, rgba) in &hw.new_textures {
+                    if self.rsx_hw_textures.contains_key(key) {
+                        continue;
+                    }
+                    // Guard descriptor pool capacity (evict all cached textures if near limit)
+                    if self.rsx_hw_textures.len() >= 900 {
+                        let old: Vec<_> = self.rsx_hw_textures.drain().map(|(_, t)| t).collect();
+                        for t in old {
+                            self.destroy_texture(t);
+                        }
+                    }
+                    let clamp = matches!(key.wrap_s, 3 | 4 | 5) && matches!(key.wrap_t, 3 | 4 | 5);
+                    let samp = if clamp {
+                        self.rsx_sampler_clamp
+                    } else {
+                        self.rsx_sampler_repeat
+                    };
+                    let tex = self.create_texture_with_sampler(key.width, key.height, samp)?;
+                    self.upload_rgba_to_image(tex.image, 0, 0, key.width, key.height, rgba, false)?;
+                    self.rsx_hw_textures.insert(*key, tex);
+                }
+            } else if let Some(f) = frame {
+                if !f.rgba.is_empty() {
+                    self.upload_rsx_frame(f)?;
+                }
             }
             self.apply_egui_textures_delta(egui_textures_delta)?;
 
@@ -483,14 +561,35 @@ impl VulkanRenderer {
                 None
             };
 
+            let hw_vb = if let Some(hw) = hw_frame {
+                if !hw.vertices.is_empty() && !hw.draws.is_empty() {
+                    let v_bytes = std::slice::from_raw_parts(
+                        hw.vertices.as_ptr().cast::<u8>(),
+                        hw.vertices.len() * std::mem::size_of::<HwVertex>(),
+                    );
+                    Some(Self::create_host_buffer(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        v_bytes,
+                        vk::BufferUsageFlags::VERTEX_BUFFER,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device.begin_command_buffer(self.command_buffer, &begin_info)?;
 
+            let clear_rgb = hw_frame
+                .map(|hw| hw.clear_color)
+                .unwrap_or([0.05, 0.06, 0.09, 1.0]);
             let clear_values = [vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [0.05, 0.06, 0.09, 1.0],
-                },
+                color: vk::ClearColorValue { float32: clear_rgb },
             }];
             let rp_info = vk::RenderPassBeginInfo::default()
                 .render_pass(self.render_pass)
@@ -522,8 +621,88 @@ impl VulkanRenderer {
             self.device.cmd_set_viewport(self.command_buffer, 0, &[viewport]);
             self.device.cmd_set_scissor(self.command_buffer, 0, &[full_scissor]);
 
-            // 1. Draw RSX framebuffer quad if available
-            if let Some(tex) = &self.rsx_texture {
+            // 1. Draw RSX frame (Hardware Vulkan path on host GPU, or fallback software blit quad)
+            if let (Some(hw), Some((vb, _))) = (hw_frame, hw_vb) {
+                let rsx_screen = [hw.width.max(1) as f32, hw.height.max(1) as f32];
+                let pc_bytes = std::slice::from_raw_parts(
+                    rsx_screen.as_ptr().cast::<u8>(),
+                    std::mem::size_of::<[f32; 2]>(),
+                );
+                self.device.cmd_push_constants(
+                    self.command_buffer,
+                    self.egui_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    pc_bytes,
+                );
+                self.device
+                    .cmd_bind_vertex_buffers(self.command_buffer, 0, &[vb], &[0]);
+                let sx = (self.swapchain_extent.width as f32) / rsx_screen[0];
+                let sy = (self.swapchain_extent.height as f32) / rsx_screen[1];
+                let mut cur_blend: Option<HwBlendMode> = None;
+                let mut cur_ds: Option<vk::DescriptorSet> = None;
+
+                for d in &hw.draws {
+                    if cur_blend != Some(d.blend) {
+                        let pipe = match d.blend {
+                            HwBlendMode::Opaque => self.rsx_pipeline_opaque,
+                            HwBlendMode::Alpha => self.rsx_pipeline_alpha,
+                            HwBlendMode::Additive => self.rsx_pipeline_additive,
+                        };
+                        self.device.cmd_bind_pipeline(
+                            self.command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipe,
+                        );
+                        cur_blend = Some(d.blend);
+                    }
+                    let ds = d
+                        .tex_key
+                        .and_then(|k| self.rsx_hw_textures.get(&k))
+                        .or(self.rsx_white_tex.as_ref())
+                        .map(|t| t.descriptor_set);
+                    if let Some(ds) = ds {
+                        if cur_ds != Some(ds) {
+                            self.device.cmd_bind_descriptor_sets(
+                                self.command_buffer,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.egui_pipeline_layout,
+                                0,
+                                &[ds],
+                                &[],
+                            );
+                            cur_ds = Some(ds);
+                        }
+                        if let Some([x, y, w, h]) = d.scissor {
+                            let sc = vk::Rect2D {
+                                offset: vk::Offset2D {
+                                    x: ((x as f32) * sx).round() as i32,
+                                    y: ((y as f32) * sy).round() as i32,
+                                },
+                                extent: vk::Extent2D {
+                                    width: (((w as f32) * sx).round() as u32)
+                                        .min(self.swapchain_extent.width),
+                                    height: (((h as f32) * sy).round() as u32)
+                                        .min(self.swapchain_extent.height),
+                                },
+                            };
+                            self.device.cmd_set_scissor(self.command_buffer, 0, &[sc]);
+                        } else {
+                            self.device
+                                .cmd_set_scissor(self.command_buffer, 0, &[full_scissor]);
+                        }
+                        self.device.cmd_draw(
+                            self.command_buffer,
+                            d.vertex_count,
+                            1,
+                            d.first_vertex,
+                            0,
+                        );
+                    }
+                }
+                self.device
+                    .cmd_set_scissor(self.command_buffer, 0, &[full_scissor]);
+            } else if let Some(tex) = &self.rsx_texture {
                 self.device.cmd_bind_pipeline(
                     self.command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -614,13 +793,19 @@ impl VulkanRenderer {
                 .image_indices(&indices);
             let present_res = self.swapchain_loader.queue_present(self.queue, &present_info);
 
-            // Wait before freeing temporary frame egui buffers
-            if let Some((vb, vbm, ib, ibm)) = egui_buffers {
+            // Wait before freeing temporary frame vertex/index buffers
+            if egui_buffers.is_some() || hw_vb.is_some() {
                 self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?;
-                self.device.destroy_buffer(vb, None);
-                self.device.free_memory(vbm, None);
-                self.device.destroy_buffer(ib, None);
-                self.device.free_memory(ibm, None);
+                if let Some((vb, vbm)) = hw_vb {
+                    self.device.destroy_buffer(vb, None);
+                    self.device.free_memory(vbm, None);
+                }
+                if let Some((vb, vbm, ib, ibm)) = egui_buffers {
+                    self.device.destroy_buffer(vb, None);
+                    self.device.free_memory(vbm, None);
+                    self.device.destroy_buffer(ib, None);
+                    self.device.free_memory(ibm, None);
+                }
             }
 
             if matches!(
@@ -694,6 +879,15 @@ impl VulkanRenderer {
     }
 
     unsafe fn create_texture(&self, width: u32, height: u32) -> Result<TextureResource, VulkanError> {
+        self.create_texture_with_sampler(width, height, self.sampler)
+    }
+
+    unsafe fn create_texture_with_sampler(
+        &self,
+        width: u32,
+        height: u32,
+        sampler: vk::Sampler,
+    ) -> Result<TextureResource, VulkanError> {
         let img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM)
@@ -742,7 +936,7 @@ impl VulkanRenderer {
         let descriptor_set = self.device.allocate_descriptor_sets(&ds_alloc)?[0];
 
         let img_desc = [vk::DescriptorImageInfo::default()
-            .sampler(self.sampler)
+            .sampler(sampler)
             .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let write = [vk::WriteDescriptorSet::default()
@@ -1251,6 +1445,111 @@ impl VulkanRenderer {
         device.destroy_shader_module(fs, None);
         Ok((layout, pipeline))
     }
+
+    unsafe fn create_rsx_hw_pipeline(
+        device: &ash::Device,
+        render_pass: vk::RenderPass,
+        layout: vk::PipelineLayout,
+        mode: HwBlendMode,
+    ) -> Result<vk::Pipeline, VulkanError> {
+        let vs_code = spirv::build_egui_vert_spv();
+        let fs_code = spirv::build_egui_frag_spv();
+        let vs = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_code), None)?;
+        let fs = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fs_code), None)?;
+        let entry_name = CString::new("main").unwrap();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs)
+                .name(&entry_name),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs)
+                .name(&entry_name),
+        ];
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: std::mem::size_of::<HwVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 0,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 8,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2,
+                binding: 0,
+                format: vk::Format::R8G8B8A8_UNORM,
+                offset: 16,
+            },
+        ];
+        let v_in = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&binding)
+            .vertex_attribute_descriptions(&attrs);
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rast = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_att = [match mode {
+            HwBlendMode::Opaque => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            HwBlendMode::Alpha => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            HwBlendMode::Additive => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+        }];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&v_in)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp_state)
+            .rasterization_state(&rast)
+            .multisample_state(&ms)
+            .color_blend_state(&blend)
+            .dynamic_state(&dyn_info)
+            .layout(layout)
+            .render_pass(render_pass);
+        let pipeline = device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info], None)
+            .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+        device.destroy_shader_module(vs, None);
+        device.destroy_shader_module(fs, None);
+        Ok(pipeline)
+    }
 }
 
 impl Drop for VulkanRenderer {
@@ -1258,6 +1557,13 @@ impl Drop for VulkanRenderer {
         unsafe {
             let _ = self.device.device_wait_idle();
             if let Some(tex) = self.rsx_texture.take() {
+                self.destroy_texture(tex);
+            }
+            if let Some(tex) = self.rsx_white_tex.take() {
+                self.destroy_texture(tex);
+            }
+            let hw_texs: Vec<_> = self.rsx_hw_textures.drain().map(|(_, t)| t).collect();
+            for tex in hw_texs {
                 self.destroy_texture(tex);
             }
             let egui_texs: Vec<_> = self.egui_textures.drain().map(|(_, t)| t).collect();
@@ -1268,8 +1574,13 @@ impl Drop for VulkanRenderer {
             self.device.free_memory(self.blit_vb_mem, None);
             self.device.destroy_pipeline(self.blit_pipeline, None);
             self.device.destroy_pipeline_layout(self.blit_pipeline_layout, None);
+            self.device.destroy_pipeline(self.rsx_pipeline_opaque, None);
+            self.device.destroy_pipeline(self.rsx_pipeline_alpha, None);
+            self.device.destroy_pipeline(self.rsx_pipeline_additive, None);
             self.device.destroy_pipeline(self.egui_pipeline, None);
             self.device.destroy_pipeline_layout(self.egui_pipeline_layout, None);
+            self.device.destroy_sampler(self.rsx_sampler_repeat, None);
+            self.device.destroy_sampler(self.rsx_sampler_clamp, None);
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_descriptor_pool(self.descriptor_pool, None);
             self.device
