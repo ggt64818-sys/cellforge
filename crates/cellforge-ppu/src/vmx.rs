@@ -105,16 +105,73 @@ pub fn exec_mem(
             }
             state.vr[vr] = bytes_to_vr(b);
         }
-        // lvx
-        103 => {
+        // lvx / lvxl
+        103 | 359 => {
             let mut buf = [0u8; 16];
             mem.read_bytes(aligned_ea, &mut buf)?;
             state.vr[vr] = bytes_to_vr(buf);
         }
-        // stvx
-        231 => {
+        // stvx / stvxl
+        231 | 487 => {
             let buf = vr_to_bytes(state.vr[vr]);
             mem.write_bytes(aligned_ea, &buf)?;
+        }
+        // lvebx / lvehx / lvewx (loads element into aligned lane; other lanes undefined, we load full 16B quadword)
+        7 | 39 | 71 => {
+            let mut buf = [0u8; 16];
+            mem.read_bytes(aligned_ea, &mut buf)?;
+            state.vr[vr] = bytes_to_vr(buf);
+        }
+        // stvebx
+        135 => {
+            let buf = vr_to_bytes(state.vr[vr]);
+            mem.write_u8(ea, buf[(ea & 0xF) as usize])?;
+        }
+        // stvehx
+        167 => {
+            let buf = vr_to_bytes(state.vr[vr]);
+            let a = ea & !1;
+            let idx = (a & 0xF) as usize;
+            mem.write_bytes(a, &buf[idx..idx + 2])?;
+        }
+        // stvewx
+        199 => {
+            let buf = vr_to_bytes(state.vr[vr]);
+            let a = ea & !3;
+            let idx = (a & 0xF) as usize;
+            mem.write_bytes(a, &buf[idx..idx + 4])?;
+        }
+        // lvlx / lvlxl (Cell PPU unaligned load left)
+        519 | 775 => {
+            let eb = (ea & 0xF) as usize;
+            let n = 16 - eb;
+            let mut out = [0u8; 16];
+            mem.read_bytes(ea, &mut out[..n])?;
+            state.vr[vr] = bytes_to_vr(out);
+        }
+        // lvrx / lvrxl (Cell PPU unaligned load right)
+        551 | 807 => {
+            let eb = (ea & 0xF) as usize;
+            let mut out = [0u8; 16];
+            if eb > 0 {
+                mem.read_bytes(aligned_ea, &mut out[16 - eb..16])?;
+            }
+            state.vr[vr] = bytes_to_vr(out);
+        }
+        // stvlx / stvlxl (Cell PPU unaligned store left)
+        647 | 903 => {
+            let eb = (ea & 0xF) as usize;
+            let n = 16 - eb;
+            let buf = vr_to_bytes(state.vr[vr]);
+            mem.write_bytes(ea, &buf[..n])?;
+        }
+        // stvrx / stvrxl (Cell PPU unaligned store right)
+        679 | 935 => {
+            let eb = (ea & 0xF) as usize;
+            if eb > 0 {
+                let buf = vr_to_bytes(state.vr[vr]);
+                mem.write_bytes(aligned_ea, &buf[16 - eb..16])?;
+            }
         }
         _ => return Ok(StepOutcome::Unimplemented(insn)),
     }
@@ -151,6 +208,19 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             let mut out = [0u8; 16];
             for i in 0..16 {
                 let idx = (sel[i] & 0x1F) as usize;
+                out[i] = if idx < 16 { ab_a[idx] } else { ab_b[idx - 16] };
+            }
+            state.vr[vd] = bytes_to_vr(out);
+            return StepOutcome::Continue;
+        }
+        // vsldoi: vD = ((vA || vB) << (SHB * 8))[0..16]
+        44 => {
+            let shb = vc & 0xF;
+            let ab_a = vr_to_bytes(state.vr[va]);
+            let ab_b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                let idx = shb + i;
                 out[i] = if idx < 16 { ab_a[idx] } else { ab_b[idx - 16] };
             }
             state.vr[vd] = bytes_to_vr(out);

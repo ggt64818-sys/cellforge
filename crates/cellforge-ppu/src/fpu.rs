@@ -142,6 +142,8 @@ pub fn exec_indexed_load_store(
         663 => mem.write_u32(ea, (state.fpr[fr] as f32).to_bits())?,
         // stfdx
         727 => mem.write_u64(ea, state.fpr[fr].to_bits())?,
+        // stfiwx
+        983 => mem.write_u32(ea, state.fpr[fr].to_bits() as u32)?,
         _ => return Ok(StepOutcome::Unimplemented(insn)),
     }
     Ok(StepOutcome::Continue)

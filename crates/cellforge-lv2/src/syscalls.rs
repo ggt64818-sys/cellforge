@@ -223,6 +223,57 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 79_800_000;
             SyscallOutcome::Continue
         }
+        // sys_mmapper_allocate_address (330): (size, flags, alignment, *alloc_addr)
+        330 => {
+            let ret = sys_mmapper_allocate_address(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_free_address (331): (start_addr)
+        331 => {
+            let addr = args[0] as u32;
+            kernel.mmapper_addrs.remove(&addr);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_allocate_shared_memory (332): (ipc_key, size, flags, *mem_id)
+        332 => {
+            let ret = sys_mmapper_allocate_shared_memory(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_set_shared_memory_flag (333)
+        333 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_map_shared_memory (334): (start_addr, mem_id, flags)
+        334 => {
+            let ret = sys_mmapper_map_shared_memory(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_unmap_shared_memory (335)
+        335 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_change_address_access_right (336)
+        336 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_search_and_map (337): (start_addr, mem_id, flags, *alloc_addr)
+        337 => {
+            let ret = sys_mmapper_search_and_map(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_mmapper_get_shared_memory_attribute (338) / free_shared_memory (339)
+        338 | 339 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         // sys_memory_get_user_memory_size (352)
         352 => {
             let ret = sys_memory_get_user_memory_size(kernel, args[0], mem);
@@ -935,15 +986,12 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellGcmInit => {
-            let ret = match kernel.rsx.init_vram(mem) {
-                Ok(()) => CELL_OK,
-                Err(_) => CELL_ENOMEM,
-            };
+            let ret = hle_gcm_init(kernel, args, mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
         HleFunction::CellGcmGetConfiguration => {
-            let ret = hle_gcm_get_config(args[0], mem);
+            let ret = hle_gcm_get_config(kernel, args[0], mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
@@ -1076,8 +1124,50 @@ fn dispatch_hle(
         HleFunction::SysLwmutexCreate
         | HleFunction::SysLwmutexDestroy
         | HleFunction::SysLwmutexLock
-        | HleFunction::SysLwmutexUnlock => {
+        | HleFunction::SysLwmutexUnlock
+        | HleFunction::SysMmapperUnmapMemory
+        | HleFunction::SysMmapperFreeMemory
+        | HleFunction::SysInitializeTls => {
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysMmapperAllocateMemory => {
+            // (size, flags, *alloc_id) -> delegate to shm allocator with [0, size, flags, *alloc_id]
+            let shm_args = [0, args[0], args[1], args[2], 0, 0];
+            let ret = sys_mmapper_allocate_shared_memory(kernel, shm_args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysMmapperMapMemory => {
+            let ret = sys_mmapper_map_shared_memory(kernel, args, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysTimeGetSystemTime => {
+            let us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64;
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = us;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmAddressToOffset => {
+            let ret = hle_gcm_address_to_offset(kernel, args[0], args[1], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmInitDefaultFifoMode | HleFunction::CellGcmMapEaIoAddress => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmGetLabelAddress => {
+            const GCM_LABELS_ADDR: u32 = 0x2F91_0000;
+            if !mem.is_mapped(GCM_LABELS_ADDR, PAGE_SIZE) {
+                let _ = mem.map_region(GCM_LABELS_ADDR, PAGE_SIZE);
+            }
+            let idx = (args[0] as u32) & 0xFF;
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] =
+                u64::from(GCM_LABELS_ADDR + idx * 16);
             SyscallOutcome::Continue
         }
     }
@@ -1104,6 +1194,119 @@ fn sys_time_get_current_time(sec_ptr: u64, nsec_ptr: u64, mem: &MemoryBus) -> u6
         }
     }
     CELL_OK
+}
+
+fn sys_mmapper_allocate_address(
+    kernel: &mut Lv2Kernel,
+    args: [u64; 6],
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(size) = u32::try_from(args[0]) else {
+        return CELL_EINVAL;
+    };
+    let align_raw = u32::try_from(args[2]).unwrap_or(0x1000_0000);
+    let align = if align_raw.is_power_of_two() && align_raw >= PAGE_SIZE {
+        align_raw
+    } else {
+        0x1000_0000
+    };
+    let Ok(out_addr_ptr) = u32::try_from(args[3]) else {
+        return CELL_EFAULT;
+    };
+    if size == 0 || out_addr_ptr == 0 || !mem.is_mapped(out_addr_ptr, 4) {
+        return CELL_EFAULT;
+    }
+    let aligned = (kernel.next_mmapper_addr.saturating_add(align - 1)) & !(align - 1);
+    let Some(end) = aligned.checked_add(size) else {
+        return CELL_ENOMEM;
+    };
+    if end > 0xB000_0000 {
+        return CELL_ENOMEM;
+    }
+    kernel.next_mmapper_addr = end;
+    kernel.mmapper_addrs.insert(aligned, size);
+    if mem.write_u32(out_addr_ptr, aligned).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn sys_mmapper_allocate_shared_memory(
+    kernel: &mut Lv2Kernel,
+    args: [u64; 6],
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(size) = u32::try_from(args[1]) else {
+        return CELL_EINVAL;
+    };
+    let Ok(out_id_ptr) = u32::try_from(args[3]) else {
+        return CELL_EFAULT;
+    };
+    if size == 0 || out_id_ptr == 0 || !mem.is_mapped(out_id_ptr, 4) {
+        return CELL_EFAULT;
+    }
+    let id = kernel.next_shm_id;
+    kernel.next_shm_id = kernel.next_shm_id.wrapping_add(1).max(1);
+    let aligned_size = (size.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+    kernel.shm_blocks.insert(id, aligned_size);
+    if mem.write_u32(out_id_ptr, id).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn sys_mmapper_map_shared_memory(
+    kernel: &mut Lv2Kernel,
+    args: [u64; 6],
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(start_addr) = u32::try_from(args[0]) else {
+        return CELL_EINVAL;
+    };
+    let mem_id = args[1] as u32;
+    let Some(&size) = kernel.shm_blocks.get(&mem_id) else {
+        return CELL_ESRCH;
+    };
+    if !mem.is_mapped(start_addr, size) && mem.map_region(start_addr, size).is_err() {
+        return CELL_ENOMEM;
+    }
+    CELL_OK
+}
+
+fn sys_mmapper_search_and_map(
+    kernel: &mut Lv2Kernel,
+    args: [u64; 6],
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(start_addr) = u32::try_from(args[0]) else {
+        return CELL_EINVAL;
+    };
+    let mem_id = args[1] as u32;
+    let Ok(out_addr_ptr) = u32::try_from(args[3]) else {
+        return CELL_EFAULT;
+    };
+    let Some(&size) = kernel.shm_blocks.get(&mem_id) else {
+        return CELL_ESRCH;
+    };
+    if out_addr_ptr == 0 || !mem.is_mapped(out_addr_ptr, 4) {
+        return CELL_EFAULT;
+    }
+    let region_size = kernel.mmapper_addrs.get(&start_addr).copied().unwrap_or(0x1000_0000);
+    let mut cursor = start_addr;
+    let limit = start_addr.saturating_add(region_size);
+    while cursor.saturating_add(size) <= limit {
+        if !mem.is_mapped(cursor, size) {
+            if mem.map_region(cursor, size).is_err() {
+                return CELL_ENOMEM;
+            }
+            if mem.write_u32(out_addr_ptr, cursor).is_err() {
+                return CELL_EFAULT;
+            }
+            return CELL_OK;
+        }
+        cursor = cursor.saturating_add(PAGE_SIZE);
+    }
+    CELL_ENOMEM
 }
 
 fn sys_memory_get_user_memory_size(kernel: &Lv2Kernel, out_ptr: u64, mem: &MemoryBus) -> u64 {
@@ -1265,7 +1468,70 @@ fn hle_sysutil_get_param_int(id: u32, out_ptr: u64, mem: &MemoryBus) -> u64 {
     CELL_OK
 }
 
-fn hle_gcm_get_config(out_ptr: u64, mem: &MemoryBus) -> u64 {
+const GCM_CTX_ADDR: u32 = 0x2F90_0000;
+
+fn hle_gcm_init(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
+    if kernel.rsx.init_vram(mem).is_err() {
+        return CELL_ENOMEM;
+    }
+    let ctx_ptr_out = u32::try_from(args[0]).unwrap_or(0);
+    let cmd_size = u32::try_from(args[1]).unwrap_or(0x40000);
+    let io_size = u32::try_from(args[2]).unwrap_or(0x0010_0000);
+    let io_addr = u32::try_from(args[3]).unwrap_or(0);
+
+    if io_addr != 0 {
+        kernel.gcm_io_address = io_addr;
+        kernel.gcm_io_size = io_size;
+        if ctx_ptr_out != 0 && mem.is_mapped(ctx_ptr_out, 4) {
+            if !mem.is_mapped(GCM_CTX_ADDR, PAGE_SIZE)
+                && mem.map_region(GCM_CTX_ADDR, PAGE_SIZE).is_err()
+            {
+                return CELL_ENOMEM;
+            }
+            let begin = io_addr;
+            let end = io_addr.saturating_add(cmd_size.saturating_sub(4));
+            let _ = mem.write_u32(GCM_CTX_ADDR, begin);
+            let _ = mem.write_u32(GCM_CTX_ADDR + 4, end);
+            let _ = mem.write_u32(GCM_CTX_ADDR + 8, begin); // current
+            let _ = mem.write_u32(GCM_CTX_ADDR + 12, 0); // callback
+            let _ = mem.write_u32(ctx_ptr_out, GCM_CTX_ADDR);
+        }
+    }
+    CELL_OK
+}
+
+fn hle_gcm_address_to_offset(
+    kernel: &Lv2Kernel,
+    address: u64,
+    out_offset_ptr: u64,
+    mem: &MemoryBus,
+) -> u64 {
+    let Ok(addr) = u32::try_from(address) else {
+        return CELL_EINVAL;
+    };
+    let Ok(out_ptr) = u32::try_from(out_offset_ptr) else {
+        return CELL_EFAULT;
+    };
+    if out_ptr == 0 || !mem.is_mapped(out_ptr, 4) {
+        return CELL_EFAULT;
+    }
+    let offset = if addr >= RSX_VRAM_BASE && addr < RSX_VRAM_BASE.saturating_add(0x1000_0000) {
+        addr - RSX_VRAM_BASE
+    } else if kernel.gcm_io_address != 0
+        && addr >= kernel.gcm_io_address
+        && addr < kernel.gcm_io_address.saturating_add(kernel.gcm_io_size)
+    {
+        addr - kernel.gcm_io_address
+    } else {
+        addr
+    };
+    if mem.write_u32(out_ptr, offset).is_err() {
+        return CELL_EFAULT;
+    }
+    CELL_OK
+}
+
+fn hle_gcm_get_config(kernel: &Lv2Kernel, out_ptr: u64, mem: &MemoryBus) -> u64 {
     let Ok(addr) = u32::try_from(out_ptr) else {
         return CELL_EFAULT;
     };
@@ -1274,9 +1540,9 @@ fn hle_gcm_get_config(out_ptr: u64, mem: &MemoryBus) -> u64 {
     }
     let mut buf = [0u8; 24];
     buf[0..4].copy_from_slice(&RSX_VRAM_BASE.to_be_bytes());
-    buf[4..8].copy_from_slice(&0x0000_0000u32.to_be_bytes()); // ioAddress
+    buf[4..8].copy_from_slice(&kernel.gcm_io_address.to_be_bytes()); // ioAddress
     buf[8..12].copy_from_slice(&RSX_VRAM_INITIAL_SIZE.to_be_bytes());
-    buf[12..16].copy_from_slice(&0x0010_0000u32.to_be_bytes()); // ioSize
+    buf[12..16].copy_from_slice(&kernel.gcm_io_size.to_be_bytes()); // ioSize
     buf[16..20].copy_from_slice(&650_000_000u32.to_be_bytes()); // memoryFrequency
     buf[20..24].copy_from_slice(&500_000_000u32.to_be_bytes()); // coreFrequency
     if mem.write_bytes(addr, &buf).is_err() {

@@ -297,11 +297,56 @@ impl PpuBackend for PpuInterpreter {
                     _ => return Ok(StepOutcome::Unimplemented(insn)),
                 }
             }
+            // rlwimi / rlwimi.
+            20 => {
+                let rs = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                let sh = bits(insn, 16, 20);
+                let mb = bits(insn, 21, 25);
+                let me = bits(insn, 26, 30);
+                let rc = bits(insn, 31, 31) != 0;
+                let rot32 = (state.gpr[rs] as u32).rotate_left(sh);
+                let rot64 = (u64::from(rot32) << 32) | u64::from(rot32);
+                let m32 = mask32(mb, me);
+                let mask64 = if mb <= me {
+                    u64::from(m32)
+                } else {
+                    (u64::from(u32::MAX) << 32) | u64::from(m32)
+                };
+                let res = (rot64 & mask64) | (state.gpr[ra] & !mask64);
+                state.gpr[ra] = res;
+                if rc {
+                    update_cr0(state, res);
+                }
+                state.pc = next_pc;
+            }
             // rlwinm / rlwinm.
             21 => {
                 let rs = bits(insn, 6, 10) as usize;
                 let ra = bits(insn, 11, 15) as usize;
                 let sh = bits(insn, 16, 20);
+                let mb = bits(insn, 21, 25);
+                let me = bits(insn, 26, 30);
+                let rc = bits(insn, 31, 31) != 0;
+                let rot = (state.gpr[rs] as u32).rotate_left(sh);
+                let lo = u64::from(rot & mask32(mb, me));
+                let res = if mb <= me {
+                    lo
+                } else {
+                    (u64::from(rot) << 32) | lo
+                };
+                state.gpr[ra] = res;
+                if rc {
+                    update_cr0(state, res);
+                }
+                state.pc = next_pc;
+            }
+            // rlwnm / rlwnm.
+            23 => {
+                let rs = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                let rb = bits(insn, 16, 20) as usize;
+                let sh = (state.gpr[rb] & 0x1F) as u32;
                 let mb = bits(insn, 21, 25);
                 let me = bits(insn, 26, 30);
                 let rc = bits(insn, 31, 31) != 0;
@@ -436,8 +481,9 @@ impl PpuBackend for PpuInterpreter {
                         }
                         state.set_cr_field(bf, f);
                     }
-                    // VMX loads/stores: lvsl, lvsr, lvx, stvx
-                    6 | 38 | 103 | 231 => {
+                    // VMX loads/stores: lvsl, lvsr, lve*, lvx/lvxl, stve*, stvx/stvxl, lvlx/lvrx/stvlx/stvrx
+                    6 | 7 | 38 | 39 | 71 | 103 | 135 | 167 | 199 | 231 | 359 | 487 | 519 | 551
+                    | 647 | 679 | 775 | 807 | 903 | 935 => {
                         if let out @ StepOutcome::Unimplemented(_) =
                             vmx::exec_mem(insn, xo, state, mem)?
                         {
@@ -744,8 +790,8 @@ impl PpuBackend for PpuInterpreter {
                             update_cr0(state, res);
                         }
                     }
-                    // FPU indexed loads/stores: lfsx, lfdx, stfsx, stfdx
-                    535 | 599 | 663 | 727 => {
+                    // FPU indexed loads/stores: lfsx, lfdx, stfsx, stfdx, stfiwx
+                    535 | 599 | 663 | 727 | 983 => {
                         if let out @ StepOutcome::Unimplemented(_) =
                             fpu::exec_indexed_load_store(insn, xo, state, mem)?
                         {
@@ -1051,6 +1097,19 @@ impl PpuBackend for PpuInterpreter {
                 state.gpr[rt] = u64::from(mem.read_u8(addr)?);
                 state.pc = next_pc;
             }
+            // lbzu
+            35 => {
+                let rt = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                if ra == 0 || ra == rt {
+                    return Ok(StepOutcome::Unimplemented(insn));
+                }
+                let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
+                let addr = state.gpr[ra].wrapping_add(d as u64);
+                state.gpr[rt] = u64::from(mem.read_u8(ea_to_u32(addr)?)?);
+                state.gpr[ra] = addr;
+                state.pc = next_pc;
+            }
             // stw
             36 => {
                 let rs = bits(insn, 6, 10) as usize;
@@ -1082,6 +1141,19 @@ impl PpuBackend for PpuInterpreter {
                 mem.write_u8(addr, state.gpr[rs] as u8)?;
                 state.pc = next_pc;
             }
+            // stbu
+            39 => {
+                let rs = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                if ra == 0 {
+                    return Ok(StepOutcome::Unimplemented(insn));
+                }
+                let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
+                let addr = state.gpr[ra].wrapping_add(d as u64);
+                mem.write_u8(ea_to_u32(addr)?, state.gpr[rs] as u8)?;
+                state.gpr[ra] = addr;
+                state.pc = next_pc;
+            }
             // lhz
             40 => {
                 let rt = bits(insn, 6, 10) as usize;
@@ -1089,6 +1161,19 @@ impl PpuBackend for PpuInterpreter {
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
                 let addr = ea_base(state, ra, d)?;
                 state.gpr[rt] = u64::from(mem.read_u16(addr)?);
+                state.pc = next_pc;
+            }
+            // lhzu
+            41 => {
+                let rt = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                if ra == 0 || ra == rt {
+                    return Ok(StepOutcome::Unimplemented(insn));
+                }
+                let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
+                let addr = state.gpr[ra].wrapping_add(d as u64);
+                state.gpr[rt] = u64::from(mem.read_u16(ea_to_u32(addr)?)?);
+                state.gpr[ra] = addr;
                 state.pc = next_pc;
             }
             // lha
@@ -1100,6 +1185,19 @@ impl PpuBackend for PpuInterpreter {
                 state.gpr[rt] = i64::from(mem.read_u16(addr)? as i16) as u64;
                 state.pc = next_pc;
             }
+            // lhau
+            43 => {
+                let rt = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                if ra == 0 || ra == rt {
+                    return Ok(StepOutcome::Unimplemented(insn));
+                }
+                let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
+                let addr = state.gpr[ra].wrapping_add(d as u64);
+                state.gpr[rt] = i64::from(mem.read_u16(ea_to_u32(addr)?)? as i16) as u64;
+                state.gpr[ra] = addr;
+                state.pc = next_pc;
+            }
             // sth
             44 => {
                 let rs = bits(insn, 6, 10) as usize;
@@ -1107,6 +1205,19 @@ impl PpuBackend for PpuInterpreter {
                 let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
                 let addr = ea_base(state, ra, d)?;
                 mem.write_u16(addr, state.gpr[rs] as u16)?;
+                state.pc = next_pc;
+            }
+            // sthu
+            45 => {
+                let rs = bits(insn, 6, 10) as usize;
+                let ra = bits(insn, 11, 15) as usize;
+                if ra == 0 {
+                    return Ok(StepOutcome::Unimplemented(insn));
+                }
+                let d = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i64;
+                let addr = state.gpr[ra].wrapping_add(d as u64);
+                mem.write_u16(ea_to_u32(addr)?, state.gpr[rs] as u16)?;
+                state.gpr[ra] = addr;
                 state.pc = next_pc;
             }
             // FPU load/store (lfs/lfsu/lfd/lfdu/stfs/stfsu/stfd/stfdu)
