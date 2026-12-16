@@ -140,9 +140,10 @@ fn main() -> ExitCode {
                     }
                 }
                 print!("{}", session.tty_output());
+                let stats = session.rsx_stats();
                 eprintln!(
-                    "[CELLFORGE] Completed {flips}/{target_flips} flips in {} steps",
-                    session.steps
+                    "[CELLFORGE] Completed {flips}/{target_flips} flips in {} steps (RSX FIFO cmds: {})",
+                    session.steps, stats.fifo_commands
                 );
                 return if flips >= target_flips {
                     ExitCode::SUCCESS

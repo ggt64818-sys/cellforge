@@ -189,6 +189,9 @@ impl EmulatorSession {
         if let Some(reason) = &self.halted {
             return Some(reason.clone());
         }
+        if (self.steps & 0xFFF) == 0 {
+            self.kernel.poll_rsx_fifo(&self.mem);
+        }
 
         let tid = match self.kernel.schedule_next() {
             ScheduleState::Running(tid) => tid,

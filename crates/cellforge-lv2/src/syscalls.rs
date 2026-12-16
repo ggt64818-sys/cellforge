@@ -1032,6 +1032,7 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellGcmSetFlip => {
+            drain_gcm_fifo(kernel, mem);
             let ret = match kernel.rsx.flip(mem, u32::from(args[0] as u8)) {
                 Ok(()) => CELL_OK,
                 Err(_) => CELL_EINVAL,
@@ -1040,6 +1041,7 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellGcmGetFlipStatus => {
+            drain_gcm_fifo(kernel, mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] =
                 u64::from(kernel.rsx.flip_status);
             SyscallOutcome::Continue
@@ -1050,6 +1052,7 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellGcmSetWaitFlip => {
+            drain_gcm_fifo(kernel, mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
@@ -1296,6 +1299,7 @@ fn dispatch_hle(
         }
         HleFunction::CellGcmSetFlipCommand => {
             // _cellGcmSetFlipCommand(CellGcmContextData* ctx, uint8_t id)
+            drain_gcm_fifo(kernel, mem);
             let buf_id = u32::from(args[1] as u8);
             let _ = kernel.rsx.flip(mem, buf_id);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
@@ -1635,6 +1639,42 @@ fn hle_sysutil_get_param_int(id: u32, out_ptr: u64, mem: &MemoryBus) -> u64 {
 }
 
 const GCM_CTX_ADDR: u32 = 0x2F90_0000;
+const GCM_CTRL_ADDR: u32 = 0x2F92_0000;
+
+pub(crate) fn drain_gcm_fifo(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    let io_base = kernel.gcm_io_address;
+    if io_base == 0 || !mem.is_mapped(GCM_CTRL_ADDR, 12) {
+        return;
+    }
+    kernel.rsx.io_base = io_base;
+    let Ok(ctrl_put) = mem.read_u32(GCM_CTRL_ADDR) else {
+        return;
+    };
+    let Ok(ctrl_get) = mem.read_u32(GCM_CTRL_ADDR + 4) else {
+        return;
+    };
+    // Also check CellGcmContextData->current in case game wrote commands before updating control->put
+    let mut put_off = ctrl_put;
+    if mem.is_mapped(GCM_CTX_ADDR, 12) {
+        if let (Ok(begin), Ok(current)) = (mem.read_u32(GCM_CTX_ADDR), mem.read_u32(GCM_CTX_ADDR + 8)) {
+            if current >= io_base && current >= begin {
+                let cur_off = current - io_base;
+                if cur_off > put_off && cur_off < kernel.gcm_io_size {
+                    put_off = cur_off;
+                }
+            }
+        }
+    }
+    if put_off == ctrl_get || put_off >= kernel.gcm_io_size || ctrl_get >= kernel.gcm_io_size {
+        return;
+    }
+    let get_addr = io_base.wrapping_add(ctrl_get);
+    let put_addr = io_base.wrapping_add(put_off);
+    let new_get_addr = kernel.rsx.process_fifo(mem, get_addr, put_addr, 250_000);
+    let new_get_off = new_get_addr.wrapping_sub(io_base);
+    let _ = mem.write_u32(GCM_CTRL_ADDR + 4, new_get_off);
+    let _ = mem.write_u32(GCM_CTRL_ADDR, new_get_off);
+}
 
 fn hle_gcm_init(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
     if kernel.rsx.init_vram(mem).is_err() {

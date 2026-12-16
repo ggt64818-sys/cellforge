@@ -9,7 +9,8 @@ use thiserror::Error;
 
 pub const RSX_VRAM_BASE: u32 = 0xC000_0000;
 pub const RSX_VRAM_APERTURE_SIZE: u32 = 256 * 1024 * 1024; // 256 MiB RSX VRAM aperture (0xC000_0000..0xD000_0000)
-pub const RSX_VRAM_INITIAL_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB committed for 2D / early 3D
+pub const RSX_VRAM_INITIAL_SIZE: u32 = 64 * 1024 * 1024; // 64 MiB committed for 720p 2D/2.5D games
+pub const RSX_LABELS_ADDR: u32 = 0x2F91_0000;
 
 #[derive(Debug, Error)]
 pub enum RsxError {
@@ -66,6 +67,8 @@ pub struct RsxEngine {
     pub cur_attr_idx: usize,
     pub cur_attr_comp: usize,
     pub immediate_verts: Vec<raster::RsxVertex>,
+    pub io_base: u32,
+    pub semaphore_offset: u32,
 }
 
 impl Default for RsxEngine {
@@ -97,6 +100,8 @@ impl RsxEngine {
             cur_attr_idx: 0,
             cur_attr_comp: 0,
             immediate_verts: Vec::new(),
+            io_base: 0,
+            semaphore_offset: 0,
         }
     }
 

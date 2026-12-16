@@ -2,7 +2,7 @@
 
 use cellforge_memory::MemoryBus;
 
-use crate::{RsxEngine, RSX_VRAM_BASE};
+use crate::{RsxEngine, RSX_LABELS_ADDR, RSX_VRAM_BASE};
 
 // NV4097 method registers (byte offsets)
 pub const NV4097_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0200;
@@ -21,6 +21,9 @@ pub const NV4097_SET_TEXTURE_FORMAT: u32 = 0x1A04;
 pub const NV4097_SET_TEXTURE_CONTROL0: u32 = 0x1A0C;
 pub const NV4097_SET_TEXTURE_IMAGE_RECT: u32 = 0x1A18;
 pub const NV4097_SET_VERTEX_DATA4F_M: u32 = 0x1C00;
+pub const NV4097_SET_SEMAPHORE_OFFSET: u32 = 0x1D6C;
+pub const NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE: u32 = 0x1D70;
+pub const NV4097_TEXTURE_READ_SEMAPHORE_RELEASE: u32 = 0x1D74;
 pub const NV4097_SET_COLOR_CLEAR_VALUE: u32 = 0x1D90;
 pub const NV4097_CLEAR_SURFACE: u32 = 0x1D94;
 
@@ -48,16 +51,21 @@ pub fn process_fifo(
         get = get.wrapping_add(4);
         executed += 1;
 
+        let base = if rsx.io_base != 0 {
+            rsx.io_base
+        } else {
+            RSX_VRAM_BASE
+        };
         if (cmd & CELL_GCM_METHOD_FLAG_JUMP) != 0 {
             let target = cmd & 0x1FFF_FFFC;
-            get = RSX_VRAM_BASE.wrapping_add(target);
+            get = base.wrapping_add(target);
             continue;
         }
         if (cmd & CELL_GCM_METHOD_FLAG_CALL) != 0 {
             if call_stack.len() < 16 {
                 call_stack.push(get);
                 let target = cmd & 0xFFFF_FFFC;
-                get = RSX_VRAM_BASE.wrapping_add(target);
+                get = base.wrapping_add(target);
             }
             continue;
         }
@@ -173,6 +181,17 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                 8 if comp < 2 => rsx.cur_vertex.uv[comp] = val,
                 _ => {}
             }
+        }
+        NV4097_SET_SEMAPHORE_OFFSET => {
+            rsx.semaphore_offset = arg & 0xFFF;
+        }
+        NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE => {
+            let addr = RSX_LABELS_ADDR.wrapping_add(rsx.semaphore_offset);
+            let _ = mem.write_u32(addr, arg.swap_bytes());
+        }
+        NV4097_TEXTURE_READ_SEMAPHORE_RELEASE => {
+            let addr = RSX_LABELS_ADDR.wrapping_add(rsx.semaphore_offset);
+            let _ = mem.write_u32(addr, arg);
         }
         NV4097_SET_COLOR_CLEAR_VALUE => {
             rsx.clear_color_argb = arg;

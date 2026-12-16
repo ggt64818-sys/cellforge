@@ -126,6 +126,10 @@ impl Lv2Kernel {
         syscalls::dispatch(self, state, mem)
     }
 
+    pub fn poll_rsx_fifo(&mut self, mem: &MemoryBus) {
+        syscalls::drain_gcm_fifo(self, mem);
+    }
+
     pub fn tty_output(&self) -> &str {
         &self.tty_buffer
     }
