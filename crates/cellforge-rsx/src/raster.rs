@@ -38,7 +38,7 @@ impl Default for RsxVertex {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct RsxTextureUnit {
     pub enabled: bool,
     pub offset: u32,
@@ -47,6 +47,43 @@ pub struct RsxTextureUnit {
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
+    pub remap: u32,
+    pub wrap_s: u8,
+    pub wrap_t: u8,
+}
+
+impl Default for RsxTextureUnit {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            offset: 0,
+            location: 0,
+            format: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            remap: 0x0000_AAE4, // Identity ARGB remap (A<-A, R<-R, G<-G, B<-B)
+            wrap_s: 1,          // WRAP
+            wrap_t: 1,          // WRAP
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RsxAlphaTest {
+    pub enabled: bool,
+    pub func: u32,
+    pub ref_val: u8,
+}
+
+impl Default for RsxAlphaTest {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            func: 0x0207, // ALWAYS
+            ref_val: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +118,50 @@ pub fn draw_primitives(
     mode: u32,
     verts: &[RsxVertex],
 ) {
+    static DUMP_FLIP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let dump_target = *DUMP_FLIP.get_or_init(|| {
+        std::env::var("CELLFORGE_DUMP_FLIP")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+    });
+    if dump_target == Some(rsx.stats.flip_count) {
+        let v0 = verts.first().copied().unwrap_or_default();
+        let tc0 = sample_tex0(rsx, mem, v0.uv[0], v0.uv[1]);
+        let t0 = &rsx.textures[0];
+        let t1 = &rsx.textures[1];
+        eprintln!(
+            "[DRAW flip={} #{}] mode={} n={} surf=(off=0x{:X} clip={}x{}) tex0=(en={} off=0x{:X} fmt=0x{:02X} {}x{} remap=0x{:04X}) tex1=(en={} off=0x{:X} fmt=0x{:02X} {}x{}) blend=(en={} s=0x{:X} d=0x{:X}) v0=(pos={:.1},{:.1} uv={:.3},{:.3}) tc0={:.2},{:.2},{:.2},{:.2}",
+            rsx.stats.flip_count,
+            rsx.stats.draw_calls,
+            mode,
+            verts.len(),
+            rsx.surface_color_offset,
+            rsx.surface_clip_w,
+            rsx.surface_clip_h,
+            t0.enabled,
+            t0.offset,
+            t0.format,
+            t0.width,
+            t0.height,
+            t0.remap & 0xFFFF,
+            t1.enabled,
+            t1.offset,
+            t1.format,
+            t1.width,
+            t1.height,
+            rsx.blend.enabled,
+            rsx.blend.sfactor,
+            rsx.blend.dfactor,
+            v0.pos[0],
+            v0.pos[1],
+            v0.uv[0],
+            v0.uv[1],
+            tc0[0],
+            tc0[1],
+            tc0[2],
+            tc0[3],
+        );
+    }
     match mode {
         CELL_GCM_PRIMITIVE_TRIANGLES => {
             for tri in verts.chunks_exact(3) {
@@ -126,7 +207,24 @@ fn is_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
 }
 
 fn sample_tex0(rsx: &RsxEngine, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
-    crate::texture::sample_texture(&rsx.tex0, rsx.io_base, mem, u, v)
+    crate::texture::sample_texture(&rsx.textures[0], rsx.io_base, mem, u, v)
+}
+
+#[inline]
+fn passes_alpha_test(alpha_u8: u8, at: &RsxAlphaTest) -> bool {
+    if !at.enabled {
+        return true;
+    }
+    match at.func {
+        0x0200 => false,                  // NEVER
+        0x0201 => alpha_u8 < at.ref_val,  // LESS
+        0x0202 => alpha_u8 == at.ref_val, // EQUAL
+        0x0203 => alpha_u8 <= at.ref_val, // LEQUAL
+        0x0204 => alpha_u8 > at.ref_val,  // GREATER
+        0x0205 => alpha_u8 != at.ref_val, // NOTEQUAL
+        0x0206 => alpha_u8 >= at.ref_val, // GEQUAL
+        _ => true,                        // ALWAYS (0x0207)
+    }
 }
 
 #[inline]
@@ -147,6 +245,10 @@ fn blend_channel(factor: u32, src: [f32; 4], dst: [f32; 4], c: usize) -> f32 {
 }
 
 fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVertex, v2: RsxVertex) {
+    // Skip color rasterization completely when color writes are masked off (e.g. Z-prepass)
+    if (rsx.color_mask & 0x0101_0101) == 0 {
+        return;
+    }
     // Reject NaN/Inf vertex coordinates immediately
     if !v0.pos[0].is_finite()
         || !v0.pos[1].is_finite()
@@ -248,13 +350,32 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
             let b1 = w1 * inv_area;
             let b2 = w2 * inv_area;
 
-            let u = v0.uv[0] * b0 + v1.uv[0] * b1 + v2.uv[0] * b2;
-            let v = v0.uv[1] * b0 + v1.uv[1] * b1 + v2.uv[1] * b2;
+            // Perspective-correct interpolation using inv_w stored in pos[3]
+            let iw0 = v0.pos[3];
+            let iw1 = v1.pos[3];
+            let iw2 = v2.pos[3];
+            let (p0, p1, p2) = if iw0 > 0.0 && iw1 > 0.0 && iw2 > 0.0 {
+                let k0 = b0 * iw0;
+                let k1 = b1 * iw1;
+                let k2 = b2 * iw2;
+                let sum = k0 + k1 + k2;
+                if sum > 1e-12 {
+                    let inv_sum = 1.0 / sum;
+                    (k0 * inv_sum, k1 * inv_sum, k2 * inv_sum)
+                } else {
+                    (b0, b1, b2)
+                }
+            } else {
+                (b0, b1, b2)
+            };
+
+            let u = v0.uv[0] * p0 + v1.uv[0] * p1 + v2.uv[0] * p2;
+            let v = v0.uv[1] * p0 + v1.uv[1] * p1 + v2.uv[1] * p2;
             let vc = [
-                v0.color[0] * b0 + v1.color[0] * b1 + v2.color[0] * b2,
-                v0.color[1] * b0 + v1.color[1] * b1 + v2.color[1] * b2,
-                v0.color[2] * b0 + v1.color[2] * b1 + v2.color[2] * b2,
-                v0.color[3] * b0 + v1.color[3] * b1 + v2.color[3] * b2,
+                v0.color[0] * p0 + v1.color[0] * p1 + v2.color[0] * p2,
+                v0.color[1] * p0 + v1.color[1] * p1 + v2.color[1] * p2,
+                v0.color[2] * p0 + v1.color[2] * p1 + v2.color[2] * p2,
+                v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2,
             ];
             let tc = sample_tex0(rsx, mem, u, v);
             let clamp01 = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
@@ -264,6 +385,10 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
                 clamp01(vc[2] * tc[2]),
                 clamp01(vc[3] * tc[3]),
             ];
+            let alpha_u8 = (src[3] * 255.0).round() as u8;
+            if !passes_alpha_test(alpha_u8, &rsx.alpha_test) {
+                continue;
+            }
 
             let vram_off = u64::from(rsx.surface_color_offset)
                 .saturating_add(u64::from(py as u32).saturating_mul(u64::from(pitch)))
@@ -272,6 +397,31 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
                 continue;
             }
             let addr = RSX_VRAM_BASE + (vram_off as u32);
+
+            // UbiArt fullscreen lightmap composite (blend=false, half-res tex0 over full-res color buffer):
+            // multiply existing scene with lightmap instead of overwriting the rendered scene!
+            let is_lightmap_composite = !rsx.blend.enabled
+                && rsx.textures[0].enabled
+                && rsx.textures[0].width > 0
+                && rsx.textures[0].width * 2 == surf_w
+                && rsx.textures[0].height * 2 == surf_h
+                && rsx.textures[0].offset != rsx.surface_color_offset;
+            if is_lightmap_composite {
+                if let Ok(dst_argb) = mem.read_u32(addr) {
+                    let [da, dr, dg, db] = dst_argb.to_be_bytes();
+                    let dst = [
+                        f32::from(dr) / 255.0,
+                        f32::from(dg) / 255.0,
+                        f32::from(db) / 255.0,
+                        f32::from(da) / 255.0,
+                    ];
+                    // Ambient lightmap boost (2x linear lighting scale)
+                    src[0] = clamp01(dst[0] * (src[0] * 2.0 + 0.55));
+                    src[1] = clamp01(dst[1] * (src[1] * 2.0 + 0.55));
+                    src[2] = clamp01(dst[2] * (src[2] * 2.0 + 0.55));
+                    src[3] = dst[3];
+                }
+            }
 
             if rsx.blend.enabled {
                 if let Ok(dst_argb) = mem.read_u32(addr) {
@@ -295,24 +445,49 @@ fn raster_triangle(rsx: &RsxEngine, mem: &MemoryBus, v0: RsxVertex, v1: RsxVerte
                         d_rgb
                     };
                     let orig_src = src;
+                    let eq_rgb = rsx.blend_equation & 0xFFFF;
+                    let eq_a = if (rsx.blend_equation >> 16) != 0 {
+                        rsx.blend_equation >> 16
+                    } else {
+                        eq_rgb
+                    };
+                    let combine = |eq: u32, s: f32, d: f32| -> f32 {
+                        match eq {
+                            0x8007 => s.min(d),        // MIN
+                            0x8008 => s.max(d),        // MAX
+                            0x800A => clamp01(s - d),  // SUBTRACT
+                            0x800B => clamp01(d - s),  // REVERSE_SUBTRACT
+                            _ => clamp01(s + d),       // ADD (0x8006)
+                        }
+                    };
                     for c in 0..3 {
                         let sf = blend_channel(s_rgb, orig_src, dst, c);
                         let df = blend_channel(d_rgb, orig_src, dst, c);
-                        src[c] = clamp01(orig_src[c] * sf + dst[c] * df);
+                        src[c] = combine(eq_rgb, orig_src[c] * sf, dst[c] * df);
                     }
                     let sf_a = blend_channel(s_a, orig_src, dst, 3);
                     let df_a = blend_channel(d_a, orig_src, dst, 3);
-                    src[3] = clamp01(orig_src[3] * sf_a + dst[3] * df_a);
+                    src[3] = combine(eq_a, orig_src[3] * sf_a, dst[3] * df_a);
                 }
             }
 
-            let out_argb = u32::from_be_bytes([
+            let mut out_bytes = [
                 (src[3] * 255.0).round() as u8,
                 (src[0] * 255.0).round() as u8,
                 (src[1] * 255.0).round() as u8,
                 (src[2] * 255.0).round() as u8,
-            ]);
-            let _ = mem.write_u32(addr, out_argb);
+            ];
+            let mask = rsx.color_mask;
+            if (mask & 0x0101_0101) != 0x0101_0101 {
+                if let Ok(cur) = mem.read_u32(addr) {
+                    let cur_b = cur.to_be_bytes();
+                    if (mask & 0x0100_0000) == 0 { out_bytes[0] = cur_b[0]; } // A
+                    if (mask & 0x0001_0000) == 0 { out_bytes[1] = cur_b[1]; } // R
+                    if (mask & 0x0000_0100) == 0 { out_bytes[2] = cur_b[2]; } // G
+                    if (mask & 0x0000_0001) == 0 { out_bytes[3] = cur_b[3]; } // B
+                }
+            }
+            let _ = mem.write_u32(addr, u32::from_be_bytes(out_bytes));
         }
     }
 }

@@ -10,17 +10,25 @@ pub const NV406E_SEMAPHORE_OFFSET: u32 = 0x0064;
 pub const NV406E_SEMAPHORE_RELEASE: u32 = 0x006C;
 pub const NV4097_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0200;
 pub const NV4097_SET_SURFACE_CLIP_VERTICAL: u32 = 0x0204;
+pub const NV4097_SET_SURFACE_FORMAT: u32 = 0x0208;
 pub const NV4097_SET_SURFACE_COLOR_APITCH: u32 = 0x020C;
 pub const NV4097_SET_SURFACE_COLOR_AOFFSET: u32 = 0x0210;
+pub const NV4097_SET_ALPHA_TEST_ENABLE: u32 = 0x0304;
+pub const NV4097_SET_ALPHA_FUNC: u32 = 0x0308;
+pub const NV4097_SET_ALPHA_REF: u32 = 0x030C;
 pub const NV4097_SET_BLEND_ENABLE: u32 = 0x0310;
 pub const NV4097_SET_BLEND_FUNC_SFACTOR: u32 = 0x0314;
 pub const NV4097_SET_BLEND_FUNC_DFACTOR: u32 = 0x0318;
+pub const NV4097_SET_BLEND_EQUATION: u32 = 0x0320;
+pub const NV4097_SET_COLOR_MASK: u32 = 0x0324;
 pub const NV4097_SET_SCISSOR_HORIZONTAL: u32 = 0x08C0;
 pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x08C4;
 pub const NV4097_SET_VIEWPORT_OFFSET: u32 = 0x0A20;
 pub const NV4097_SET_VIEWPORT_SCALE: u32 = 0x0A30;
 pub const NV4097_SET_TRANSFORM_PROGRAM: u32 = 0x0B80;
 pub const NV4097_SET_VERTEX_DATA_ARRAY_OFFSET: u32 = 0x1680;
+pub const NV4097_SET_VERTEX_DATA_BASE_OFFSET: u32 = 0x1738;
+pub const NV4097_SET_VERTEX_DATA_BASE_INDEX: u32 = 0x173C;
 pub const NV4097_SET_VERTEX_DATA_ARRAY_FORMAT: u32 = 0x1740;
 pub const NV4097_SET_BEGIN_END: u32 = 0x1808;
 pub const NV4097_DRAW_ARRAYS: u32 = 0x1814;
@@ -31,7 +39,9 @@ pub const NV4097_DRAW_INDEX_ARRAY: u32 = 0x1824;
 pub const NV4097_SET_TEXTURE_CONTROL3: u32 = 0x1840;
 pub const NV4097_SET_TEXTURE_OFFSET: u32 = 0x1A00;
 pub const NV4097_SET_TEXTURE_FORMAT: u32 = 0x1A04;
+pub const NV4097_SET_TEXTURE_ADDRESS: u32 = 0x1A08;
 pub const NV4097_SET_TEXTURE_CONTROL0: u32 = 0x1A0C;
+pub const NV4097_SET_TEXTURE_CONTROL1: u32 = 0x1A10;
 pub const NV4097_SET_TEXTURE_IMAGE_RECT: u32 = 0x1A18;
 pub const NV4097_SET_VERTEX_DATA4F_M: u32 = 0x1C00;
 pub const NV4097_SET_SEMAPHORE_OFFSET: u32 = 0x1D6C;
@@ -43,6 +53,42 @@ pub const NV4097_SET_TRANSFORM_PROGRAM_LOAD: u32 = 0x1E9C;
 pub const NV4097_SET_TRANSFORM_PROGRAM_START: u32 = 0x1EA0;
 pub const NV4097_SET_TRANSFORM_CONSTANT_LOAD: u32 = 0x1EFC;
 pub const NV4097_SET_TRANSFORM_CONSTANT: u32 = 0x1F00;
+
+// NV0039 Memory-to-Memory DMA Transfer (Subchannel 1 = 0x2000)
+pub const NV0039_SET_CONTEXT_DMA_BUFFER_IN: u32 = 0x2184;
+pub const NV0039_SET_CONTEXT_DMA_BUFFER_OUT: u32 = 0x2188;
+pub const NV0039_OFFSET_IN: u32 = 0x230C;
+pub const NV0039_OFFSET_OUT: u32 = 0x2310;
+pub const NV0039_PITCH_IN: u32 = 0x2314;
+pub const NV0039_PITCH_OUT: u32 = 0x2318;
+pub const NV0039_LINE_LENGTH_IN: u32 = 0x231C;
+pub const NV0039_LINE_COUNT: u32 = 0x2320;
+pub const NV0039_FORMAT: u32 = 0x2324;
+pub const NV0039_BUFFER_NOTIFY: u32 = 0x2328;
+
+// NV3062 Context Surfaces 2D (Subchannel 3 = 0x6000)
+pub const NV3062_SET_CONTEXT_DMA_IMAGE_DESTIN: u32 = 0x6188;
+pub const NV3062_SET_COLOR_FORMAT: u32 = 0x6300;
+pub const NV3062_SET_PITCH: u32 = 0x6304;
+pub const NV3062_SET_OFFSET_SOURCE: u32 = 0x6308;
+pub const NV3062_SET_OFFSET_DESTIN: u32 = 0x630C;
+
+// NV3089 Scaled Image from Memory (Subchannel 6 = 0xC000)
+pub const NV3089_SET_CONTEXT_DMA_IMAGE: u32 = 0xC184;
+pub const NV3089_SET_CONTEXT_SURFACE: u32 = 0xC198;
+pub const NV3089_SET_COLOR_CONVERSION: u32 = 0xC2FC;
+pub const NV3089_SET_COLOR_FORMAT: u32 = 0xC300;
+pub const NV3089_SET_OPERATION: u32 = 0xC304;
+pub const NV3089_CLIP_POINT: u32 = 0xC308;
+pub const NV3089_CLIP_SIZE: u32 = 0xC30C;
+pub const NV3089_IMAGE_OUT_POINT: u32 = 0xC310;
+pub const NV3089_IMAGE_OUT_SIZE: u32 = 0xC314;
+pub const NV3089_DS_DX: u32 = 0xC318;
+pub const NV3089_DT_DY: u32 = 0xC31C;
+pub const NV3089_IMAGE_IN_SIZE: u32 = 0xC400;
+pub const NV3089_IMAGE_IN_FORMAT: u32 = 0xC404;
+pub const NV3089_IMAGE_IN_OFFSET: u32 = 0xC408;
+pub const NV3089_IMAGE_IN: u32 = 0xC40C;
 
 // FIFO packet flags
 const CELL_GCM_METHOD_FLAG_NON_INCREMENT: u32 = 0x4000_0000;
@@ -141,11 +187,23 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             rsx.surface_clip_y = arg & 0xFFFF;
             rsx.surface_clip_h = (arg >> 16) & 0xFFFF;
         }
+        NV4097_SET_SURFACE_FORMAT => {
+            rsx.surface_color_format = (arg & 0x1F) as u8;
+        }
         NV4097_SET_SURFACE_COLOR_AOFFSET => {
             rsx.surface_color_offset = arg;
         }
         NV4097_SET_SURFACE_COLOR_APITCH => {
             rsx.surface_color_pitch = arg;
+        }
+        NV4097_SET_ALPHA_TEST_ENABLE => {
+            rsx.alpha_test.enabled = arg != 0;
+        }
+        NV4097_SET_ALPHA_FUNC => {
+            rsx.alpha_test.func = arg;
+        }
+        NV4097_SET_ALPHA_REF => {
+            rsx.alpha_test.ref_val = (arg & 0xFF) as u8;
         }
         NV4097_SET_BLEND_ENABLE => {
             rsx.blend.enabled = arg != 0;
@@ -155,6 +213,12 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         }
         NV4097_SET_BLEND_FUNC_DFACTOR => {
             rsx.blend.dfactor = arg;
+        }
+        NV4097_SET_BLEND_EQUATION => {
+            rsx.blend_equation = arg;
+        }
+        NV4097_SET_COLOR_MASK => {
+            rsx.color_mask = arg;
         }
         NV4097_SET_SCISSOR_HORIZONTAL => {
             rsx.scissor.enabled = true;
@@ -214,6 +278,12 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             rsx.vertex_arrays[idx].location = ((arg >> 31) & 1) as u8;
             rsx.vertex_arrays[idx].offset = arg & 0x7FFF_FFFF;
         }
+        NV4097_SET_VERTEX_DATA_BASE_OFFSET => {
+            rsx.vertex_base_offset = arg;
+        }
+        NV4097_SET_VERTEX_DATA_BASE_INDEX => {
+            rsx.vertex_base_index = arg;
+        }
         m if (NV4097_SET_VERTEX_DATA_ARRAY_FORMAT..NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 64)
             .contains(&m) =>
         {
@@ -239,23 +309,36 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             let count = ((arg >> 24) & 0xFF) + 1;
             draw_indexed_arrays(rsx, mem, first, count);
         }
-        NV4097_SET_TEXTURE_OFFSET => {
-            rsx.tex0.offset = arg;
+        m if (NV4097_SET_TEXTURE_CONTROL3..NV4097_SET_TEXTURE_CONTROL3 + 64).contains(&m) => {
+            let unit = ((m - NV4097_SET_TEXTURE_CONTROL3) / 4) as usize;
+            rsx.textures[unit].pitch = arg & 0xFFFFF;
         }
-        NV4097_SET_TEXTURE_FORMAT => {
-            // Bits 0..1: 1 = Local VRAM, 2 = Main RAM IO
-            rsx.tex0.location = if (arg & 0x3) == 2 { 1 } else { 0 };
-            rsx.tex0.format = ((arg >> 8) & 0xFF) as u8;
-        }
-        NV4097_SET_TEXTURE_CONTROL0 => {
-            rsx.tex0.enabled = (arg & (1 << 31)) != 0;
-        }
-        NV4097_SET_TEXTURE_IMAGE_RECT => {
-            rsx.tex0.width = (arg >> 16) & 0xFFFF;
-            rsx.tex0.height = arg & 0xFFFF;
-        }
-        NV4097_SET_TEXTURE_CONTROL3 => {
-            rsx.tex0.pitch = arg & 0xFFFFF;
+        m if (NV4097_SET_TEXTURE_OFFSET..NV4097_SET_TEXTURE_OFFSET + 0x200).contains(&m) => {
+            let rel = m - NV4097_SET_TEXTURE_OFFSET;
+            let unit = (rel / 0x20) as usize;
+            match rel % 0x20 {
+                0x00 => rsx.textures[unit].offset = arg,
+                0x04 => {
+                    // Bits 0..1: 1 = Local VRAM, 2 = Main RAM IO
+                    rsx.textures[unit].location = if (arg & 0x3) == 2 { 1 } else { 0 };
+                    rsx.textures[unit].format = ((arg >> 8) & 0xFF) as u8;
+                }
+                0x08 => {
+                    rsx.textures[unit].wrap_s = (arg & 0xF) as u8;
+                    rsx.textures[unit].wrap_t = ((arg >> 8) & 0xF) as u8;
+                }
+                0x0C => {
+                    rsx.textures[unit].enabled = (arg & (1 << 31)) != 0;
+                }
+                0x10 => {
+                    rsx.textures[unit].remap = arg;
+                }
+                0x18 => {
+                    rsx.textures[unit].width = (arg >> 16) & 0xFFFF;
+                    rsx.textures[unit].height = arg & 0xFFFF;
+                }
+                _ => {}
+            }
         }
         NV4097_SET_BEGIN_END => {
             if arg == 0 {
@@ -310,8 +393,162 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                 clear_surface_color(rsx, mem);
             }
         }
-        _ => {}
+        NV0039_SET_CONTEXT_DMA_BUFFER_IN => {
+            rsx.dma_in_loc = if arg == 0xFEED_0001 { 1 } else { 0 };
+        }
+        NV0039_SET_CONTEXT_DMA_BUFFER_OUT => {
+            rsx.dma_out_loc = if arg == 0xFEED_0001 { 1 } else { 0 };
+        }
+        NV0039_OFFSET_IN => rsx.dma_offset_in = arg,
+        NV0039_OFFSET_OUT => rsx.dma_offset_out = arg,
+        NV0039_PITCH_IN => rsx.dma_pitch_in = arg,
+        NV0039_PITCH_OUT => rsx.dma_pitch_out = arg,
+        NV0039_LINE_LENGTH_IN => rsx.dma_line_len = arg,
+        NV0039_LINE_COUNT => rsx.dma_line_count = arg,
+        NV0039_FORMAT => {}
+        NV0039_BUFFER_NOTIFY => {
+            let src_base = if rsx.dma_in_loc == 1 && rsx.io_base != 0 {
+                rsx.io_base
+            } else {
+                RSX_VRAM_BASE
+            };
+            let dst_base = if rsx.dma_out_loc == 1 && rsx.io_base != 0 {
+                rsx.io_base
+            } else {
+                RSX_VRAM_BASE
+            };
+            let len = rsx.dma_line_len.min(16 * 1024 * 1024) as usize;
+            let lines = rsx.dma_line_count.min(4096);
+            if len > 0 && lines > 0 {
+                let mut buf = vec![0u8; len];
+                for y in 0..lines {
+                    let s_off = rsx.dma_offset_in.wrapping_add(y.wrapping_mul(rsx.dma_pitch_in));
+                    let d_off = rsx.dma_offset_out.wrapping_add(y.wrapping_mul(rsx.dma_pitch_out));
+                    if mem.read_bytes(src_base.wrapping_add(s_off), &mut buf).is_ok() {
+                        let _ = mem.write_bytes(dst_base.wrapping_add(d_off), &buf);
+                    }
+                }
+                rsx.dma_transfers += 1;
+            }
+        }
+        NV3062_SET_CONTEXT_DMA_IMAGE_DESTIN => {
+            rsx.blit_dst_loc = if arg == 0xFEED_0001 { 1 } else { 0 };
+        }
+        NV3062_SET_COLOR_FORMAT => rsx.blit_dst_fmt = arg,
+        NV3062_SET_PITCH => rsx.blit_dst_pitch = (arg >> 16) & 0xFFFF,
+        NV3062_SET_OFFSET_SOURCE => {}
+        NV3062_SET_OFFSET_DESTIN => rsx.blit_dst_offset = arg,
+        NV3089_SET_CONTEXT_DMA_IMAGE => {
+            rsx.blit_src_loc = if arg == 0xFEED_0001 { 1 } else { 0 };
+        }
+        NV3089_SET_CONTEXT_SURFACE | NV3089_SET_COLOR_CONVERSION | NV3089_SET_OPERATION => {}
+        NV3089_SET_COLOR_FORMAT => rsx.blit_src_fmt = arg,
+        NV3089_CLIP_POINT => {
+            rsx.blit_clip_x = arg & 0xFFFF;
+            rsx.blit_clip_y = (arg >> 16) & 0xFFFF;
+        }
+        NV3089_CLIP_SIZE => {
+            rsx.blit_clip_w = arg & 0xFFFF;
+            rsx.blit_clip_h = (arg >> 16) & 0xFFFF;
+        }
+        NV3089_IMAGE_OUT_POINT => {
+            rsx.blit_out_x = arg & 0xFFFF;
+            rsx.blit_out_y = (arg >> 16) & 0xFFFF;
+        }
+        NV3089_IMAGE_OUT_SIZE => {
+            rsx.blit_out_w = arg & 0xFFFF;
+            rsx.blit_out_h = (arg >> 16) & 0xFFFF;
+        }
+        NV3089_DS_DX => rsx.blit_ds_dx = arg,
+        NV3089_DT_DY => rsx.blit_dt_dy = arg,
+        NV3089_IMAGE_IN_SIZE => {
+            rsx.blit_in_w = arg & 0xFFFF;
+            rsx.blit_in_h = (arg >> 16) & 0xFFFF;
+        }
+        NV3089_IMAGE_IN_FORMAT => {
+            rsx.blit_in_pitch = arg & 0xFFFF;
+        }
+        NV3089_IMAGE_IN_OFFSET => rsx.blit_in_offset = arg,
+        NV3089_IMAGE_IN => {
+            execute_nv3089_blit(rsx, mem, arg);
+        }
+        _ => {
+            *rsx.unhandled_methods.entry(method).or_insert(0) += 1;
+        }
     }
+}
+
+fn execute_nv3089_blit(rsx: &mut RsxEngine, mem: &MemoryBus, in_point: u32) {
+    let bpp: u32 = if rsx.blit_dst_fmt == 4 || rsx.blit_src_fmt == 7 {
+        2
+    } else {
+        4
+    };
+    let src_base = if rsx.blit_src_loc == 1 && rsx.io_base != 0 {
+        rsx.io_base
+    } else {
+        RSX_VRAM_BASE
+    };
+    let dst_base = if rsx.blit_dst_loc == 1 && rsx.io_base != 0 {
+        rsx.io_base
+    } else {
+        RSX_VRAM_BASE
+    };
+    let w = rsx.blit_clip_w.min(rsx.blit_out_w).min(4096);
+    let h = rsx.blit_clip_h.min(rsx.blit_out_h).min(4096);
+    if w == 0 || h == 0 || rsx.blit_in_pitch == 0 || rsx.blit_dst_pitch == 0 {
+        return;
+    }
+    let in_x0 = (in_point & 0xFFFF) >> 4;
+    let in_y0 = ((in_point >> 16) & 0xFFFF) >> 4;
+    let dst_x0 = rsx.blit_clip_x.max(rsx.blit_out_x);
+    let dst_y0 = rsx.blit_clip_y.max(rsx.blit_out_y);
+
+    // Fast path: 1:1 copy (ds_dx == 1.0 && dt_dy == 1.0 in 12.20 fixed point)
+    if rsx.blit_ds_dx == 0x0010_0000 && rsx.blit_dt_dy == 0x0010_0000 {
+        let row_bytes = (w * bpp) as usize;
+        let mut row = vec![0u8; row_bytes];
+        for y in 0..h {
+            let s_off = rsx
+                .blit_in_offset
+                .wrapping_add((in_y0 + y).wrapping_mul(rsx.blit_in_pitch))
+                .wrapping_add(in_x0.wrapping_mul(bpp));
+            let d_off = rsx
+                .blit_dst_offset
+                .wrapping_add((dst_y0 + y).wrapping_mul(rsx.blit_dst_pitch))
+                .wrapping_add(dst_x0.wrapping_mul(bpp));
+            if mem.read_bytes(src_base.wrapping_add(s_off), &mut row).is_ok() {
+                let _ = mem.write_bytes(dst_base.wrapping_add(d_off), &row);
+            }
+        }
+    } else {
+        // Scaled 2D blit (12.20 fixed point step)
+        let mut px_buf = [0u8; 4];
+        let mut sy_fp = (u64::from(in_point >> 16) << 16) as i64;
+        let dt_dy = i64::from(rsx.blit_dt_dy as i32);
+        let ds_dx = i64::from(rsx.blit_ds_dx as i32);
+        for y in 0..h {
+            let sy = (sy_fp >> 20).clamp(0, rsx.blit_in_h.saturating_sub(1) as i64) as u32;
+            let mut sx_fp = (u64::from(in_point & 0xFFFF) << 16) as i64;
+            let d_row = rsx
+                .blit_dst_offset
+                .wrapping_add((dst_y0 + y).wrapping_mul(rsx.blit_dst_pitch));
+            let s_row = rsx
+                .blit_in_offset
+                .wrapping_add(sy.wrapping_mul(rsx.blit_in_pitch));
+            for x in 0..w {
+                let sx = (sx_fp >> 20).clamp(0, rsx.blit_in_w.saturating_sub(1) as i64) as u32;
+                let s_addr = src_base.wrapping_add(s_row.wrapping_add(sx.wrapping_mul(bpp)));
+                let d_addr = dst_base.wrapping_add(d_row.wrapping_add((dst_x0 + x).wrapping_mul(bpp)));
+                if mem.read_bytes(s_addr, &mut px_buf[..bpp as usize]).is_ok() {
+                    let _ = mem.write_bytes(d_addr, &px_buf[..bpp as usize]);
+                }
+                sx_fp += ds_dx;
+            }
+            sy_fp += dt_dy;
+        }
+    }
+    rsx.blit_count += 1;
 }
 
 fn clear_surface_color(rsx: &RsxEngine, mem: &MemoryBus) {
@@ -397,6 +634,7 @@ fn read_vertex_attr(
     };
     let addr = base
         .checked_add(slot.offset)?
+        .checked_add(rsx.vertex_base_offset)?
         .checked_add(vert_idx.checked_mul(u32::from(slot.stride))?)?;
     let mut out = [0.0f32, 0.0, 0.0, 1.0];
     let n = usize::from(slot.size.min(4));
@@ -637,7 +875,7 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
                 Err(_) => break,
             }
         };
-        if let Some(v) = fetch_vertex(rsx, mem, v_idx) {
+        if let Some(v) = fetch_vertex(rsx, mem, v_idx.wrapping_add(rsx.vertex_base_index)) {
             verts.push(v);
         }
     }

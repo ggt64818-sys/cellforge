@@ -83,6 +83,32 @@ pub fn decode_dxt1_texel(block: &[u8; 8], lx: usize, ly: usize) -> [u8; 4] {
     }
 }
 
+/// Decodes a single texel `(lx, ly)` in `0..4` from an 8-byte DXT3/DXT5 color block
+/// (always 4-color interpolation mode; alpha is stored separately).
+fn decode_dxt_color_4(block: &[u8; 8], lx: usize, ly: usize) -> [u8; 3] {
+    let c0_raw = u16::from_le_bytes([block[0], block[1]]);
+    let c1_raw = u16::from_le_bytes([block[2], block[3]]);
+    let c0 = rgb565_to_rgb8(c0_raw);
+    let c1 = rgb565_to_rgb8(c1_raw);
+    let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    let code = (bits >> ((ly * 4 + lx) * 2)) & 0x3;
+
+    match code {
+        0 => c0,
+        1 => c1,
+        2 => [
+            ((2 * u16::from(c0[0]) + u16::from(c1[0])) / 3) as u8,
+            ((2 * u16::from(c0[1]) + u16::from(c1[1])) / 3) as u8,
+            ((2 * u16::from(c0[2]) + u16::from(c1[2])) / 3) as u8,
+        ],
+        _ => [
+            ((u16::from(c0[0]) + 2 * u16::from(c1[0])) / 3) as u8,
+            ((u16::from(c0[1]) + 2 * u16::from(c1[1])) / 3) as u8,
+            ((u16::from(c0[2]) + 2 * u16::from(c1[2])) / 3) as u8,
+        ],
+    }
+}
+
 /// Decodes a single texel `(lx, ly)` in `0..4` from a 16-byte DXT3 block into `[R, G, B, A]`.
 pub fn decode_dxt3_texel(block: &[u8; 16], lx: usize, ly: usize) -> [u8; 4] {
     let idx = ly * 4 + lx;
@@ -90,9 +116,8 @@ pub fn decode_dxt3_texel(block: &[u8; 16], lx: usize, ly: usize) -> [u8; 4] {
     let nibble = if (idx & 1) == 0 { byte & 0xF } else { byte >> 4 };
     let alpha = (nibble << 4) | nibble;
     let color_block: &[u8; 8] = block[8..16].try_into().unwrap();
-    let mut rgba = decode_dxt1_texel(color_block, lx, ly);
-    rgba[3] = alpha;
-    rgba
+    let rgb = decode_dxt_color_4(color_block, lx, ly);
+    [rgb[0], rgb[1], rgb[2], alpha]
 }
 
 /// Decodes a single texel `(lx, ly)` in `0..4` from a 16-byte DXT5 block into `[R, G, B, A]`.
@@ -114,9 +139,52 @@ pub fn decode_dxt5_texel(block: &[u8; 16], lx: usize, ly: usize) -> [u8; 4] {
     };
 
     let color_block: &[u8; 8] = block[8..16].try_into().unwrap();
-    let mut rgba = decode_dxt1_texel(color_block, lx, ly);
-    rgba[3] = alpha;
-    rgba
+    let rgb = decode_dxt_color_4(color_block, lx, ly);
+    [rgb[0], rgb[1], rgb[2], alpha]
+}
+
+/// Applies PS3 RSX `NV4097_SET_TEXTURE_CONTROL1` (`0x1A10`) ARGB channel remap.
+/// Input/output order here is `[R, G, B, A]`.
+/// PS3 remap bit layout:
+/// - bits 0..1 = from_a, 2..3 = from_r, 4..5 = from_g, 6..7 = from_b (0=A, 1=R, 2=G, 3=B)
+/// - bits 8..9 = out_a, 10..11 = out_r, 12..13 = out_g, 14..15 = out_b (0=ZERO, 1=ONE, 2=REMAP)
+#[inline]
+pub fn apply_texture_remap(rgba: [u8; 4], remap: u32) -> [u8; 4] {
+    if (remap & 0xFFFF) == 0xAAE4 {
+        return rgba;
+    }
+    // Map PS3 channel index (0=A, 1=R, 2=G, 3=B) to our [R, G, B, A]
+    let argb = [rgba[3], rgba[0], rgba[1], rgba[2]];
+    let select = |from_shift: u32, out_shift: u32| -> u8 {
+        match (remap >> out_shift) & 3 {
+            0 => 0,
+            1 => 255,
+            _ => argb[((remap >> from_shift) & 3) as usize],
+        }
+    };
+    let a = select(0, 8);
+    let r = select(2, 10);
+    let g = select(4, 12);
+    let b = select(6, 14);
+    [r, g, b, a]
+}
+
+#[inline]
+fn wrap_uv(coord: f32, wrap: u8) -> f32 {
+    if !coord.is_finite() {
+        return 0.0;
+    }
+    match wrap {
+        // 3 = CLAMP_TO_EDGE, 4 = BORDER, 5 = CLAMP
+        3 | 4 | 5 => coord.clamp(0.0, 0.999_999),
+        // 2 = MIRROR
+        2 => {
+            let t = coord.rem_euclid(2.0);
+            if t > 1.0 { 2.0 - t } else { t }.clamp(0.0, 0.999_999)
+        }
+        // 1 = WRAP (default)
+        _ => coord.rem_euclid(1.0),
+    }
 }
 
 pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f32, v: f32) -> [f32; 4] {
@@ -128,8 +196,8 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
     } else {
         RSX_VRAM_BASE
     };
-    let u_c = if u.is_finite() { u.rem_euclid(1.0) } else { 0.0 };
-    let v_c = if v.is_finite() { v.rem_euclid(1.0) } else { 0.0 };
+    let u_c = wrap_uv(u, tex.wrap_s);
+    let v_c = wrap_uv(v, tex.wrap_t);
     let tx = ((u_c * (tex.width as f32)) as u32).min(tex.width - 1);
     let ty = ((v_c * (tex.height as f32)) as u32).min(tex.height - 1);
 
@@ -246,6 +314,7 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
             [r, g, b, a]
         }
     };
+    let rgba = apply_texture_remap(rgba, tex.remap);
     [
         f32::from(rgba[0]) / 255.0,
         f32::from(rgba[1]) / 255.0,
@@ -257,6 +326,17 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_texture_remap() {
+        let px = [10, 20, 30, 40]; // R=10, G=20, B=30, A=40
+        // Identity 0xAAE4
+        assert_eq!(apply_texture_remap(px, 0x0000_AAE4), [10, 20, 30, 40]);
+        // Font mask: RGB = ONE (1,1,1), A = REMAP from B (3):
+        // out: b=1(14..15), g=1(12..13), r=1(10..11), a=2(8..9) => 0x5600
+        // from_a = 3 (B) => 0x0003
+        assert_eq!(apply_texture_remap(px, 0x0000_5603), [255, 255, 255, 30]);
+    }
 
     #[test]
     fn test_dxt1_and_dxt5_block_decode() {

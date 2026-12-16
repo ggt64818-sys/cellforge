@@ -74,9 +74,12 @@ pub struct RsxEngine {
     pub surface_color_offset: u32,
     pub surface_color_pitch: u32,
     pub clear_color_argb: u32,
-    pub tex0: raster::RsxTextureUnit,
+    pub textures: [raster::RsxTextureUnit; 16],
     pub blend: raster::RsxBlendState,
+    pub alpha_test: raster::RsxAlphaTest,
+    pub color_mask: u32,
     pub scissor: raster::RsxScissor,
+    pub surface_color_format: u8,
     pub begin_mode: u32,
     pub cur_vertex: raster::RsxVertex,
     pub cur_attr_idx: usize,
@@ -88,6 +91,9 @@ pub struct RsxEngine {
     pub index_array_offset: u32,
     pub index_array_loc: u8,
     pub index_array_type: u8,
+    pub vertex_base_offset: u32,
+    pub vertex_base_index: u32,
+    pub blend_equation: u32,
     pub viewport_offset: [f32; 4],
     pub viewport_scale: [f32; 4],
     pub vp_program: Box<[[u32; 4]; vp::VP_MAX_INSNS]>,
@@ -99,8 +105,41 @@ pub struct RsxEngine {
     pub vp_const_idx: usize,
     pub vp_const_comp: usize,
     pub inline_words: Vec<u32>,
+    // NV0039 Memory-to-Memory DMA transfer state (cellGcmSetTransferData)
+    pub dma_in_loc: u8,
+    pub dma_out_loc: u8,
+    pub dma_offset_in: u32,
+    pub dma_offset_out: u32,
+    pub dma_pitch_in: u32,
+    pub dma_pitch_out: u32,
+    pub dma_line_len: u32,
+    pub dma_line_count: u32,
+    pub dma_transfers: u64,
+    // NV3062 (Context Surfaces 2D, subch 3) + NV3089 (Scaled Image blit, subch 6)
+    pub blit_dst_loc: u8,
+    pub blit_dst_fmt: u32,
+    pub blit_dst_pitch: u32,
+    pub blit_dst_offset: u32,
+    pub blit_src_loc: u8,
+    pub blit_src_fmt: u32,
+    pub blit_clip_x: u32,
+    pub blit_clip_y: u32,
+    pub blit_clip_w: u32,
+    pub blit_clip_h: u32,
+    pub blit_out_x: u32,
+    pub blit_out_y: u32,
+    pub blit_out_w: u32,
+    pub blit_out_h: u32,
+    pub blit_ds_dx: u32,
+    pub blit_dt_dy: u32,
+    pub blit_in_w: u32,
+    pub blit_in_h: u32,
+    pub blit_in_pitch: u32,
+    pub blit_in_offset: u32,
+    pub blit_count: u64,
     pub method_counts: HashMap<u32, u64>,
     pub last_frame_methods: HashMap<u32, u64>,
+    pub unhandled_methods: HashMap<u32, u64>,
 }
 
 impl Default for RsxEngine {
@@ -124,9 +163,12 @@ impl RsxEngine {
             surface_color_offset: 0,
             surface_color_pitch: 0,
             clear_color_argb: 0xFF00_0000,
-            tex0: raster::RsxTextureUnit::default(),
+            textures: [raster::RsxTextureUnit::default(); 16],
             blend: raster::RsxBlendState::default(),
+            alpha_test: raster::RsxAlphaTest::default(),
+            color_mask: 0x0101_0101, // All ARGB channels writable
             scissor: raster::RsxScissor::default(),
+            surface_color_format: 8, // CELL_GCM_SURFACE_A8R8G8B8
             begin_mode: 0,
             cur_vertex: raster::RsxVertex::default(),
             cur_attr_idx: 0,
@@ -138,6 +180,9 @@ impl RsxEngine {
             index_array_offset: 0,
             index_array_loc: 0,
             index_array_type: 1,
+            vertex_base_offset: 0,
+            vertex_base_index: 0,
+            blend_equation: 0x8006_8006, // FUNC_ADD for both RGB and Alpha
             viewport_offset: [640.0, 360.0, 0.5, 0.0],
             viewport_scale: [640.0, -360.0, 0.5, 1.0],
             vp_program: Box::new([[0u32; 4]; vp::VP_MAX_INSNS]),
@@ -149,8 +194,39 @@ impl RsxEngine {
             vp_const_idx: 0,
             vp_const_comp: 0,
             inline_words: Vec::new(),
+            dma_in_loc: 0,
+            dma_out_loc: 0,
+            dma_offset_in: 0,
+            dma_offset_out: 0,
+            dma_pitch_in: 0,
+            dma_pitch_out: 0,
+            dma_line_len: 0,
+            dma_line_count: 0,
+            dma_transfers: 0,
+            blit_dst_loc: 0,
+            blit_dst_fmt: 10,
+            blit_dst_pitch: 0,
+            blit_dst_offset: 0,
+            blit_src_loc: 0,
+            blit_src_fmt: 3,
+            blit_clip_x: 0,
+            blit_clip_y: 0,
+            blit_clip_w: 0,
+            blit_clip_h: 0,
+            blit_out_x: 0,
+            blit_out_y: 0,
+            blit_out_w: 0,
+            blit_out_h: 0,
+            blit_ds_dx: 0x0010_0000,
+            blit_dt_dy: 0x0010_0000,
+            blit_in_w: 0,
+            blit_in_h: 0,
+            blit_in_pitch: 0,
+            blit_in_offset: 0,
+            blit_count: 0,
             method_counts: HashMap::new(),
             last_frame_methods: HashMap::new(),
+            unhandled_methods: HashMap::new(),
         }
     }
 
@@ -224,6 +300,29 @@ impl RsxEngine {
         self.stats.flip_count += 1;
         self.flip_status = 0;
         self.last_frame_methods = std::mem::take(&mut self.method_counts);
+        static SAVE_PPM: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
+        if let Some((target_flip, path)) = SAVE_PPM.get_or_init(|| {
+            let val = std::env::var("CELLFORGE_SAVE_PPM").ok()?;
+            let (f, p) = val.split_once(':')?;
+            Some((f.parse::<u64>().ok()?, p.to_owned()))
+        }) {
+            if self.stats.flip_count == *target_flip {
+                let mut out = format!("P6\n{} {}\n255\n", buf.width, buf.height).into_bytes();
+                out.reserve((buf.width as usize) * (buf.height as usize) * 3);
+                for px in rgba.chunks_exact(4) {
+                    out.extend_from_slice(&px[0..3]);
+                }
+                let _ = std::fs::write(path, out);
+                let mut top: Vec<(u32, u64)> = self.unhandled_methods.iter().map(|(&k, &v)| (k, v)).collect();
+                top.sort_by(|a, b| b.1.cmp(&a.1));
+                let top_hex: Vec<String> = top.iter().take(30).map(|(k, v)| format!("0x{k:04X}:{v}")).collect();
+                eprintln!("[UNHANDLED_METHODS flip={} dma_xfers={} blits={}] {}", self.stats.flip_count, self.dma_transfers, self.blit_count, top_hex.join(" "));
+                let mut sub: Vec<(u32, u64)> = self.unhandled_methods.iter().filter(|(&k, _)| k >= 0x2000).map(|(&k, &v)| (k, v)).collect();
+                sub.sort_by_key(|&(k, _)| k);
+                let sub_hex: Vec<String> = sub.iter().map(|(k, v)| format!("0x{k:04X}:{v}")).collect();
+                eprintln!("[UNHANDLED_SUBCH flip={}] {}", self.stats.flip_count, sub_hex.join(" "));
+            }
+        }
         self.latest_frame = Some(PresentedFrame {
             width: buf.width,
             height: buf.height,
@@ -372,7 +471,7 @@ mod tests {
         rsx.process_fifo(&mem, fifo_base, fifo_base + 8, 16);
 
         // Configure texture + alpha blend and draw 10x10 quad at (4,4)..(14,14)
-        rsx.tex0 = raster::RsxTextureUnit {
+        rsx.textures[0] = raster::RsxTextureUnit {
             enabled: true,
             offset: tex_off,
             location: 0,
@@ -380,6 +479,7 @@ mod tests {
             width: 2,
             height: 2,
             pitch: 8,
+            ..Default::default()
         };
         rsx.blend.enabled = true;
         let verts = [
