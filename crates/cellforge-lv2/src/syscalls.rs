@@ -1960,11 +1960,13 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     }
 
     thread_local! {
-        static SPU_SCRATCH: std::cell::RefCell<Box<SpuThreadState>> =
-            std::cell::RefCell::new(Box::new(SpuThreadState::new(0)));
+        static SPU_SCRATCH: std::cell::RefCell<(Box<SpuThreadState>, u32, u32, u32, Vec<u8>)> =
+            std::cell::RefCell::new((Box::new(SpuThreadState::new(0)), 0, 0, 0, Vec::new()));
     }
+    let bin_w0 = mem.read_u32(ea_bin).unwrap_or(0);
     SPU_SCRATCH.with(|cell| {
-    let mut spu = cell.borrow_mut();
+    let mut guard = cell.borrow_mut();
+    let (spu, last_ea, last_sz, last_w0, bin_cache) = &mut *guard;
     spu.ls[..0x400].fill(0);
     spu.gpr.fill([0; 4]);
     spu.stopped = false;
@@ -1978,9 +1980,17 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     spu.mfc_atomic_stat = 0;
     spu.in_mbox.clear();
     spu.out_mbox.clear();
-    if mem.read_bytes(ea_bin, &mut spu.ls[JOB_BASE as usize..(JOB_BASE + size_bin) as usize]).is_err() {
-        return;
+    if *last_ea != ea_bin || *last_sz != size_bin || *last_w0 != bin_w0 {
+        bin_cache.resize(size_bin as usize, 0);
+        if mem.read_bytes(ea_bin, bin_cache).is_err() {
+            *last_sz = 0;
+            return;
+        }
+        *last_ea = ea_bin;
+        *last_sz = size_bin;
+        *last_w0 = bin_w0;
     }
+    spu.ls[JOB_BASE as usize..(JOB_BASE + size_bin) as usize].copy_from_slice(bin_cache);
 
     let mut p = align1024(JOB_BASE + size_bin);
     let io_ls = p;
@@ -2087,7 +2097,7 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     let mut detail = 0u32;
     while steps < MAX_SPU_STEPS {
         steps += 1;
-        match SpuInterpreter.step(&mut spu, mem) {
+        match SpuInterpreter.step(spu, mem) {
             Ok(SpuStepOutcome::Continue) => {}
             Ok(SpuStepOutcome::Stop(code)) => {
                 reason = "stop";
@@ -2106,6 +2116,7 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
         }
     }
 
+    mem.clear_reservation(0x8000_0000);
     let _ = (jc, flip, reason, detail, steps);
     });
 }

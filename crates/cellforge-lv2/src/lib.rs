@@ -194,19 +194,17 @@ impl Lv2Kernel {
 
     pub fn tick_timers(&mut self, step: u64) {
         self.current_step = step;
-        let to_wake: Vec<(u64, u32)> = self
-            .threads
-            .threads
-            .iter()
-            .filter_map(|(&tid, t)| match t.status {
-                ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step })
-                    if step >= wake_step =>
-                {
-                    Some((tid, addr))
+        let mut to_wake: Vec<(u64, u32)> = Vec::new();
+        for (&tid, t) in &self.threads.threads {
+            if let ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step }) = t.status {
+                if step >= wake_step {
+                    to_wake.push((tid, addr));
                 }
-                _ => None,
-            })
-            .collect();
+            }
+        }
+        if to_wake.is_empty() {
+            return;
+        }
         for (tid, addr) in to_wake {
             if addr < 0xFFFF_FFFC {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {

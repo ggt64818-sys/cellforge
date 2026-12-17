@@ -1014,6 +1014,7 @@ fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::
     crate::raster::RsxVertex { pos, color, uv, uv2, tex1 }
 }
 
+#[allow(dead_code)]
 fn fetch_vertex(rsx: &RsxEngine, mem: &MemoryBus, vert_idx: u32) -> Option<crate::raster::RsxVertex> {
     let mut inputs = [[0.0f32, 0.0, 0.0, 1.0]; 16];
     inputs[3] = [1.0, 1.0, 1.0, 1.0];
@@ -1033,7 +1034,7 @@ fn fetch_vertex(rsx: &RsxEngine, mem: &MemoryBus, vert_idx: u32) -> Option<crate
 }
 
 fn draw_inline_array(rsx: &mut RsxEngine, mem: &MemoryBus, mode: u32, words: &[u32]) {
-    if mode == 0 || words.is_empty() {
+    if mode == 0 || words.is_empty() || hw_should_skip_draw(rsx) {
         return;
     }
     // Calculate per-vertex word stride from active vertex attribute slots (size > 0)
@@ -1140,16 +1141,57 @@ fn ensure_active_fp(rsx: &mut RsxEngine, mem: &MemoryBus) {
     }
 }
 
+#[inline]
+fn hw_should_skip_draw(rsx: &RsxEngine) -> bool {
+    rsx.hw_vulkan
+        && ((rsx.color_mask & 0x0101_0101) == 0
+            || rsx.surface_clip_w < 640
+            || rsx.surface_clip_h < 480)
+}
+
+#[inline]
+fn fetch_vertex_fast(
+    rsx: &RsxEngine,
+    mem: &MemoryBus,
+    vert_idx: u32,
+    active_slots: &[usize],
+) -> Option<crate::raster::RsxVertex> {
+    let mut inputs = [[0.0f32, 0.0, 0.0, 1.0]; 16];
+    inputs[3] = [1.0, 1.0, 1.0, 1.0];
+    let mut has_pos = false;
+    for &slot_idx in active_slots {
+        if let Some(v) = read_vertex_attr(rsx, mem, slot_idx, vert_idx) {
+            inputs[slot_idx] = v;
+            if slot_idx == 0 {
+                has_pos = true;
+            }
+        }
+    }
+    if !has_pos {
+        return None;
+    }
+    Some(transform_vertex(rsx, &inputs))
+}
+
 fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u32) {
     let mode = rsx.begin_mode;
-    if mode == 0 || count == 0 {
+    if mode == 0 || count == 0 || hw_should_skip_draw(rsx) {
         return;
     }
+    let mut active_slots = [0usize; 16];
+    let mut n_slots = 0usize;
+    for i in 0..16 {
+        if rsx.vertex_arrays[i].size > 0 {
+            active_slots[n_slots] = i;
+            n_slots += 1;
+        }
+    }
+    let slots = &active_slots[..n_slots];
     let n = count.min(4096);
     rsx.immediate_verts.reserve(n as usize);
     mem.with_batch_read_lock(|| {
         for i in 0..n {
-            if let Some(v) = fetch_vertex(rsx, mem, first.wrapping_add(i)) {
+            if let Some(v) = fetch_vertex_fast(rsx, mem, first.wrapping_add(i), slots) {
                 rsx.immediate_verts.push(v);
             }
         }
@@ -1158,9 +1200,18 @@ fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u
 
 fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u32) {
     let mode = rsx.begin_mode;
-    if mode == 0 || count == 0 {
+    if mode == 0 || count == 0 || hw_should_skip_draw(rsx) {
         return;
     }
+    let mut active_slots = [0usize; 16];
+    let mut n_slots = 0usize;
+    for i in 0..16 {
+        if rsx.vertex_arrays[i].size > 0 {
+            active_slots[n_slots] = i;
+            n_slots += 1;
+        }
+    }
+    let slots = &active_slots[..n_slots];
     let base = if rsx.index_array_loc == 0 {
         RSX_VRAM_BASE
     } else if rsx.io_base != 0 {
@@ -1170,6 +1221,9 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
     };
     let n = count.min(4096);
     rsx.immediate_verts.reserve(n as usize);
+    // 64-entry direct-mapped post-transform vertex cache to avoid re-running VP on shared indices
+    let mut cache_keys = [u32::MAX; 64];
+    let mut cache_vals = [crate::raster::RsxVertex::default(); 64];
     mem.with_batch_read_lock(|| {
         for i in 0..n {
             let idx_i = first.wrapping_add(i);
@@ -1198,7 +1252,17 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
                     Err(_) => break,
                 }
             };
-            if let Some(v) = fetch_vertex(rsx, mem, v_idx.wrapping_add(rsx.vertex_base_index)) {
+            let full_idx = v_idx.wrapping_add(rsx.vertex_base_index);
+            let slot = (full_idx as usize) & 63;
+            if full_idx != u32::MAX && cache_keys[slot] == full_idx {
+                rsx.immediate_verts.push(cache_vals[slot]);
+                continue;
+            }
+            if let Some(v) = fetch_vertex_fast(rsx, mem, full_idx, slots) {
+                if full_idx != u32::MAX {
+                    cache_keys[slot] = full_idx;
+                    cache_vals[slot] = v;
+                }
                 rsx.immediate_verts.push(v);
             }
         }

@@ -139,6 +139,12 @@ fn main() -> ExitCode {
     if let Some(target_flips) = cli.max_flips {
         match cellforge_app::EmulatorSession::new(&elf_bytes, &cfg) {
             Ok(mut session) => {
+                if std::env::var_os("CELLFORGE_HW_VULKAN").is_some() {
+                    session.enable_hw_vulkan(true);
+                }
+                let bench = std::env::var_os("CELLFORGE_BENCH").is_some();
+                let mut bench_t0 = std::time::Instant::now();
+                let mut bench_steps = 0u64;
                 // Optional scripted pad input: CELLFORGE_AUTO_INPUT="1465:cross,1495:cross"
                 let auto_inputs: Vec<(u64, String)> = std::env::var("CELLFORGE_AUTO_INPUT")
                     .ok()
@@ -168,6 +174,14 @@ fn main() -> ExitCode {
                     }
                     if session.step_until_flip_or_budget(cfg.max_steps - session.steps).is_some() {
                         flips += 1;
+                        if bench && (flips % 50 == 0 || flips == 1 || flips == 1500 || flips == 2350 || flips == 2400) {
+                            let dt = bench_t0.elapsed().as_secs_f64();
+                            let ds = session.steps - bench_steps;
+                            let mips = (ds as f64) / (dt * 1e6).max(1e-9);
+                            eprintln!("[BENCH f={flips}] dt={dt:.3}s ds={ds} mips={mips:.1} draws={}", session.rsx_stats().draw_calls);
+                            bench_t0 = std::time::Instant::now();
+                            bench_steps = session.steps;
+                        }
                     } else if session.halted.is_some() {
                         break;
                     }

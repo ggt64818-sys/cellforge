@@ -3,7 +3,7 @@ mod reservation;
 use std::cell::Cell;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::RwLock;
 
 thread_local! {
@@ -202,12 +202,22 @@ impl MemoryBus {
         self.check_range(addr, len)?;
         if !out.is_empty() {
             // SAFETY: `_guard` prevents concurrent `unmap_region` decommit, `check_range`
-            // verified every covered page is committed, and atomic byte loads avoid data-race UB.
-            let src = unsafe {
-                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), out.len())
-            };
-            for (dst_b, src_b) in out.iter_mut().zip(src.iter()) {
-                *dst_b = src_b.load(Ordering::Relaxed);
+            // verified every covered page is committed, and atomic loads avoid data-race UB.
+            let mut i = 0usize;
+            let n = out.len();
+            let base_ptr = unsafe { self.base.add(addr as usize) };
+            while i < n && ((base_ptr as usize + i) & 7) != 0 {
+                out[i] = unsafe { (*base_ptr.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+                i += 1;
+            }
+            while i + 8 <= n {
+                let v = unsafe { (*base_ptr.add(i).cast::<AtomicU64>()).load(Ordering::Relaxed) };
+                out[i..i + 8].copy_from_slice(&v.to_ne_bytes());
+                i += 8;
+            }
+            while i < n {
+                out[i] = unsafe { (*base_ptr.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+                i += 1;
             }
         }
         Ok(())
@@ -313,6 +323,10 @@ impl MemoryBus {
                 return Err(MemoryError::Unmapped(addr));
             }
             let p = unsafe { self.base.add(addr as usize) };
+            if (addr & 7) == 0 {
+                let raw = unsafe { (*p.cast::<AtomicU64>()).load(Ordering::Relaxed) };
+                return Ok(u64::from_be(raw));
+            }
             let mut b = [0u8; 8];
             for (i, slot) in b.iter_mut().enumerate() {
                 *slot = unsafe { (*p.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
@@ -390,15 +404,24 @@ impl MemoryBus {
             if self.pages[(addr >> 16) as usize].load(Ordering::Relaxed) == 0 {
                 return Err(MemoryError::Unmapped(addr));
             }
-            let b = val.to_be_bytes();
             let p = unsafe { self.base.add(addr as usize) };
-            for (i, &byte) in b.iter().enumerate() {
-                unsafe { (*p.add(i).cast::<AtomicU8>()).store(byte, Ordering::Relaxed) };
+            if (addr & 7) == 0 {
+                unsafe { (*p.cast::<AtomicU64>()).store(val.to_be(), Ordering::Relaxed) };
+            } else {
+                let b = val.to_be_bytes();
+                for (i, &byte) in b.iter().enumerate() {
+                    unsafe { (*p.add(i).cast::<AtomicU8>()).store(byte, Ordering::Relaxed) };
+                }
             }
             self.reservations.invalidate_range(addr, 8);
             return Ok(());
         }
         self.write_bytes(addr, &val.to_be_bytes())
+    }
+
+    #[inline]
+    pub fn clear_reservation(&self, thread_id: u32) {
+        self.reservations.clear_thread(thread_id);
     }
 
     pub fn reserve_line(&self, thread_id: u32, addr: u32) -> Result<u32, MemoryError> {

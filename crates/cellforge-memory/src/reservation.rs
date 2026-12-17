@@ -40,6 +40,17 @@ impl ReservationTable {
         self.active_count.store(guard.len(), Ordering::SeqCst);
     }
 
+    #[inline]
+    pub fn clear_thread(&self, thread_id: u32) {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.entries.lock().unwrap();
+        if guard.remove(&thread_id).is_some() {
+            self.active_count.store(guard.len(), Ordering::SeqCst);
+        }
+    }
+
     pub fn try_commit<F>(&self, thread_id: u32, addr: u32, write_fn: F) -> bool
     where
         F: FnOnce(),
