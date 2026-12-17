@@ -26,26 +26,30 @@ fn rgb565_to_rgb8(c: u16) -> [u8; 3] {
     [r, g, b]
 }
 
+#[inline(always)]
+fn part1by1(mut n: u32) -> u32 {
+    n &= 0x0000_FFFF;
+    n = (n ^ (n << 8)) & 0x00FF_00FF;
+    n = (n ^ (n << 4)) & 0x0F0F_0F0F;
+    n = (n ^ (n << 2)) & 0x3333_3333;
+    n = (n ^ (n << 1)) & 0x5555_5555;
+    n
+}
+
 /// Computes the Morton (Z-order) swizzled texel index for a 2D texture of size `w x h`.
 #[inline]
-fn morton_index(mut x: u32, mut y: u32, w: u32, h: u32) -> u32 {
-    let mut log_w = w.next_power_of_two().trailing_zeros();
-    let mut log_h = h.next_power_of_two().trailing_zeros();
-    let mut idx = 0u32;
-    let mut shift = 0u32;
-    while log_w > 0 || log_h > 0 {
-        if log_w > 0 {
-            idx |= (x & 1) << shift;
-            x >>= 1;
-            shift += 1;
-            log_w -= 1;
-        }
-        if log_h > 0 {
-            idx |= (y & 1) << shift;
-            y >>= 1;
-            shift += 1;
-            log_h -= 1;
-        }
+fn morton_index(x: u32, y: u32, w: u32, h: u32) -> u32 {
+    let log_w = w.next_power_of_two().trailing_zeros().min(16);
+    let log_h = h.next_power_of_two().trailing_zeros().min(16);
+    let common = log_w.min(log_h);
+    let mask = if common >= 32 { u32::MAX } else { (1u32 << common) - 1 };
+    let mut idx = part1by1(x & mask) | (part1by1(y & mask) << 1);
+    if log_w > common {
+        let rem_mask = (1u32 << (log_w - common)) - 1;
+        idx |= ((x >> common) & rem_mask) << (2 * common);
+    } else if log_h > common {
+        let rem_mask = (1u32 << (log_h - common)) - 1;
+        idx |= ((y >> common) & rem_mask) << (2 * common);
     }
     idx
 }
@@ -171,8 +175,11 @@ pub fn apply_texture_remap(rgba: [u8; 4], remap: u32) -> [u8; 4] {
     [r, g, b, a]
 }
 
-#[inline]
+#[inline(always)]
 fn wrap_uv(coord: f32, wrap: u8) -> f32 {
+    if coord >= 0.0 && coord < 1.0 {
+        return coord;
+    }
     if !coord.is_finite() {
         return 0.0;
     }

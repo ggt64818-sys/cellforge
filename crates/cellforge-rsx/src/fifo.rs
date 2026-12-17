@@ -23,6 +23,7 @@ pub const NV4097_SET_BLEND_EQUATION: u32 = 0x0320;
 pub const NV4097_SET_COLOR_MASK: u32 = 0x0324;
 pub const NV4097_SET_SCISSOR_HORIZONTAL: u32 = 0x08C0;
 pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x08C4;
+pub const NV4097_SET_SHADER_PROGRAM: u32 = 0x08E4;
 pub const NV4097_SET_VIEWPORT_OFFSET: u32 = 0x0A20;
 pub const NV4097_SET_VIEWPORT_SCALE: u32 = 0x0A30;
 pub const NV4097_SET_TRANSFORM_PROGRAM: u32 = 0x0B80;
@@ -44,15 +45,18 @@ pub const NV4097_SET_TEXTURE_CONTROL0: u32 = 0x1A0C;
 pub const NV4097_SET_TEXTURE_CONTROL1: u32 = 0x1A10;
 pub const NV4097_SET_TEXTURE_IMAGE_RECT: u32 = 0x1A18;
 pub const NV4097_SET_VERTEX_DATA4F_M: u32 = 0x1C00;
+pub const NV4097_SET_SHADER_CONTROL: u32 = 0x1D60;
 pub const NV4097_SET_SEMAPHORE_OFFSET: u32 = 0x1D6C;
 pub const NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE: u32 = 0x1D70;
 pub const NV4097_TEXTURE_READ_SEMAPHORE_RELEASE: u32 = 0x1D74;
+pub const NV4097_SET_SHADER_WINDOW: u32 = 0x1D88;
 pub const NV4097_SET_COLOR_CLEAR_VALUE: u32 = 0x1D90;
 pub const NV4097_CLEAR_SURFACE: u32 = 0x1D94;
 pub const NV4097_SET_TRANSFORM_PROGRAM_LOAD: u32 = 0x1E9C;
 pub const NV4097_SET_TRANSFORM_PROGRAM_START: u32 = 0x1EA0;
 pub const NV4097_SET_TRANSFORM_CONSTANT_LOAD: u32 = 0x1EFC;
 pub const NV4097_SET_TRANSFORM_CONSTANT: u32 = 0x1F00;
+pub const NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK: u32 = 0x1FF4;
 
 // NV0039 Memory-to-Memory DMA Transfer (Subchannel 1 = 0x2000)
 pub const NV0039_SET_CONTEXT_DMA_BUFFER_IN: u32 = 0x2184;
@@ -230,6 +234,19 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             rsx.scissor.y = arg & 0xFFFF;
             rsx.scissor.h = (arg >> 16) & 0xFFFF;
         }
+        NV4097_SET_SHADER_PROGRAM => {
+            rsx.fp_program_loc = if (arg & 3) == 2 { 1 } else { 0 };
+            rsx.fp_program_offset = arg & !3;
+        }
+        NV4097_SET_SHADER_CONTROL => {
+            rsx.fp_control = arg;
+        }
+        NV4097_SET_SHADER_WINDOW => {
+            rsx.shader_window = arg;
+        }
+        NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK => {
+            rsx.vp_output_mask = arg;
+        }
         m if (NV4097_SET_VIEWPORT_OFFSET..NV4097_SET_VIEWPORT_OFFSET + 16).contains(&m) => {
             let idx = ((m - NV4097_SET_VIEWPORT_OFFSET) / 4) as usize;
             rsx.viewport_offset[idx] = f32::from_bits(arg);
@@ -351,6 +368,7 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                     if rsx.hw_vulkan {
                         record_hw_draw(rsx, mem, mode, &verts);
                     } else {
+                        ensure_active_fp(rsx, mem);
                         crate::raster::draw_primitives(rsx, mem, mode, &verts);
                     }
                     rsx.prof_raster_ns += t0.elapsed().as_nanos() as u64;
@@ -920,7 +938,7 @@ fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::
             ndc_z * rsx.viewport_scale[2] + rsx.viewport_offset[2],
             inv_w,
         ];
-        let color = if out.color == [0.0; 4] {
+        let color = if out.color == [0.0; 4] && (rsx.vp_output_mask & 1) == 0 {
             [1.0, 1.0, 1.0, 1.0]
         } else {
             out.color
@@ -929,6 +947,8 @@ fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::
             pos,
             color,
             uv: out.uv,
+            uv2: out.uv2,
+            tex1: out.tex1,
         };
     }
 
@@ -945,7 +965,9 @@ fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::
     };
     let color = inputs[3];
     let uv = [inputs[8][0], inputs[8][1]];
-    crate::raster::RsxVertex { pos, color, uv }
+    let uv2 = [inputs[8][2], inputs[8][3]];
+    let tex1 = inputs[9];
+    crate::raster::RsxVertex { pos, color, uv, uv2, tex1 }
 }
 
 fn fetch_vertex(rsx: &RsxEngine, mem: &MemoryBus, vert_idx: u32) -> Option<crate::raster::RsxVertex> {
@@ -1036,7 +1058,41 @@ fn draw_inline_array(rsx: &mut RsxEngine, mem: &MemoryBus, mode: u32, words: &[u
     if rsx.hw_vulkan {
         record_hw_draw(rsx, mem, mode, &verts);
     } else {
+        ensure_active_fp(rsx, mem);
         crate::raster::draw_primitives(rsx, mem, mode, &verts);
+    }
+}
+
+fn ensure_active_fp(rsx: &mut RsxEngine, mem: &MemoryBus) {
+    let off = rsx.fp_program_offset;
+    if off == 0 {
+        rsx.active_fp = None;
+        return;
+    }
+    let loc = rsx.fp_program_loc;
+    let ctrl = rsx.fp_control;
+    let base = if loc == 1 && rsx.io_base != 0 {
+        rsx.io_base
+    } else {
+        RSX_VRAM_BASE
+    };
+    let key = (loc, off, ctrl);
+    let cur_w0 = mem.read_u32(base.wrapping_add(off)).ok();
+    let cached = rsx
+        .fp_cache
+        .get(&key)
+        .filter(|p| Some(p.first_word) == cur_w0)
+        .cloned();
+    if let Some(p) = cached {
+        rsx.active_fp = Some(p);
+    } else if let Some(p) = crate::fp::decode_fp(mem, base, off, ctrl) {
+        if rsx.fp_cache.len() > 2048 {
+            rsx.fp_cache.clear();
+        }
+        rsx.fp_cache.insert(key, p.clone());
+        rsx.active_fp = Some(p);
+    } else {
+        rsx.active_fp = None;
     }
 }
 

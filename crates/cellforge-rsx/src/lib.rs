@@ -1,4 +1,5 @@
 pub mod fifo;
+pub mod fp;
 pub mod raster;
 pub mod spirv;
 pub mod texture;
@@ -156,6 +157,13 @@ pub struct RsxEngine {
     pub vp_const_idx: usize,
     pub vp_const_comp: usize,
     pub inline_words: Vec<u32>,
+    pub fp_program_offset: u32,
+    pub fp_program_loc: u8,
+    pub fp_control: u32,
+    pub shader_window: u32,
+    pub vp_output_mask: u32,
+    pub fp_cache: HashMap<(u8, u32, u32), fp::FpProgram>,
+    pub active_fp: Option<fp::FpProgram>,
     // NV0039 Memory-to-Memory DMA transfer state (cellGcmSetTransferData)
     pub dma_in_loc: u8,
     pub dma_out_loc: u8,
@@ -258,6 +266,13 @@ impl RsxEngine {
             vp_const_idx: 0,
             vp_const_comp: 0,
             inline_words: Vec::new(),
+            fp_program_offset: 0,
+            fp_program_loc: 0,
+            fp_control: 0,
+            shader_window: 0x1000, // CELL_GCM_WINDOW_ORIGIN_BOTTOM by default
+            vp_output_mask: 0x003F_FFFF,
+            fp_cache: HashMap::new(),
+            active_fp: None,
             dma_in_loc: 0,
             dma_out_loc: 0,
             dma_offset_in: 0,
@@ -709,10 +724,10 @@ mod tests {
         };
         rsx.blend.enabled = true;
         let verts = [
-            raster::RsxVertex { pos: [4.0, 4.0, 0.0, 1.0], color: [1.0; 4], uv: [0.0, 0.0] },
-            raster::RsxVertex { pos: [14.0, 4.0, 0.0, 1.0], color: [1.0; 4], uv: [1.0, 0.0] },
-            raster::RsxVertex { pos: [14.0, 14.0, 0.0, 1.0], color: [1.0; 4], uv: [1.0, 1.0] },
-            raster::RsxVertex { pos: [4.0, 14.0, 0.0, 1.0], color: [1.0; 4], uv: [0.0, 1.0] },
+            raster::RsxVertex { pos: [4.0, 4.0, 0.0, 1.0], color: [1.0; 4], uv: [0.0, 0.0], ..Default::default() },
+            raster::RsxVertex { pos: [14.0, 4.0, 0.0, 1.0], color: [1.0; 4], uv: [1.0, 0.0], ..Default::default() },
+            raster::RsxVertex { pos: [14.0, 14.0, 0.0, 1.0], color: [1.0; 4], uv: [1.0, 1.0], ..Default::default() },
+            raster::RsxVertex { pos: [4.0, 14.0, 0.0, 1.0], color: [1.0; 4], uv: [0.0, 1.0], ..Default::default() },
         ];
         raster::draw_primitives(&rsx, &mem, raster::CELL_GCM_PRIMITIVE_QUADS, &verts);
 
@@ -746,9 +761,9 @@ mod tests {
             h: 8,
         };
         let verts = [
-            raster::RsxVertex { pos: [0.0, 0.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0] },
-            raster::RsxVertex { pos: [20.0, 0.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0] },
-            raster::RsxVertex { pos: [0.0, 20.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0] },
+            raster::RsxVertex { pos: [0.0, 0.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0], ..Default::default() },
+            raster::RsxVertex { pos: [20.0, 0.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0], ..Default::default() },
+            raster::RsxVertex { pos: [0.0, 20.0, 0.0, 1.0], color: [0.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0], ..Default::default() },
         ];
         raster::draw_primitives(&rsx, &mem, raster::CELL_GCM_PRIMITIVE_TRIANGLES, &verts);
         // (2,2) inside scissor -> green

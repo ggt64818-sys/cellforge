@@ -124,21 +124,17 @@ impl EmulatorSession {
 
         // Initialize PowerPC64 TLS pointer (r13) if PT_TLS segment is present
         if let Some(tls) = image.tls {
-            let tls_alloc = ((tls.mem_size.max(PAGE_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
-            if !mem.is_mapped(TLS_BASE, tls_alloc) {
-                mem.map_region(TLS_BASE, tls_alloc)?;
-            }
-            if tls.file_size > 0 {
-                let mut init_data = vec![0u8; tls.file_size as usize];
-                if mem.read_bytes(tls.vaddr, &mut init_data).is_ok() {
-                    let _ = mem.write_bytes(TLS_BASE, &init_data);
+            kernel.tls_vaddr = tls.vaddr;
+            kernel.tls_file_size = tls.file_size;
+            kernel.tls_mem_size = tls.mem_size;
+            kernel.next_tls_addr = TLS_BASE;
+            if let Some(main_r13) = kernel.alloc_thread_tls(&mem) {
+                if let Some(t) = kernel.threads.threads.get_mut(&main_tid) {
+                    t.state.gpr[8] = u64::from(tls.vaddr);
+                    t.state.gpr[9] = u64::from(tls.file_size);
+                    t.state.gpr[10] = u64::from(tls.mem_size);
+                    t.state.gpr[13] = main_r13;
                 }
-            }
-            if let Some(t) = kernel.threads.threads.get_mut(&main_tid) {
-                t.state.gpr[8] = u64::from(tls.vaddr);
-                t.state.gpr[9] = u64::from(tls.file_size);
-                t.state.gpr[10] = u64::from(tls.mem_size);
-                t.state.gpr[13] = u64::from(TLS_BASE + 0x7000);
             }
         }
         let _ = prx::PT_PROC_PRXPARAM;
@@ -187,8 +183,8 @@ impl EmulatorSession {
             ));
         }
         if !self.kernel.opened_files.is_empty() {
-            out.push_str("Opened files (first 20):\n");
-            for (p, ok) in self.kernel.opened_files.iter().take(20) {
+            out.push_str(&format!("Opened files ({}):\n", self.kernel.opened_files.len()));
+            for (p, ok) in &self.kernel.opened_files {
                 out.push_str(&format!("  [{}] {p}\n", if *ok { "OK" } else { "ERR" }));
             }
         }
@@ -217,7 +213,7 @@ impl EmulatorSession {
                 .map(|(k, &v)| (k.as_str(), v))
                 .collect();
             hles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            out.push_str("HLE calls during flips 720..=725:\n");
+            out.push_str("HLE calls during flips 2500..=2505:\n");
             for (k, v) in hles {
                 out.push_str(&format!("  {k}: {v}\n"));
             }

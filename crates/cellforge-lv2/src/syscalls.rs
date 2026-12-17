@@ -234,6 +234,9 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         // sys_timer_usleep (141) / sys_timer_sleep (142)
         n @ (141 | 142) => {
             drain_gcm_fifo(kernel, mem);
+            if !kernel.spurs_jobchains.is_empty() {
+                poll_spurs_jobchains(kernel, mem);
+            }
             let usec = if n == 142 {
                 args[0].saturating_mul(1_000_000)
             } else {
@@ -526,18 +529,12 @@ fn sys_ppu_thread_create(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus
         return CELL_ENOMEM;
     }
 
-    let parent_r13 = kernel
-        .threads
-        .current
-        .and_then(|c| kernel.threads.threads.get(&c))
-        .map(|t| t.state.gpr[13])
-        .unwrap_or(0);
     let new_tid = kernel
         .threads
         .spawn_with_stack_ownership(entry_pc, entry_toc, arg, stack_addr, stack_size, true);
-    if parent_r13 != 0 {
+    if let Some(child_r13) = kernel.alloc_thread_tls(mem) {
         if let Some(nt) = kernel.threads.threads.get_mut(&new_tid) {
-            nt.state.gpr[13] = parent_r13;
+            nt.state.gpr[13] = child_r13;
         }
     }
     if mem.write_u64(out_tid_addr, new_tid).is_err() {
@@ -1032,7 +1029,7 @@ fn dispatch_hle(
     args: [u64; 6],
     mem: &MemoryBus,
 ) -> SyscallOutcome {
-    let sample_frame = (720..=725).contains(&kernel.rsx.stats.flip_count);
+    let sample_frame = (2500..=2505).contains(&kernel.rsx.stats.flip_count);
     if let Some((module, nid)) = kernel.hle.lookup_unresolved(num) {
         let module = module.to_owned();
         if sample_frame {
@@ -1551,7 +1548,13 @@ fn dispatch_hle(
                 .threads
                 .threads
                 .iter()
-                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
+                .any(|(&other_tid, t)| {
+                    other_tid != tid
+                        && matches!(
+                            t.status,
+                            ThreadStatus::Ready | ThreadStatus::Blocked(WaitReason::LwCondTimed { .. })
+                        )
+                });
             if has_other_ready {
                 if timeout == 0 {
                     kernel.threads.block_current(WaitReason::LwCond(lwcond_addr));
@@ -1884,6 +1887,246 @@ fn dispatch_hle(
             let ret = hle_gcm_address_to_offset(kernel, args[0], args[2], mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursJobChainAttributeInitialize => {
+            // _cellSpursJobChainAttributeInitialize(revision, sdkVersion, attr, jobList, sizeJob, maxGrabbedJob, ...)
+            let attr = args[2] as u32;
+            let job_list = args[3] as u32;
+            kernel
+                .spurs_jobchain_attrs
+                .insert(attr, (job_list, String::new()));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursJobChainAttributeSetName => {
+            let attr = args[0] as u32;
+            let name = read_guest_cstring(mem, args[1], 64).unwrap_or_default();
+            if let Some(entry) = kernel.spurs_jobchain_attrs.get_mut(&attr) {
+                entry.1 = name;
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursCreateJobChainWithAttribute => {
+            let jc = args[1] as u32;
+            let attr = args[2] as u32;
+            let info = kernel
+                .spurs_jobchain_attrs
+                .get(&attr)
+                .cloned()
+                .unwrap_or((0, String::new()));
+            kernel.spurs_jobchains.insert(jc, (info.0, info.1, false));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursRunJobChain => {
+            // cellSpursRunJobChain(CellSpursJobChain* jobChain)
+            let jc = args[0] as u32;
+            if let Some(entry) = kernel.spurs_jobchains.get_mut(&jc) {
+                entry.2 = true;
+            }
+            poll_spurs_jobchains(kernel, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+    }
+}
+
+fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
+    const JOB_BASE: u32 = 0x04000;
+    const RET_ADDR: u32 = 0x03FF0;
+    const JOB_DMA_TAG: u32 = 20;
+    const JOB_STACK_DEFAULT: u32 = 8192;
+    const MAX_SPU_STEPS: u32 = 1_000_000;
+
+    let align1024 = |x: u32| (x + 1023) & !1023;
+    let Ok(ea_bin_64) = mem.read_u64(job_ea) else { return };
+    let ea_bin = (ea_bin_64 & !1) as u32;
+    let size_bin = (mem.read_u16(job_ea + 0x08).unwrap_or(0) as u32) << 4;
+    let n_dma = (mem.read_u16(job_ea + 0x0A).unwrap_or(0) as u32) / 8;
+    let use_io = mem.read_u32(job_ea + 0x10).unwrap_or(0);
+    let size_io = mem.read_u32(job_ea + 0x14).unwrap_or(0);
+    let size_out = mem.read_u32(job_ea + 0x18).unwrap_or(0);
+    let size_stk_raw = (mem.read_u16(job_ea + 0x1C).unwrap_or(0) as u32) << 4;
+    let size_stk = if size_stk_raw == 0 { JOB_STACK_DEFAULT } else { size_stk_raw };
+    let size_scr = (mem.read_u16(job_ea + 0x1E).unwrap_or(0) as u32) << 4;
+    let n_cache = (mem.read_u32(job_ea + 0x24).unwrap_or(0) / 8).min(4);
+
+    if ea_bin == 0 || size_bin == 0 || JOB_BASE.saturating_add(size_bin) > SPU_LS_SIZE as u32 {
+        return;
+    }
+    if !mem.is_mapped(ea_bin, size_bin) {
+        return;
+    }
+
+    let mut spu = Box::new(SpuThreadState::new(0));
+    if mem.read_bytes(ea_bin, &mut spu.ls[JOB_BASE as usize..(JOB_BASE + size_bin) as usize]).is_err() {
+        return;
+    }
+
+    let mut p = align1024(JOB_BASE + size_bin);
+    let io_ls = p;
+    p += align1024(size_io);
+    let mut out_ls = p;
+    p += align1024(size_out);
+    if use_io != 0 && size_out == 0 {
+        out_ls = io_ls;
+    }
+    let ss_size = align1024(size_scr.saturating_add(size_stk));
+    let s_ls = p;
+    let stack_top = p.saturating_add(ss_size);
+    p = stack_top;
+
+    let dma_base = job_ea + 0x30;
+    let cache_base = dma_base + n_dma * 8;
+    let mut cache_ls = [0u32; 4];
+    for i in 0..n_cache {
+        let Ok(e) = mem.read_u64(cache_base + i * 8) else { continue };
+        let sz = (e >> 32) as u32;
+        let eal = e as u32;
+        if sz == 0 || eal == 0 || p.saturating_add(sz) > SPU_LS_SIZE as u32 || !mem.is_mapped(eal, sz) {
+            continue;
+        }
+        if mem.read_bytes(eal, &mut spu.ls[p as usize..(p + sz) as usize]).is_ok() {
+            cache_ls[i as usize] = p;
+            p += align1024(sz);
+        }
+    }
+
+    let mut io_cur = io_ls;
+    for i in 0..n_dma {
+        let Ok(e) = mem.read_u64(dma_base + i * 8) else { continue };
+        let sz = ((e >> 32) & 0x7FFF) as u32;
+        let eal = e as u32;
+        if sz == 0 || eal == 0 || io_cur.saturating_add(sz) > SPU_LS_SIZE as u32 || !mem.is_mapped(eal, sz) {
+            continue;
+        }
+        if mem.read_bytes(eal, &mut spu.ls[io_cur as usize..(io_cur + sz) as usize]).is_ok() {
+            io_cur += (sz + 15) & !15;
+        }
+    }
+
+    let desc_ls = (SPU_LS_SIZE as u32) - 0x400;
+    let ctx_ls = desc_ls - 0x40;
+    let dsz = if mem.is_mapped(job_ea, 256) {
+        256
+    } else if mem.is_mapped(job_ea, 128) {
+        128
+    } else {
+        64
+    };
+    let _ = mem.read_bytes(job_ea, &mut spu.ls[desc_ls as usize..(desc_ls + dsz) as usize]);
+
+    // Kernel LS area (0x00000..0x03FFF): SPU number, DMA tag, stop trampoline
+    spu.ls_write_u32(0x1C8, 0);
+    spu.ls_write_u32(0x1CC, JOB_DMA_TAG);
+    spu.ls_write_u32(RET_ADDR, 0x0000_0100); // stop 0x100
+
+    let is_jobcrt = &spu.ls[(JOB_BASE + 0x30) as usize..(JOB_BASE + 0x36) as usize] == b"JOBCRT";
+    let jm_iface = if is_jobcrt { ctx_ls + 0x30 } else { 0 };
+    let size_field = ((if dsz == 64 { 0 } else { dsz / 128 }) & 0xF) << 28;
+    spu.ls_write_u32(ctx_ls + 0x00, io_ls);
+    for i in 0..4u32 {
+        spu.ls_write_u32(ctx_ls + 0x04 + i * 4, cache_ls[i as usize]);
+    }
+    spu.ls_write_u32(ctx_ls + 0x14, size_field | jm_iface);
+    spu.ls_write_u32(ctx_ls + 0x18, ((n_dma & 0xFFFF) << 16) | (n_cache & 0xFFFF));
+    spu.ls_write_u32(ctx_ls + 0x1C, out_ls);
+    spu.ls_write_u32(ctx_ls + 0x20, s_ls);
+    spu.ls_write_u32(ctx_ls + 0x24, JOB_DMA_TAG);
+    spu.ls_write_u32(ctx_ls + 0x28, 0);
+    spu.ls_write_u32(ctx_ls + 0x2C, job_ea);
+
+    let entry_off = if is_jobcrt {
+        let off = spu.ls_read_u32(JOB_BASE + 0x1C);
+        if off >= 0x40 && off < size_bin && (off & 3) == 0 {
+            off
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let sp = (stack_top - 32) & !15;
+    let stk_base = s_ls + size_scr;
+    let avail = sp.saturating_sub(stk_base);
+    spu.gpr[0] = [RET_ADDR, 0, 0, 0];
+    spu.gpr[1] = [sp, avail, 0, 0];
+    spu.gpr[3] = [ctx_ls, 0, 0, 0];
+    spu.gpr[4] = [desc_ls, 0, 0, 0];
+    spu.pc = JOB_BASE + entry_off;
+
+    let mut steps = 0u32;
+    let mut reason = "max_steps";
+    let mut detail = 0u32;
+    while steps < MAX_SPU_STEPS {
+        steps += 1;
+        match SpuInterpreter.step(&mut spu, mem) {
+            Ok(SpuStepOutcome::Continue) => {}
+            Ok(SpuStepOutcome::Stop(code)) => {
+                reason = "stop";
+                detail = code;
+                break;
+            }
+            Ok(SpuStepOutcome::Unimplemented(insn)) => {
+                reason = "unimplemented";
+                detail = insn;
+                break;
+            }
+            Err(_) => {
+                reason = "mem_err";
+                break;
+            }
+        }
+    }
+
+    let _ = (jc, flip, reason, detail, steps);
+}
+
+pub(crate) fn poll_spurs_jobchains(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    for (&jc, (pc, name, running)) in kernel.spurs_jobchains.iter_mut() {
+        if !*running || *pc == 0 {
+            continue;
+        }
+        for _ in 0..256 {
+            if *pc == 0 || !mem.is_mapped(*pc, 8) {
+                break;
+            }
+            let flip = kernel.rsx.stats.flip_count;
+            let Ok(cmd) = mem.read_u64(*pc) else { break };
+            let tag = cmd & 7;
+            if cmd == 0x7F || cmd == 6 {
+                // CELL_SPURS_JOB_COMMAND_JTS: wait at *pc until PPU overwrites slot
+                break;
+            } else if cmd == 0 {
+                // In SPURS JobChain2 ring buffers (e.g. EdgeAnim), 0x00 is NOP separating blocks.
+                let next_cmd = mem.read_u64(pc.wrapping_add(8)).unwrap_or(0);
+                if name == "EdgeAnim" || next_cmd == 0x7F || next_cmd >= 0x10000 {
+                    *pc = pc.wrapping_add(8);
+                } else {
+                    *running = false;
+                    break;
+                }
+            } else if cmd < 0x1000 {
+                // Control opcodes: SYNC (0x01, 0x0A, 0x17), RET (4), NOP (5), FLUSH, GUARD
+                *pc = pc.wrapping_add(8);
+            } else if tag == 2 || tag == 3 {
+                // CELL_SPURS_JOB_COMMAND_NEXT(ea) / CALL(ea)
+                *pc = (cmd & !7) as u32;
+            } else if tag == 7 {
+                // CELL_SPURS_JOB_COMMAND_GUARD(ea)
+                *pc = pc.wrapping_add(8);
+            } else if tag == 0 {
+                // CELL_SPURS_JOB_COMMAND_JOB(job_ea)
+                let job_ea = cmd as u32;
+                if mem.is_mapped(job_ea, 0x80) {
+                    run_spurs_spu_job(mem, job_ea, jc, flip);
+                }
+                *pc = pc.wrapping_add(8);
+            } else {
+                *pc = pc.wrapping_add(8);
+            }
         }
     }
 }

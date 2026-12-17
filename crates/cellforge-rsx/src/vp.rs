@@ -11,6 +11,8 @@ pub struct VpOutput {
     pub pos: [f32; 4],
     pub color: [f32; 4],
     pub uv: [f32; 2],
+    pub uv2: [f32; 2],
+    pub tex1: [f32; 4],
 }
 
 #[inline]
@@ -360,5 +362,7 @@ pub fn execute_vp(
         pos: outputs[0],
         color: outputs[1],
         uv: [outputs[7][0], outputs[7][1]],
+        uv2: [outputs[7][2], outputs[7][3]],
+        tex1: outputs[8],
     }
 }

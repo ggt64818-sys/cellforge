@@ -81,6 +81,10 @@ pub enum HleFunction {
     CellGcmSetFlipHandler = 69,
     CellGcmFlipHandlerReturn = 70,
     CellFsReaddir = 71,
+    CellSpursJobChainAttributeInitialize = 72,
+    CellSpursJobChainAttributeSetName = 73,
+    CellSpursCreateJobChainWithAttribute = 74,
+    CellSpursRunJobChain = 75,
 }
 
 impl HleFunction {
@@ -161,6 +165,10 @@ impl HleFunction {
             69 => Some(Self::CellGcmSetFlipHandler),
             70 => Some(Self::CellGcmFlipHandlerReturn),
             71 => Some(Self::CellFsReaddir),
+            72 => Some(Self::CellSpursJobChainAttributeInitialize),
+            73 => Some(Self::CellSpursJobChainAttributeSetName),
+            74 => Some(Self::CellSpursCreateJobChainWithAttribute),
+            75 => Some(Self::CellSpursRunJobChain),
             _ => None,
         }
     }
@@ -282,6 +290,10 @@ impl HleRegistry {
             ("cellGcmSys", 0xA41E_F7E8, HleFunction::CellGcmSetFlipHandler),
             ("cellGcmSys", 0xFFFF_0003, HleFunction::CellGcmFlipHandlerReturn),
             ("sys_fs", 0x5C74_903D, HleFunction::CellFsReaddir),
+            ("cellSpurs", 0x3548_F483, HleFunction::CellSpursJobChainAttributeInitialize),
+            ("cellSpurs", 0x9FEF_70C2, HleFunction::CellSpursJobChainAttributeSetName),
+            ("cellSpurs", 0x303C_19CD, HleFunction::CellSpursCreateJobChainWithAttribute),
+            ("cellSpurs", 0xF317_31BB, HleFunction::CellSpursRunJobChain),
         ];
         for &(module, nid, func) in defaults {
             self.install_stub(mem, module, nid, HLE_SYSCALL_BASE + func as u64)?;

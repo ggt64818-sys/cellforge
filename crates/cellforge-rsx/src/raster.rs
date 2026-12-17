@@ -30,6 +30,8 @@ pub struct RsxVertex {
     pub pos: [f32; 4],
     pub color: [f32; 4],
     pub uv: [f32; 2],
+    pub uv2: [f32; 2],
+    pub tex1: [f32; 4],
 }
 
 impl Default for RsxVertex {
@@ -38,6 +40,8 @@ impl Default for RsxVertex {
             pos: [0.0, 0.0, 0.0, 1.0],
             color: [1.0, 1.0, 1.0, 1.0],
             uv: [0.0, 0.0],
+            uv2: [0.0, 0.0],
+            tex1: [0.0, 0.0, 0.0, 1.0],
         }
     }
 }
@@ -129,11 +133,33 @@ pub fn draw_primitives(
             .and_then(|v| v.parse::<u64>().ok())
     });
     if dump_target == Some(rsx.stats.flip_count) {
+        static SEEN_FP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u8, u32)>>> =
+            std::sync::OnceLock::new();
+        if rsx.fp_program_offset != 0
+            && SEEN_FP
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .unwrap()
+                .insert((rsx.fp_program_loc, rsx.fp_program_offset))
+        {
+            dump_nv40_fp(rsx, mem);
+        }
         let v0 = verts.first().copied().unwrap_or_default();
         let v1 = verts.get(1).copied().unwrap_or_default();
         let v2 = verts.get(2).copied().unwrap_or_default();
         let tc0 = sample_tex0(rsx, mem, v0.uv[0], v0.uv[1]);
         let t0 = &rsx.textures[0];
+        let mut active_tex = String::new();
+        for (u, tu) in rsx.textures.iter().enumerate() {
+            if tu.enabled {
+                use std::fmt::Write;
+                let _ = write!(
+                    active_tex,
+                    " t{u}(off=0x{:X},fmt=0x{:02X},{}x{},rm=0x{:04X},w={},{})",
+                    tu.offset, tu.format, tu.width, tu.height, tu.remap & 0xFFFF, tu.wrap_s, tu.wrap_t
+                );
+            }
+        }
         let mut nz = 0usize;
         if t0.enabled {
             let base = if t0.location == 1 && rsx.io_base != 0 {
@@ -147,13 +173,19 @@ pub fn draw_primitives(
             }
         }
         eprintln!(
-            "[AUDIT #{}] m={} n={} surf=0x{:X}({}x{}) t0=(en={} off=0x{:X} loc={} fmt=0x{:02X} {}x{} p={} rm=0x{:04X} nz4k={}) bl=({},{:X},{:X}) at=({},{:X},{}) v0=({:.0},{:.0} uv={:.3},{:.3}) v1=({:.0},{:.0} uv={:.3},{:.3}) v2=({:.0},{:.0} uv={:.3},{:.3}) tc0={:.2},{:.2},{:.2},{:.2}",
+            "[AUDIT #{}] m={} n={} surf=0x{:X}({}x{}) fp=({}:0x{:X},ctrl=0x{:X},om=0x{:X}) vc0=({:.2},{:.2},{:.2},{:.2}){} t0=(en={} off=0x{:X} loc={} fmt=0x{:02X} {}x{} p={} rm=0x{:04X} nz4k={}) bl=({},{:X},{:X}) at=({},{:X},{}) v0=({:.0},{:.0} uv={:.3},{:.3}) v1=({:.0},{:.0} uv={:.3},{:.3}) v2=({:.0},{:.0} uv={:.3},{:.3}) tc0={:.2},{:.2},{:.2},{:.2}",
             rsx.stats.draw_calls,
             mode,
             verts.len(),
             rsx.surface_color_offset,
             rsx.surface_clip_w,
             rsx.surface_clip_h,
+            rsx.fp_program_loc,
+            rsx.fp_program_offset,
+            rsx.fp_control,
+            rsx.vp_output_mask,
+            v0.color[0], v0.color[1], v0.color[2], v0.color[3],
+            active_tex,
             t0.enabled,
             t0.offset,
             t0.location,
@@ -188,40 +220,33 @@ pub fn draw_primitives(
         );
     }
     let _ = mem.with_mapped_atomic(RSX_VRAM_BASE, RSX_VRAM_INITIAL_SIZE, |vram| {
-        let mut cache0 = TexBlockCache::default();
-        let mut cache1 = TexBlockCache::default();
+        let mut caches = [TexBlockCache::default(); 8];
         match mode {
             CELL_GCM_PRIMITIVE_TRIANGLES => {
                 for tri in verts.chunks_exact(3) {
-                    raster_triangle(rsx, mem, vram, &mut cache0, &mut cache1, tri[0], tri[1], tri[2]);
+                    raster_triangle(rsx, mem, vram, &mut caches, tri[0], tri[1], tri[2]);
                 }
             }
             CELL_GCM_PRIMITIVE_TRIANGLE_STRIP => {
                 for i in 0..verts.len().saturating_sub(2) {
                     if i % 2 == 0 {
-                        raster_triangle(
-                            rsx, mem, vram, &mut cache0, &mut cache1, verts[i], verts[i + 1], verts[i + 2],
-                        );
+                        raster_triangle(rsx, mem, vram, &mut caches, verts[i], verts[i + 1], verts[i + 2]);
                     } else {
-                        raster_triangle(
-                            rsx, mem, vram, &mut cache0, &mut cache1, verts[i + 1], verts[i], verts[i + 2],
-                        );
+                        raster_triangle(rsx, mem, vram, &mut caches, verts[i + 1], verts[i], verts[i + 2]);
                     }
                 }
             }
             CELL_GCM_PRIMITIVE_TRIANGLE_FAN => {
                 if verts.len() >= 3 {
                     for i in 1..(verts.len() - 1) {
-                        raster_triangle(
-                            rsx, mem, vram, &mut cache0, &mut cache1, verts[0], verts[i], verts[i + 1],
-                        );
+                        raster_triangle(rsx, mem, vram, &mut caches, verts[0], verts[i], verts[i + 1]);
                     }
                 }
             }
             CELL_GCM_PRIMITIVE_QUADS => {
                 for quad in verts.chunks_exact(4) {
-                    raster_triangle(rsx, mem, vram, &mut cache0, &mut cache1, quad[0], quad[1], quad[2]);
-                    raster_triangle(rsx, mem, vram, &mut cache0, &mut cache1, quad[0], quad[2], quad[3]);
+                    raster_triangle(rsx, mem, vram, &mut caches, quad[0], quad[1], quad[2]);
+                    raster_triangle(rsx, mem, vram, &mut caches, quad[0], quad[2], quad[3]);
                 }
             }
             _ => {}
@@ -284,8 +309,7 @@ fn raster_triangle(
     rsx: &RsxEngine,
     mem: &MemoryBus,
     vram: &[AtomicU8],
-    cache0: &mut TexBlockCache,
-    cache1: &mut TexBlockCache,
+    caches: &mut [TexBlockCache; 8],
     v0: RsxVertex,
     v1: RsxVertex,
     v2: RsxVertex,
@@ -385,10 +409,27 @@ fn raster_triangle(
     }
 
     // Hoist per-draw invariants outside pixel loop
+    let active_fp = rsx
+        .active_fp
+        .as_ref()
+        .filter(|p| !p.is_simple_tex0_mul_col0);
+    let fp_needs_uv2 = active_fp.is_some_and(|p| p.uses_tex0_zw);
+    let fp_needs_tex1 = active_fp.is_some_and(|p| p.uses_tex1);
+    let fp_needs_wpos = active_fp.is_some_and(|p| p.uses_wpos);
+    let window_h = if (rsx.shader_window & 0xFFF) != 0 {
+        rsx.shader_window & 0xFFF
+    } else {
+        surf_h
+    };
+    let origin_top = ((rsx.shader_window >> 12) & 0xF) == 0;
+
     let tex0 = &rsx.textures[0];
     let tex1 = &rsx.textures[1];
+    let tex4 = &rsx.textures[4];
     let tex0_in_vram = tex0.location == 0 || rsx.io_base == 0;
-    let is_lightmap_composite = !rsx.blend.enabled
+    let tex4_in_vram = tex4.location == 0 || rsx.io_base == 0;
+    let is_lightmap_composite = rsx.active_fp.is_none()
+        && !rsx.blend.enabled
         && tex0.enabled
         && tex0.width > 0
         && tex0.width * 2 == surf_w
@@ -400,20 +441,46 @@ fn raster_triangle(
         && tex1.height == surf_h;
     let tex1_in_vram = tex1.location == 0 || rsx.io_base == 0;
 
-    let s_rgb = rsx.blend.sfactor & 0xFFFF;
-    let d_rgb = rsx.blend.dfactor & 0xFFFF;
-    let eq_rgb = rsx.blend_equation & 0xFFFF;
-    let is_std_alpha_blend = rsx.blend.enabled
-        && s_rgb == NV40_BLEND_SRC_ALPHA
-        && d_rgb == NV40_BLEND_ONE_MINUS_SRC_ALPHA
-        && eq_rgb == 0x8006;
-
     let mask = rsx.color_mask;
     let write_a = (mask & 0x0100_0000) != 0;
     let write_r = (mask & 0x0001_0000) != 0;
     let write_g = (mask & 0x0000_0100) != 0;
     let write_b = (mask & 0x0000_0001) != 0;
     let full_mask = write_a && write_r && write_g && write_b;
+
+    let s_rgb = rsx.blend.sfactor & 0xFFFF;
+    let d_rgb = rsx.blend.dfactor & 0xFFFF;
+    let eq_rgb = rsx.blend_equation & 0xFFFF;
+    let s_a = if (rsx.blend.sfactor >> 16) != 0 {
+        rsx.blend.sfactor >> 16
+    } else {
+        s_rgb
+    };
+    let d_a = if (rsx.blend.dfactor >> 16) != 0 {
+        rsx.blend.dfactor >> 16
+    } else {
+        d_rgb
+    };
+    let eq_a = if (rsx.blend_equation >> 16) != 0 {
+        rsx.blend_equation >> 16
+    } else {
+        eq_rgb
+    };
+    let alpha_std_or_masked = !write_a
+        || (eq_a == 0x8006
+            && s_a == NV40_BLEND_SRC_ALPHA
+            && d_a == NV40_BLEND_ONE_MINUS_SRC_ALPHA);
+    let is_std_alpha_blend = rsx.blend.enabled
+        && s_rgb == NV40_BLEND_SRC_ALPHA
+        && d_rgb == NV40_BLEND_ONE_MINUS_SRC_ALPHA
+        && eq_rgb == 0x8006
+        && alpha_std_or_masked;
+    let is_add_alpha_blend = rsx.blend.enabled
+        && s_rgb == NV40_BLEND_SRC_ALPHA
+        && d_rgb == NV40_BLEND_ONE
+        && eq_rgb == 0x8006
+        && alpha_std_or_masked;
+    let skip_zero_alpha = is_std_alpha_blend || is_add_alpha_blend;
 
     let iw0 = v0.pos[3];
     let iw1 = v1.pos[3];
@@ -431,14 +498,16 @@ fn raster_triangle(
     let dv_dx = (v0.uv[1] * dw0_dx + v1.uv[1] * dw1_dx + v2.uv[1] * dw2_dx) * inv_area;
 
     let uniform_white = v0.color == [1.0; 4] && v1.color == [1.0; 4] && v2.color == [1.0; 4];
+    let need_weights = !uniform_white || fp_needs_uv2 || fp_needs_tex1;
 
     let vram_len = vram.len();
     let surf_off = rsx.surface_color_offset as usize;
     let pitch_usize = pitch as usize;
     let start_fx = (min_x as f32) + 0.5;
 
-    let raster_row = |py: i32, c0: &mut TexBlockCache, c1: &mut TexBlockCache| {
+    let raster_row = |py: i32, caches: &mut [TexBlockCache; 8]| {
         let fy = (py as f32) + 0.5;
+        let wpos_y = if origin_top { fy } else { (window_h as f32) - fy };
         let mut w0 = edge(v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1], start_fx, fy);
         let mut w1 = edge(v2.pos[0], v2.pos[1], v0.pos[0], v0.pos[1], start_fx, fy);
         let mut w2 = edge(v0.pos[0], v0.pos[1], v1.pos[0], v1.pos[1], start_fx, fy);
@@ -485,7 +554,7 @@ fn raster_triangle(
                     v0.uv[0] * p0 + v1.uv[0] * p1 + v2.uv[0] * p2,
                     v0.uv[1] * p0 + v1.uv[1] * p1 + v2.uv[1] * p2,
                 )
-            } else if uniform_white {
+            } else if !need_weights {
                 (0.0, 0.0, 0.0, cur_u, cur_v)
             } else {
                 (w0 * inv_area, w1 * inv_area, w2 * inv_area, cur_u, cur_v)
@@ -496,29 +565,161 @@ fn raster_triangle(
             cur_u += du_dx;
             cur_v += dv_dx;
 
-            let tc_u8 = if tex0_in_vram {
-                crate::texture::sample_texture_vram_u8(tex0, vram, u, v, c0)
+            let (mut sr, mut sg, mut sb, sa) = if let Some(fp) = active_fp {
+                let (uv2_u, uv2_v) = if fp_needs_uv2 {
+                    (
+                        v0.uv2[0] * p0 + v1.uv2[0] * p1 + v2.uv2[0] * p2,
+                        v0.uv2[1] * p0 + v1.uv2[1] * p1 + v2.uv2[1] * p2,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                let (pre_t0, pre_t4) = if fp.early_alpha_from_t0 {
+                    let tc0 = if tex0_in_vram {
+                        let c = crate::texture::sample_texture_vram_u8(tex0, vram, u, v, &mut caches[0]);
+                        [
+                            f32::from(c[0]) * (1.0 / 255.0),
+                            f32::from(c[1]) * (1.0 / 255.0),
+                            f32::from(c[2]) * (1.0 / 255.0),
+                            f32::from(c[3]) * (1.0 / 255.0),
+                        ]
+                    } else {
+                        crate::texture::sample_texture(tex0, rsx.io_base, mem, u, v)
+                    };
+                    let vc_a = if uniform_white {
+                        1.0
+                    } else {
+                        (v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2).clamp(0.0, 1.0)
+                    };
+                    let early_sa = (vc_a * tc0[3] * 255.0 + 0.5) as u8;
+                    if !passes_alpha_test(early_sa, &rsx.alpha_test)
+                        || (skip_zero_alpha && early_sa == 0)
+                    {
+                        continue;
+                    }
+                    (Some(tc0), None)
+                } else if fp.early_alpha_from_t4_zw {
+                    let tc4 = if tex4_in_vram {
+                        let c = crate::texture::sample_texture_vram_u8(
+                            tex4,
+                            vram,
+                            uv2_u,
+                            uv2_v,
+                            &mut caches[4],
+                        );
+                        [
+                            f32::from(c[0]) * (1.0 / 255.0),
+                            f32::from(c[1]) * (1.0 / 255.0),
+                            f32::from(c[2]) * (1.0 / 255.0),
+                            f32::from(c[3]) * (1.0 / 255.0),
+                        ]
+                    } else {
+                        crate::texture::sample_texture(tex4, rsx.io_base, mem, uv2_u, uv2_v)
+                    };
+                    let vc_a = if uniform_white {
+                        1.0
+                    } else {
+                        (v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2).clamp(0.0, 1.0)
+                    };
+                    let early_sa = (vc_a * tc4[3] * 255.0 + 0.5) as u8;
+                    if !passes_alpha_test(early_sa, &rsx.alpha_test)
+                        || (skip_zero_alpha && early_sa == 0)
+                    {
+                        continue;
+                    }
+                    (None, Some(tc4))
+                } else {
+                    (None, None)
+                };
+                let col0 = if uniform_white {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    [
+                        v0.color[0] * p0 + v1.color[0] * p1 + v2.color[0] * p2,
+                        v0.color[1] * p0 + v1.color[1] * p1 + v2.color[1] * p2,
+                        v0.color[2] * p0 + v1.color[2] * p1 + v2.color[2] * p2,
+                        v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2,
+                    ]
+                };
+                let tex1_v = if fp_needs_tex1 {
+                    [
+                        v0.tex1[0] * p0 + v1.tex1[0] * p1 + v2.tex1[0] * p2,
+                        v0.tex1[1] * p0 + v1.tex1[1] * p1 + v2.tex1[1] * p2,
+                        v0.tex1[2] * p0 + v1.tex1[2] * p1 + v2.tex1[2] * p2,
+                        v0.tex1[3] * p0 + v1.tex1[3] * p1 + v2.tex1[3] * p2,
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                };
+                let wpos = if fp_needs_wpos {
+                    [(px as f32) + 0.5, wpos_y, 0.0, 1.0]
+                } else {
+                    [0.0; 4]
+                };
+                let Some(fp_out) = crate::fp::execute_fp(
+                    fp,
+                    &crate::fp::FpInputs {
+                        wpos,
+                        col0,
+                        tex0: [u, v, uv2_u, uv2_v],
+                        tex1: tex1_v,
+                    },
+                    &rsx.textures,
+                    vram,
+                    rsx.io_base,
+                    mem,
+                    caches,
+                    pre_t0,
+                    pre_t4,
+                ) else {
+                    continue;
+                };
+                (
+                    (fp_out[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (fp_out[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (fp_out[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (fp_out[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                )
             } else {
-                let tc = crate::texture::sample_texture(tex0, rsx.io_base, mem, u, v);
-                [
-                    (tc[0] * 255.0) as u8,
-                    (tc[1] * 255.0) as u8,
-                    (tc[2] * 255.0) as u8,
-                    (tc[3] * 255.0) as u8,
-                ]
+                let tc_u8 = if tex0_in_vram {
+                    crate::texture::sample_texture_vram_u8(tex0, vram, u, v, &mut caches[0])
+                } else {
+                    let tc = crate::texture::sample_texture(tex0, rsx.io_base, mem, u, v);
+                    [
+                        (tc[0] * 255.0) as u8,
+                        (tc[1] * 255.0) as u8,
+                        (tc[2] * 255.0) as u8,
+                        (tc[3] * 255.0) as u8,
+                    ]
+                };
+
+                let sa = if uniform_white {
+                    tc_u8[3]
+                } else {
+                    let vc_a = (v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2).clamp(0.0, 1.0);
+                    (vc_a * f32::from(tc_u8[3]) + 0.5) as u8
+                };
+                if !passes_alpha_test(sa, &rsx.alpha_test) || (skip_zero_alpha && sa == 0) {
+                    continue;
+                }
+                let (sr, sg, sb) = if uniform_white {
+                    (tc_u8[0], tc_u8[1], tc_u8[2])
+                } else {
+                    let vc_r = (v0.color[0] * p0 + v1.color[0] * p1 + v2.color[0] * p2).clamp(0.0, 1.0);
+                    let vc_g = (v0.color[1] * p0 + v1.color[1] * p1 + v2.color[1] * p2).clamp(0.0, 1.0);
+                    let vc_b = (v0.color[2] * p0 + v1.color[2] * p1 + v2.color[2] * p2).clamp(0.0, 1.0);
+                    (
+                        (vc_r * f32::from(tc_u8[0]) + 0.5) as u8,
+                        (vc_g * f32::from(tc_u8[1]) + 0.5) as u8,
+                        (vc_b * f32::from(tc_u8[2]) + 0.5) as u8,
+                    )
+                };
+                (sr, sg, sb, sa)
             };
 
-            let sa = if uniform_white {
-                tc_u8[3]
-            } else {
-                let vc_a = (v0.color[3] * p0 + v1.color[3] * p1 + v2.color[3] * p2).clamp(0.0, 1.0);
-                (vc_a * f32::from(tc_u8[3]) + 0.5) as u8
-            };
-            if !passes_alpha_test(sa, &rsx.alpha_test) {
-                continue;
-            }
-            // Fast reject completely transparent pixels under standard alpha blending
-            if is_std_alpha_blend && sa == 0 {
+            if active_fp.is_some()
+                && (!passes_alpha_test(sa, &rsx.alpha_test) || (skip_zero_alpha && sa == 0))
+            {
                 continue;
             }
 
@@ -527,24 +728,12 @@ fn raster_triangle(
                 continue;
             }
 
-            let (mut sr, mut sg, mut sb) = if uniform_white {
-                (tc_u8[0], tc_u8[1], tc_u8[2])
-            } else {
-                let vc_r = (v0.color[0] * p0 + v1.color[0] * p1 + v2.color[0] * p2).clamp(0.0, 1.0);
-                let vc_g = (v0.color[1] * p0 + v1.color[1] * p1 + v2.color[1] * p2).clamp(0.0, 1.0);
-                let vc_b = (v0.color[2] * p0 + v1.color[2] * p1 + v2.color[2] * p2).clamp(0.0, 1.0);
-                (
-                    (vc_r * f32::from(tc_u8[0]) + 0.5) as u8,
-                    (vc_g * f32::from(tc_u8[1]) + 0.5) as u8,
-                    (vc_b * f32::from(tc_u8[2]) + 0.5) as u8,
-                )
-            };
             let mut out_a = sa;
 
             if is_lightmap_composite {
                 let scene = if use_tex1_scene {
                     if tex1_in_vram {
-                        crate::texture::sample_texture_vram_u8(tex1, vram, u, v, c1)
+                        crate::texture::sample_texture_vram_u8(tex1, vram, u, v, &mut caches[1])
                     } else {
                         let s = crate::texture::sample_texture(tex1, rsx.io_base, mem, u, v);
                         [
@@ -582,6 +771,19 @@ fn raster_triangle(
                         out_a = ((a * a + da * inv_a + 127) / 255) as u8;
                     }
                 }
+            } else if is_add_alpha_blend {
+                let dr = u16::from(vram[vram_off + 1].load(Ordering::Relaxed));
+                let dg = u16::from(vram[vram_off + 2].load(Ordering::Relaxed));
+                let db = u16::from(vram[vram_off + 3].load(Ordering::Relaxed));
+                let a = u16::from(sa);
+                sr = (dr + ((u16::from(sr) * a + 127) / 255)).min(255) as u8;
+                sg = (dg + ((u16::from(sg) * a + 127) / 255)).min(255) as u8;
+                sb = (db + ((u16::from(sb) * a + 127) / 255)).min(255) as u8;
+                if write_a {
+                    let da = u16::from(vram[vram_off].load(Ordering::Relaxed));
+                    let inv_a = 255 - a;
+                    out_a = ((a * a + da * inv_a + 127) / 255) as u8;
+                }
             } else if rsx.blend.enabled {
                 let da = vram[vram_off].load(Ordering::Relaxed);
                 let dr = vram[vram_off + 1].load(Ordering::Relaxed);
@@ -599,21 +801,6 @@ fn raster_triangle(
                     f32::from(sb) / 255.0,
                     f32::from(sa) / 255.0,
                 ];
-                let s_a = if (rsx.blend.sfactor >> 16) != 0 {
-                    rsx.blend.sfactor >> 16
-                } else {
-                    s_rgb
-                };
-                let d_a = if (rsx.blend.dfactor >> 16) != 0 {
-                    rsx.blend.dfactor >> 16
-                } else {
-                    d_rgb
-                };
-                let eq_a = if (rsx.blend_equation >> 16) != 0 {
-                    rsx.blend_equation >> 16
-                } else {
-                    eq_rgb
-                };
                 let combine = |eq: u32, s: f32, d: f32| -> f32 {
                     match eq {
                         0x8007 => s.min(d),
@@ -660,14 +847,127 @@ fn raster_triangle(
         }
     };
 
-    if (max_y - min_y) >= 48 && (max_x - min_x) >= 48 {
+    let par_fp = active_fp.is_some()
+        && (max_y - min_y) >= 24
+        && i64::from(max_x - min_x) * i64::from(max_y - min_y) >= 2048;
+    if par_fp || ((max_y - min_y) >= 48 && (max_x - min_x) >= 48) {
         (min_y..max_y).into_par_iter().for_each_init(
-            || (TexBlockCache::default(), TexBlockCache::default()),
-            |(c0, c1), py| raster_row(py, c0, c1),
+            || [TexBlockCache::default(); 8],
+            |row_caches, py| raster_row(py, row_caches),
         );
     } else {
         for py in min_y..max_y {
-            raster_row(py, cache0, cache1);
+            raster_row(py, caches);
         }
     }
+}
+
+fn dump_nv40_fp(rsx: &RsxEngine, mem: &MemoryBus) {
+    let base = if rsx.fp_program_loc == 1 && rsx.io_base != 0 {
+        rsx.io_base
+    } else {
+        RSX_VRAM_BASE
+    };
+    let addr = base.wrapping_add(rsx.fp_program_offset);
+    let read_fp_word = |off: u32| -> Option<u32> {
+        let w = mem.read_u32(addr.wrapping_add(off)).ok()?;
+        Some(w.rotate_left(16))
+    };
+    let fmt_src = |w: u32, opdst: u32, idx_op: bool, nop: bool| -> String {
+        if nop {
+            return String::new();
+        }
+        let rtype = w & 3;
+        let ridx = (w >> 2) & 0x3F;
+        let half = (w >> 8) & 1 != 0;
+        let swz_c = |s: u32| match s {
+            0 => 'x',
+            1 => 'y',
+            2 => 'z',
+            _ => 'w',
+        };
+        let sx = swz_c((w >> 9) & 3);
+        let sy = swz_c((w >> 11) & 3);
+        let sz = swz_c((w >> 13) & 3);
+        let sw = swz_c((w >> 15) & 3);
+        let neg = if (w >> 17) & 1 != 0 { "-" } else { "" };
+        let name = match rtype {
+            0 => format!("{}{ridx}", if half { "H" } else { "R" }),
+            1 => {
+                let inp = (opdst >> 13) & 0xF;
+                match inp {
+                    0 => "WPOS".into(),
+                    1 => "COL0".into(),
+                    2 => "COL1".into(),
+                    3 => "FOGC".into(),
+                    4..=13 => format!("TEX{}", inp - 4),
+                    14 => "FACING".into(),
+                    _ => format!("IN{inp}"),
+                }
+            }
+            2 => "CONST".into(),
+            _ => format!("UNK{rtype}"),
+        };
+        let swz = format!(".{sx}{sy}{sz}{sw}");
+        let s = format!("{neg}{name}{}", if swz == ".xyzw" { "" } else { &swz });
+        if idx_op { format!("{s}[idx]") } else { s }
+    };
+    const OPS: &[&str] = &[
+        "NOP", "MOV", "MUL", "ADD", "MAD", "DP3", "DP4", "DST", "MIN", "MAX", "SLT", "SGE", "SLE", "SGT", "SNE", "SEQ",
+        "FRC", "FLR", "KIL", "PK4", "UP4", "DDX", "DDY", "TEX", "TXP", "TXD", "RCP", "RSQ", "EX2", "LG2", "LIT", "LRP",
+        "STR", "SFL", "COS", "SIN", "PK2", "UP2", "POW", "PKB", "UPB", "PK16", "UP16", "BEM", "PKG", "UPG", "DP2A", "TXL",
+        "UNK30", "TXB", "UNK32", "TEXBEM", "TXPBEM", "BEMLUM", "REFL", "TIMESWTEX", "DP2", "NRM", "DIV", "DIVSQ", "LITEX2", "FENCT", "FENCB",
+    ];
+    let mut lines = Vec::new();
+    let mut off = 0u32;
+    for insn_idx in 0..64 {
+        let Some(d) = read_fp_word(off) else { break };
+        let Some(s0) = read_fp_word(off + 4) else { break };
+        let Some(s1) = read_fp_word(off + 8) else { break };
+        let Some(s2) = read_fp_word(off + 12) else { break };
+        off += 16;
+        let opcode = ((d >> 24) & 0x3F) as usize;
+        let end = (d & 1) != 0;
+        let is_br = (s1 >> 31) != 0;
+        if is_br {
+            lines.push(format!("  [{insn_idx:02}] BR op=0x{opcode:02X} s1=0x{s1:08X} s2=0x{s2:08X}"));
+        } else {
+            let opname = OPS.get(opcode).copied().unwrap_or("OP?");
+            let nops: u8 = match opcode {
+                0x00 | 0x12 | 0x3D | 0x3E => 0,
+                0x01 | 0x10 | 0x11 | 0x13..=0x18 | 0x1A..=0x1E | 0x22..=0x25 | 0x27..=0x2A | 0x2C..=0x2D | 0x39 => 1,
+                0x04 | 0x19 | 0x1F | 0x2E => 3,
+                _ => 2,
+            };
+            let dst_reg = (d >> 1) & 0x3F;
+            let half = (d >> 7) & 1 != 0;
+            let mut mask = String::new();
+            for (bit, ch) in [(9, 'x'), (10, 'y'), (11, 'z'), (12, 'w')] {
+                if (d >> bit) & 1 != 0 { mask.push(ch); }
+            }
+            let tex_u = (d >> 17) & 0xF;
+            let sat = if (d >> 31) != 0 { "_sat" } else { "" };
+            let out_none = (d >> 30) & 1 != 0;
+            let dst_s = if out_none { "NONE".into() } else { format!("{}{dst_reg}.{mask}", if half { "H" } else { "R" }) };
+            let p0 = fmt_src(s0, d, false, nops < 1);
+            let p1 = fmt_src(s1, d, false, nops < 2);
+            let p2 = fmt_src(s2, d, (s2 >> 30) & 1 != 0, nops < 3);
+            let has_const = ((s0 & 3) == 2 && nops >= 1) || ((s1 & 3) == 2 && nops >= 2) || ((s2 & 3) == 2 && nops >= 3);
+            let const_s = if has_const {
+                let c0 = f32::from_bits(read_fp_word(off).unwrap_or(0));
+                let c1 = f32::from_bits(read_fp_word(off + 4).unwrap_or(0));
+                let c2 = f32::from_bits(read_fp_word(off + 8).unwrap_or(0));
+                let c3 = f32::from_bits(read_fp_word(off + 12).unwrap_or(0));
+                off += 16;
+                format!(" ; C=({c0:.3},{c1:.3},{c2:.3},{c3:.3})")
+            } else { String::new() };
+            let tex_s = if matches!(opcode, 0x17..=0x19 | 0x2F | 0x31) { format!(" [t{tex_u}]") } else { String::new() };
+            let args: Vec<&str> = [p0.as_str(), p1.as_str(), p2.as_str()].into_iter().filter(|x| !x.is_empty()).collect();
+            lines.push(format!("  [{insn_idx:02}] {opname}{sat}{tex_s} {dst_s}, {}{const_s}", args.join(", ")));
+        }
+        if end {
+            break;
+        }
+    }
+    eprintln!("[FP_DUMP loc={} off=0x{:X} ctrl=0x{:X}]\n{}", rsx.fp_program_loc, rsx.fp_program_offset, rsx.fp_control, lines.join("\n"));
 }

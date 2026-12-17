@@ -72,6 +72,12 @@ pub struct Lv2Kernel {
     pub audio: AudioEngine,
     pub spu_threads: HashMap<u32, SpuThreadState>,
     pub(crate) next_spu_id: u32,
+    pub tls_vaddr: u32,
+    pub tls_file_size: u32,
+    pub tls_mem_size: u32,
+    pub next_tls_addr: u32,
+    pub(crate) spurs_jobchain_attrs: HashMap<u32, (u32, String)>,
+    pub(crate) spurs_jobchains: HashMap<u32, (u32, String, bool)>,
 }
 
 impl Default for Lv2Kernel {
@@ -110,7 +116,38 @@ impl Lv2Kernel {
             audio: AudioEngine::new(),
             spu_threads: HashMap::new(),
             next_spu_id: 1,
+            tls_vaddr: 0,
+            tls_file_size: 0,
+            tls_mem_size: 0,
+            next_tls_addr: 0x2F00_0000,
+            spurs_jobchain_attrs: HashMap::new(),
+            spurs_jobchains: HashMap::new(),
         }
+    }
+
+    /// Allocates an isolated PowerPC64 TLS block for a PPU thread and returns its `r13` pointer.
+    pub fn alloc_thread_tls(&mut self, mem: &MemoryBus) -> Option<u64> {
+        if self.tls_mem_size == 0 && self.tls_vaddr == 0 {
+            return None;
+        }
+        let page = cellforge_memory::PAGE_SIZE;
+        let tls_alloc = ((self.tls_mem_size.max(page) + page - 1) & !(page - 1)).max(page);
+        let addr = self.next_tls_addr;
+        let end = addr.checked_add(tls_alloc)?;
+        if end > 0x2F80_0000 {
+            return None;
+        }
+        if !mem.is_mapped(addr, tls_alloc) && mem.map_region(addr, tls_alloc).is_err() {
+            return None;
+        }
+        if self.tls_file_size > 0 {
+            let mut init_data = vec![0u8; self.tls_file_size as usize];
+            if mem.read_bytes(self.tls_vaddr, &mut init_data).is_ok() {
+                let _ = mem.write_bytes(addr, &init_data);
+            }
+        }
+        self.next_tls_addr = end;
+        Some(u64::from(addr.wrapping_add(0x7000)))
     }
 
     pub fn spawn_main_thread(
@@ -150,6 +187,9 @@ impl Lv2Kernel {
 
     pub fn poll_rsx_fifo(&mut self, mem: &MemoryBus) {
         syscalls::drain_gcm_fifo(self, mem);
+        if !self.spurs_jobchains.is_empty() {
+            syscalls::poll_spurs_jobchains(self, mem);
+        }
     }
 
     pub fn tick_timers(&mut self, step: u64) {
