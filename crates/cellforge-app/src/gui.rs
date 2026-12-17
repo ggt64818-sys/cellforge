@@ -96,6 +96,7 @@ struct AppWindow {
     show_debugger: bool,
     paused: bool,
     step_once: bool,
+    start_time: Instant,
     last_frame_time: Instant,
     fps_smooth: f32,
     game_fps: f32,
@@ -125,6 +126,7 @@ impl AppWindow {
             show_debugger: true,
             paused: false,
             step_once: false,
+            start_time: Instant::now(),
             last_frame_time: Instant::now(),
             fps_smooth: 60.0,
             game_fps: 0.0,
@@ -376,6 +378,7 @@ impl ApplicationHandler for AppWindow {
                 let size = self.window.as_ref().unwrap().inner_size();
                 let screen_size = [size.width.max(1) as f32, size.height.max(1) as f32];
                 let raw_input = egui::RawInput {
+                    time: Some(self.start_time.elapsed().as_secs_f64()),
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
                         egui::vec2(screen_size[0], screen_size[1]),
@@ -556,7 +559,14 @@ impl ApplicationHandler for AppWindow {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.session.is_none() || self.paused {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(16),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
