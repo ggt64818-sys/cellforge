@@ -353,7 +353,7 @@ impl ApplicationHandler for AppWindow {
                 // Advance PS3 emulation when a game is running
                 if let Some(sess) = &mut self.session {
                     if !self.paused {
-                        if let Some(frame) = sess.step_until_flip_or_budget(3_000_000) {
+                        if let Some(frame) = sess.step_until_flip_or_budget(12_000_000) {
                             self.latest_frame = Some(frame);
                         }
                     } else if self.step_once {

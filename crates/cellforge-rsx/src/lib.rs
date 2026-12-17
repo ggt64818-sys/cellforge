@@ -37,12 +37,13 @@ pub struct DisplayBuffer {
     pub height: u32,
 }
 
-/// Hardware Vulkan RSX vertex (matches `EguiVertex` layout: pos2 + uv2 + rgba8).
+/// Hardware Vulkan RSX vertex (pos2 + uv0 + uv2 mask + rgba8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct HwVertex {
     pub pos: [f32; 2],
     pub uv: [f32; 2],
+    pub uv2: [f32; 2],
     pub color: [u8; 4],
 }
 
@@ -72,6 +73,7 @@ pub struct HwDrawCmd {
     pub first_vertex: u32,
     pub vertex_count: u32,
     pub tex_key: Option<HwTexKey>,
+    pub mask_tex_key: Option<HwTexKey>,
     pub blend: HwBlendMode,
     pub scissor: Option<[u32; 4]>,
 }
@@ -680,6 +682,8 @@ mod tests {
             spirv::build_blit_frag_spv(),
             spirv::build_egui_vert_spv(),
             spirv::build_egui_frag_spv(),
+            spirv::build_rsx_hw_vert_spv(),
+            spirv::build_rsx_hw_frag_spv(),
         ] {
             spirv::validate_spv_structure(&spv).unwrap();
         }

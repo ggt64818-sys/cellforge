@@ -619,6 +619,63 @@ fn execute_nv3089_blit(rsx: &mut RsxEngine, mem: &MemoryBus, in_point: u32) {
     rsx.blit_count += 1;
 }
 
+fn upload_hw_tex(
+    rsx: &mut RsxEngine,
+    mem: &MemoryBus,
+    tex: &crate::raster::RsxTextureUnit,
+) -> Option<crate::HwTexKey> {
+    if !tex.enabled || tex.width == 0 || tex.height == 0 {
+        return None;
+    }
+    let key = crate::HwTexKey {
+        offset: tex.offset,
+        location: tex.location,
+        format: tex.format,
+        width: tex.width,
+        height: tex.height,
+        pitch: tex.pitch,
+        remap: tex.remap & 0xFFFF,
+        wrap_s: tex.wrap_s,
+        wrap_t: tex.wrap_t,
+    };
+    if !rsx.hw_uploaded_textures.contains(&key) {
+        if let Some(rgba) = crate::texture::decode_texture_rgba8(tex, rsx.io_base, mem) {
+            rsx.hw_uploaded_textures.insert(key);
+            rsx.hw_pending_textures.push((key, rgba));
+        }
+    }
+    Some(key)
+}
+
+fn fp_uses_t4_mask(rsx: &mut RsxEngine, mem: &MemoryBus) -> bool {
+    let off = rsx.fp_program_offset;
+    if off == 0 {
+        return false;
+    }
+    let loc = rsx.fp_program_loc;
+    let ctrl = rsx.fp_control;
+    let base = if loc == 1 && rsx.io_base != 0 {
+        rsx.io_base
+    } else {
+        RSX_VRAM_BASE
+    };
+    let key = (loc, off, ctrl);
+    let cur_w0 = mem.read_u32(base.wrapping_add(off)).ok();
+    if let Some(p) = rsx.fp_cache.get(&key).filter(|p| Some(p.first_word) == cur_w0) {
+        return p.early_alpha_from_t4_zw;
+    }
+    if let Some(p) = crate::fp::decode_fp(mem, base, off, ctrl) {
+        let uses = p.early_alpha_from_t4_zw;
+        if rsx.fp_cache.len() > 2048 {
+            rsx.fp_cache.clear();
+        }
+        rsx.fp_cache.insert(key, p);
+        uses
+    } else {
+        false
+    }
+}
+
 fn record_hw_draw(
     rsx: &mut RsxEngine,
     mem: &MemoryBus,
@@ -645,25 +702,10 @@ fn record_hw_draw(
         return;
     }
 
-    let tex_key = if tex0.enabled && tex0.width > 0 && tex0.height > 0 {
-        let key = crate::HwTexKey {
-            offset: tex0.offset,
-            location: tex0.location,
-            format: tex0.format,
-            width: tex0.width,
-            height: tex0.height,
-            pitch: tex0.pitch,
-            remap: tex0.remap & 0xFFFF,
-            wrap_s: tex0.wrap_s,
-            wrap_t: tex0.wrap_t,
-        };
-        if !rsx.hw_uploaded_textures.contains(&key) {
-            if let Some(rgba) = crate::texture::decode_texture_rgba8(&tex0, rsx.io_base, mem) {
-                rsx.hw_uploaded_textures.insert(key);
-                rsx.hw_pending_textures.push((key, rgba));
-            }
-        }
-        Some(key)
+    let tex_key = upload_hw_tex(rsx, mem, &tex0);
+    let mask_tex_key = if rsx.textures[4].enabled && fp_uses_t4_mask(rsx, mem) {
+        let tex4 = rsx.textures[4];
+        upload_hw_tex(rsx, mem, &tex4)
     } else {
         None
     };
@@ -671,6 +713,7 @@ fn record_hw_draw(
     let to_hw = |v: &crate::raster::RsxVertex| crate::HwVertex {
         pos: [v.pos[0], v.pos[1]],
         uv: v.uv,
+        uv2: v.uv2,
         color: [
             (v.color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
             (v.color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
@@ -773,6 +816,7 @@ fn record_hw_draw(
         first_vertex,
         vertex_count,
         tex_key,
+        mask_tex_key,
         blend,
         scissor,
     });
@@ -1103,11 +1147,13 @@ fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u
     }
     let n = count.min(4096);
     rsx.immediate_verts.reserve(n as usize);
-    for i in 0..n {
-        if let Some(v) = fetch_vertex(rsx, mem, first.wrapping_add(i)) {
-            rsx.immediate_verts.push(v);
+    mem.with_batch_read_lock(|| {
+        for i in 0..n {
+            if let Some(v) = fetch_vertex(rsx, mem, first.wrapping_add(i)) {
+                rsx.immediate_verts.push(v);
+            }
         }
-    }
+    });
 }
 
 fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u32) {
@@ -1124,35 +1170,37 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
     };
     let n = count.min(4096);
     rsx.immediate_verts.reserve(n as usize);
-    for i in 0..n {
-        let idx_i = first.wrapping_add(i);
-        let v_idx = if rsx.index_array_type == 1 {
-            // U16 indices
-            let Some(a) = base
-                .checked_add(rsx.index_array_offset)
-                .and_then(|x| x.checked_add(idx_i.wrapping_mul(2)))
-            else {
-                break;
+    mem.with_batch_read_lock(|| {
+        for i in 0..n {
+            let idx_i = first.wrapping_add(i);
+            let v_idx = if rsx.index_array_type == 1 {
+                // U16 indices
+                let Some(a) = base
+                    .checked_add(rsx.index_array_offset)
+                    .and_then(|x| x.checked_add(idx_i.wrapping_mul(2)))
+                else {
+                    break;
+                };
+                match mem.read_u16(a) {
+                    Ok(v) => u32::from(v),
+                    Err(_) => break,
+                }
+            } else {
+                // U32 indices
+                let Some(a) = base
+                    .checked_add(rsx.index_array_offset)
+                    .and_then(|x| x.checked_add(idx_i.wrapping_mul(4)))
+                else {
+                    break;
+                };
+                match mem.read_u32(a) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
             };
-            match mem.read_u16(a) {
-                Ok(v) => u32::from(v),
-                Err(_) => break,
+            if let Some(v) = fetch_vertex(rsx, mem, v_idx.wrapping_add(rsx.vertex_base_index)) {
+                rsx.immediate_verts.push(v);
             }
-        } else {
-            // U32 indices
-            let Some(a) = base
-                .checked_add(rsx.index_array_offset)
-                .and_then(|x| x.checked_add(idx_i.wrapping_mul(4)))
-            else {
-                break;
-            };
-            match mem.read_u32(a) {
-                Ok(v) => v,
-                Err(_) => break,
-            }
-        };
-        if let Some(v) = fetch_vertex(rsx, mem, v_idx.wrapping_add(rsx.vertex_base_index)) {
-            rsx.immediate_verts.push(v);
         }
-    }
+    });
 }

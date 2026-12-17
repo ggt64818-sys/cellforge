@@ -1959,7 +1959,25 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
         return;
     }
 
-    let mut spu = Box::new(SpuThreadState::new(0));
+    thread_local! {
+        static SPU_SCRATCH: std::cell::RefCell<Box<SpuThreadState>> =
+            std::cell::RefCell::new(Box::new(SpuThreadState::new(0)));
+    }
+    SPU_SCRATCH.with(|cell| {
+    let mut spu = cell.borrow_mut();
+    spu.ls[..0x400].fill(0);
+    spu.gpr.fill([0; 4]);
+    spu.stopped = false;
+    spu.stop_code = 0;
+    spu.mfc_lsa = 0;
+    spu.mfc_eah = 0;
+    spu.mfc_eal = 0;
+    spu.mfc_size = 0;
+    spu.mfc_tag_id = 0;
+    spu.mfc_tag_mask = 0;
+    spu.mfc_atomic_stat = 0;
+    spu.in_mbox.clear();
+    spu.out_mbox.clear();
     if mem.read_bytes(ea_bin, &mut spu.ls[JOB_BASE as usize..(JOB_BASE + size_bin) as usize]).is_err() {
         return;
     }
@@ -1971,6 +1989,12 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     p += align1024(size_out);
     if use_io != 0 && size_out == 0 {
         out_ls = io_ls;
+    }
+    if size_io > 0 && io_ls.saturating_add(size_io) <= SPU_LS_SIZE as u32 {
+        spu.ls[io_ls as usize..(io_ls + size_io) as usize].fill(0);
+    }
+    if size_out > 0 && out_ls.saturating_add(size_out) <= SPU_LS_SIZE as u32 {
+        spu.ls[out_ls as usize..(out_ls + size_out) as usize].fill(0);
     }
     let ss_size = align1024(size_scr.saturating_add(size_stk));
     let s_ls = p;
@@ -2017,6 +2041,7 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     };
     let _ = mem.read_bytes(job_ea, &mut spu.ls[desc_ls as usize..(desc_ls + dsz) as usize]);
 
+    spu.ls[ctx_ls as usize..(ctx_ls + 0x40) as usize].fill(0);
     // Kernel LS area (0x00000..0x03FFF): SPU number, DMA tag, stop trampoline
     spu.ls_write_u32(0x1C8, 0);
     spu.ls_write_u32(0x1CC, JOB_DMA_TAG);
@@ -2082,6 +2107,7 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     }
 
     let _ = (jc, flip, reason, detail, steps);
+    });
 }
 
 pub(crate) fn poll_spurs_jobchains(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
