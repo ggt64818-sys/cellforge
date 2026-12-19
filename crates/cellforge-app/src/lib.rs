@@ -6,7 +6,7 @@ use cellforge_input::InputManager;
 use cellforge_loader::{load_elf64, prx, LoaderError};
 use cellforge_lv2::{Lv2Kernel, ScheduleState, SyscallOutcome};
 use cellforge_memory::{MemoryBus, MemoryError, PAGE_SIZE, STACK_BASE};
-use cellforge_ppu::{PpuBackend, PpuInterpreter, PpuThreadState, StepOutcome};
+use cellforge_ppu::{PpuBackend, PpuInterpreter, PpuJit, PpuThreadState, StepOutcome};
 use cellforge_rsx::{PresentedFrame, RsxStats};
 
 const STACK_SIZE: u32 = 0x10_0000; // 1 MiB PPU main thread stack
@@ -57,6 +57,7 @@ pub struct EmulatorSession {
     mem: MemoryBus,
     kernel: Lv2Kernel,
     ppu: PpuInterpreter,
+    jit: Option<PpuJit>,
     trace: bool,
     slice_limit: u64,
     slice_used: u64,
@@ -139,10 +140,17 @@ impl EmulatorSession {
         }
         let _ = prx::PT_PROC_PRXPARAM;
 
+        let jit = if std::env::var_os("CELLFORGE_NO_JIT").is_some() {
+            None
+        } else {
+            Some(PpuJit::new())
+        };
+
         Ok(Self {
             mem,
             kernel,
             ppu: PpuInterpreter,
+            jit,
             trace: cfg.trace,
             slice_limit: cfg.slice_instructions.max(1),
             slice_used: 0,
@@ -393,9 +401,17 @@ impl EmulatorSession {
         {
             let state = &mut self.kernel.threads.threads.get_mut(&tid).unwrap().state;
             let ppu = &mut self.ppu;
+            let jit = &mut self.jit;
             let mem = &self.mem;
             mem.with_batch_read_lock(|| {
                 while ran < budget {
+                    if let Some(jit_engine) = jit.as_mut() {
+                        let executed = unsafe { jit_engine.run_block(state, mem, budget - ran) };
+                        if executed > 0 {
+                            ran += executed;
+                            continue;
+                        }
+                    }
                     last_pc = state.pc;
                     match ppu.step(state, mem) {
                         Ok(StepOutcome::Continue) => {

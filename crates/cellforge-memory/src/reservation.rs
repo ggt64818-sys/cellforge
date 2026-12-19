@@ -41,6 +41,11 @@ impl ReservationTable {
     }
 
     #[inline]
+    pub fn active_count_ptr(&self) -> *const usize {
+        (&self.active_count as *const AtomicUsize).cast::<usize>()
+    }
+
+    #[inline]
     pub fn clear_thread(&self, thread_id: u32) {
         if self.active_count.load(Ordering::Acquire) == 0 {
             return;

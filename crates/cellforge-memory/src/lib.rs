@@ -244,6 +244,19 @@ impl MemoryBus {
         Ok(())
     }
 
+    /// Returns raw `(base, pages, active_reservations)` pointers for JIT fast-path loads/stores.
+    ///
+    /// # Safety
+    /// Must only be dereferenced while holding `with_batch_read_lock` so pages cannot be unmapped.
+    #[inline]
+    pub fn jit_raw_ptrs(&self) -> (*mut u8, *const u8, *const usize) {
+        (
+            self.base,
+            self.pages.as_ptr().cast::<u8>(),
+            self.reservations.active_count_ptr(),
+        )
+    }
+
     /// Holds `map_lock.read()` once for the duration of `f` on the current thread so
     /// hot scalar reads/writes (`read_u8..64`, `write_u8..64`) skip redundant lock acquisitions.
     pub fn with_batch_read_lock<R>(&self, f: impl FnOnce() -> R) -> R {

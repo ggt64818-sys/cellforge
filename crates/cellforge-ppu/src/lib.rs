@@ -1,10 +1,12 @@
 pub mod fpu;
 pub mod interpreter;
+pub mod jit;
 pub mod state;
 pub mod vmx;
 
 use cellforge_memory::{MemoryBus, MemoryError};
 pub use interpreter::PpuInterpreter;
+pub use jit::PpuJit;
 pub use state::PpuThreadState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,2323 @@
+//! Native x86-64 basic-block JIT compiler for the Cell Broadband Engine PPU (PowerPC64).
+//!
+//! Compiles hot PowerPC64 basic blocks directly into Windows x86-64 machine code in an
+//! executable `VirtualAlloc` arena. Any instruction not yet lowered, or any memory access
+//! that hits an unmapped page, crosses a 64 KiB page boundary, or sees an active LL/SC
+//! reservation, exits cleanly with exact `pc` / `timebase` / step count so `PpuInterpreter`
+//! handles the instruction with 100% architectural fidelity.
+
+use std::collections::HashMap;
+use std::mem::offset_of;
+use std::ptr;
+
+use cellforge_memory::MemoryBus;
+use windows_sys::Win32::System::Memory::{
+    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+};
+
+use crate::PpuThreadState;
+
+const JIT_ARENA_SIZE: usize = 64 * 1024 * 1024; // 64 MiB RWX code cache
+const MAX_BLOCK_INSNS: usize = 64;
+
+const OFF_GPR: i32 = offset_of!(PpuThreadState, gpr) as i32;
+const OFF_FPR: i32 = offset_of!(PpuThreadState, fpr) as i32;
+const OFF_CR: i32 = offset_of!(PpuThreadState, cr) as i32;
+const OFF_XER: i32 = offset_of!(PpuThreadState, xer) as i32;
+const OFF_LR: i32 = offset_of!(PpuThreadState, lr) as i32;
+const OFF_CTR: i32 = offset_of!(PpuThreadState, ctr) as i32;
+const OFF_PC: i32 = offset_of!(PpuThreadState, pc) as i32;
+const OFF_TB: i32 = offset_of!(PpuThreadState, timebase) as i32;
+
+/// Compiled native block signature (Windows x64 ABI):
+/// `rcx = state`, `rdx = mem_base`, `r8 = pages`, `r9 = active_res` -> `rax = steps executed`.
+type JitBlockFn = unsafe extern "C" fn(
+    state: *mut PpuThreadState,
+    mem_base: *mut u8,
+    pages: *const u8,
+    active_res: *const usize,
+) -> u64;
+
+#[derive(Clone, Copy)]
+struct CompiledBlock {
+    /// `None` caches a known non-lowerable instruction at `first_word` so we never
+    /// re-attempt compilation or allocate a `Vec` on every hit.
+    func: Option<JitBlockFn>,
+    first_word: u32,
+    max_steps: u32,
+}
+
+pub struct PpuJit {
+    arena: *mut u8,
+    used: usize,
+    blocks: HashMap<u32, CompiledBlock>,
+    /// Fast direct-mapped L1 lookup cache (`(pc >> 2) & 0x3FFF`) to avoid HashMap lookups on hot loops.
+    l1_pc: Box<[u32]>,
+    l1_block: Box<[Option<CompiledBlock>]>,
+    stats_enabled: bool,
+    jit_steps: u64,
+    jit_blocks_run: u64,
+    bail_counts: HashMap<u32, u64>,
+}
+
+// SAFETY: `PpuJit` is owned exclusively by one `EmulatorSession` and never shared across threads concurrently.
+unsafe impl Send for PpuJit {}
+
+impl Drop for PpuJit {
+    fn drop(&mut self) {
+        if self.stats_enabled {
+            let avg = if self.jit_blocks_run > 0 {
+                self.jit_steps as f64 / self.jit_blocks_run as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[JIT STATS] blocks_compiled={} arena_kb={} jit_steps={} block_runs={} avg_insns_per_block={:.2}",
+                self.blocks.len(),
+                self.used / 1024,
+                self.jit_steps,
+                self.jit_blocks_run,
+                avg
+            );
+            let mut bails: Vec<(u32, u64)> = self.bail_counts.iter().map(|(&k, &v)| (k, v)).collect();
+            bails.sort_by(|a, b| b.1.cmp(&a.1));
+            for (key, cnt) in bails.into_iter().take(20) {
+                let op = key >> 16;
+                let xo = key & 0xFFFF;
+                eprintln!("  bail op={op:2} xo={xo:4} (0x{xo:03X}): {cnt}");
+            }
+        }
+        if !self.arena.is_null() {
+            unsafe {
+                VirtualFree(self.arena.cast(), 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+impl Default for PpuJit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PpuJit {
+    const L1_SIZE: usize = 65536;
+    const L1_MASK: usize = Self::L1_SIZE - 1;
+
+    pub fn new() -> Self {
+        let arena = unsafe {
+            VirtualAlloc(
+                ptr::null(),
+                JIT_ARENA_SIZE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+            .cast::<u8>()
+        };
+        Self {
+            arena,
+            used: 0,
+            blocks: HashMap::with_capacity(4096),
+            l1_pc: vec![u32::MAX; Self::L1_SIZE].into_boxed_slice(),
+            l1_block: vec![None; Self::L1_SIZE].into_boxed_slice(),
+            stats_enabled: std::env::var_os("CELLFORGE_JIT_STATS").is_some(),
+            jit_steps: 0,
+            jit_blocks_run: 0,
+            bail_counts: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.used = 0;
+        self.blocks.clear();
+        self.l1_pc.fill(u32::MAX);
+        self.l1_block.fill(None);
+    }
+
+    #[inline]
+    fn record_bail(&mut self, word: u32) {
+        if self.stats_enabled {
+            let op = word >> 26;
+            let xo = match op {
+                31 | 59 | 63 | 19 => (word >> 1) & 0x3FF,
+                30 => (word >> 2) & 0x7,
+                4 => word & 0x7FF,
+                _ => 0,
+            };
+            *self.bail_counts.entry((op << 16) | xo).or_insert(0) += 1;
+        }
+    }
+
+    /// Executes compiled basic blocks back-to-back until `max_steps` is nearly exhausted
+    /// or an unsupported/faulting instruction requires falling back to `PpuInterpreter::step`.
+    /// Returns total instructions executed (`0` means fall back immediately).
+    ///
+    /// # Safety
+    /// Caller MUST hold `mem.with_batch_read_lock` for the duration of this call.
+    #[inline]
+    pub unsafe fn run_block(
+        &mut self,
+        state: &mut PpuThreadState,
+        mem: &MemoryBus,
+        max_steps: u64,
+    ) -> u64 {
+        if self.arena.is_null() || max_steps == 0 {
+            return 0;
+        }
+        let (mem_base, pages_ptr, active_res_ptr) = mem.jit_raw_ptrs();
+        let mut total_ran = 0u64;
+
+        while total_ran < max_steps {
+            let pc = state.pc;
+            if (pc >> 32) != 0 || (pc & 3) != 0 {
+                break;
+            }
+            let pc32 = pc as u32;
+            if *pages_ptr.add((pc32 >> 16) as usize) == 0 {
+                break;
+            }
+            let cur_w0_raw = *mem_base.add(pc32 as usize).cast::<u32>();
+            let rem = max_steps - total_ran;
+
+            let l1_idx = ((pc32 >> 2) as usize) & Self::L1_MASK;
+            let blk = if self.l1_pc[l1_idx] == pc32 {
+                if let Some(b) = self.l1_block[l1_idx] {
+                    if b.first_word == cur_w0_raw {
+                        b
+                    } else {
+                        self.lookup_or_compile(pc32, cur_w0_raw, l1_idx, mem)
+                    }
+                } else {
+                    self.lookup_or_compile(pc32, cur_w0_raw, l1_idx, mem)
+                }
+            } else {
+                self.lookup_or_compile(pc32, cur_w0_raw, l1_idx, mem)
+            };
+
+            let Some(func) = blk.func else {
+                if self.stats_enabled {
+                    self.record_bail(u32::from_be(cur_w0_raw));
+                }
+                break;
+            };
+            if u64::from(blk.max_steps) > rem {
+                break;
+            }
+            let s = func(state, mem_base, pages_ptr, active_res_ptr);
+            if s == 0 {
+                if self.stats_enabled {
+                    self.record_bail(u32::from_be(cur_w0_raw));
+                }
+                break;
+            }
+            total_ran += s;
+            if self.stats_enabled {
+                self.jit_steps += s;
+                self.jit_blocks_run += 1;
+            }
+        }
+        total_ran
+    }
+
+    #[inline(never)]
+    fn lookup_or_compile(
+        &mut self,
+        pc32: u32,
+        cur_w0: u32,
+        l1_idx: usize,
+        mem: &MemoryBus,
+    ) -> CompiledBlock {
+        if let Some(&blk) = self.blocks.get(&pc32) {
+            if blk.first_word == cur_w0 {
+                self.l1_pc[l1_idx] = pc32;
+                self.l1_block[l1_idx] = Some(blk);
+                return blk;
+            }
+        }
+        let blk = self.compile_block(pc32, mem).unwrap_or(CompiledBlock {
+            func: None,
+            first_word: cur_w0,
+            max_steps: 0,
+        });
+        self.blocks.insert(pc32, blk);
+        self.l1_pc[l1_idx] = pc32;
+        self.l1_block[l1_idx] = Some(blk);
+        blk
+    }
+
+    fn compile_block(&mut self, start_pc: u32, mem: &MemoryBus) -> Option<CompiledBlock> {
+        // Leave headroom; reset arena if nearly full
+        if self.used + 8192 > JIT_ARENA_SIZE {
+            self.clear();
+        }
+        let mut e = X64Emitter::new();
+        // Prologue: push rbx; mov rbx, rcx (rbx = state)
+        e.push_rbx();
+        e.mov_r64_r64(RBX, RCX);
+
+        let mut insn_count: u32 = 0;
+        let mut first_word: u32 = 0;
+        let mut terminated_by_branch = false;
+        let mut bails: Vec<(usize, u32)> = Vec::new(); // (rel32_patch_offset, step_index)
+
+        let mut pc = start_pc;
+        while (insn_count as usize) < MAX_BLOCK_INSNS {
+            let Ok(insn) = mem.read_u32(pc) else {
+                break;
+            };
+            if insn_count == 0 {
+                first_word = insn;
+            }
+            match lower_insn(&mut e, pc, insn, insn_count, &mut bails) {
+                LowerResult::Continue => {
+                    insn_count += 1;
+                    pc = pc.wrapping_add(4);
+                }
+                LowerResult::EndBlock => {
+                    insn_count += 1;
+                    terminated_by_branch = true;
+                    break;
+                }
+                LowerResult::Unsupported => {
+                    break;
+                }
+            }
+        }
+
+        if insn_count == 0 {
+            return None;
+        }
+
+        if !terminated_by_branch {
+            // Fallthrough epilogue: state.pc = pc; state.timebase += insn_count * 16; return insn_count
+            e.mov_m64_imm64(OFF_PC, u64::from(pc));
+            e.add_m64_imm32(OFF_TB, (insn_count * 16) as i32);
+            e.mov_r64_imm64(RAX, u64::from(insn_count));
+            e.pop_rbx();
+            e.ret();
+        }
+
+        // Emit cold bailout stubs for memory/reservation checks
+        for (patch_off, step_idx) in bails {
+            let target = e.code.len();
+            e.patch_rel32(patch_off, target);
+            let bail_pc = start_pc.wrapping_add(step_idx * 4);
+            e.mov_m64_imm64(OFF_PC, u64::from(bail_pc));
+            if step_idx > 0 {
+                e.add_m64_imm32(OFF_TB, (step_idx * 16) as i32);
+            }
+            e.mov_r64_imm64(RAX, u64::from(step_idx));
+            e.pop_rbx();
+            e.ret();
+        }
+
+        // Align entry point to 16 bytes
+        let aligned = (self.used + 15) & !15;
+        if aligned + e.code.len() > JIT_ARENA_SIZE {
+            return None;
+        }
+        unsafe {
+            let dst = self.arena.add(aligned);
+            ptr::copy_nonoverlapping(e.code.as_ptr(), dst, e.code.len());
+            self.used = aligned + e.code.len();
+            let func: JitBlockFn = std::mem::transmute(dst);
+            Some(CompiledBlock {
+                func: Some(func),
+                first_word: first_word.to_be(),
+                max_steps: insn_count,
+            })
+        }
+    }
+}
+
+enum LowerResult {
+    Continue,
+    EndBlock,
+    Unsupported,
+}
+
+#[inline]
+fn bits(val: u32, start: u32, end: u32) -> u32 {
+    let width = end - start + 1;
+    let shift = 31 - end;
+    let mask = if width == 32 {
+        u32::MAX
+    } else {
+        (1u32 << width) - 1
+    };
+    (val >> shift) & mask
+}
+
+#[inline]
+fn sign_extend(val: u64, bit_width: u32) -> u64 {
+    let shift = 64 - bit_width;
+    (((val << shift) as i64) >> shift) as u64
+}
+
+#[inline]
+fn mask32(mb: u32, me: u32) -> u32 {
+    let start_mask = u32::MAX >> mb;
+    let end_mask = u32::MAX << (31 - me);
+    if mb <= me {
+        start_mask & end_mask
+    } else {
+        start_mask | end_mask
+    }
+}
+
+#[inline]
+fn gpr_off(r: usize) -> i32 {
+    OFF_GPR + (r as i32) * 8
+}
+
+#[inline]
+fn fpr_off(r: usize) -> i32 {
+    OFF_FPR + (r as i32) * 8
+}
+
+// x86-64 register numbers
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RBX: u8 = 3;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10;
+const R11: u8 = 11;
+
+struct X64Emitter {
+    code: Vec<u8>,
+}
+
+impl X64Emitter {
+    fn new() -> Self {
+        Self {
+            code: Vec::with_capacity(512),
+        }
+    }
+
+    #[inline]
+    fn emit(&mut self, b: u8) {
+        self.code.push(b);
+    }
+
+    #[inline]
+    fn emit_u32(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn emit_u64(&mut self, v: u64) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn rex(&mut self, w: bool, r: u8, x: u8, b: u8) {
+        let val = 0x40
+            | (if w { 8 } else { 0 })
+            | ((r >> 3) << 2)
+            | ((x >> 3) << 1)
+            | (b >> 3);
+        if val != 0x40 {
+            self.emit(val);
+        }
+    }
+
+    #[inline]
+    fn modrm(&mut self, md: u8, reg: u8, rm: u8) {
+        self.emit((md << 6) | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    #[inline]
+    fn sib(&mut self, scale: u8, idx: u8, base: u8) {
+        self.emit((scale << 6) | ((idx & 7) << 3) | (base & 7));
+    }
+
+    fn push_rbx(&mut self) {
+        self.emit(0x53);
+    }
+
+    fn pop_rbx(&mut self) {
+        self.emit(0x5B);
+    }
+
+    fn ret(&mut self) {
+        self.emit(0xC3);
+    }
+
+    fn mov_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst);
+        self.emit(0x89);
+        self.modrm(3, src, dst);
+    }
+
+    fn mov_r32_r32(&mut self, dst: u8, src: u8) {
+        self.rex(false, src, 0, dst);
+        self.emit(0x89);
+        self.modrm(3, src, dst);
+    }
+
+    fn mov_r64_imm64(&mut self, dst: u8, imm: u64) {
+        if imm == 0 {
+            self.rex(false, dst, 0, dst);
+            self.emit(0x31);
+            self.modrm(3, dst, dst);
+        } else if imm <= u32::MAX as u64 {
+            self.rex(false, 0, 0, dst);
+            self.emit(0xB8 + (dst & 7));
+            self.emit_u32(imm as u32);
+        } else if (imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64 {
+            self.rex(true, 0, 0, dst);
+            self.emit(0xC7);
+            self.modrm(3, 0, dst);
+            self.emit_u32(imm as i32 as u32);
+        } else {
+            self.rex(true, 0, 0, dst);
+            self.emit(0xB8 + (dst & 7));
+            self.emit_u64(imm);
+        }
+    }
+
+    fn mov_r32_imm32(&mut self, dst: u8, imm: u32) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xB8 + (dst & 7));
+        self.emit_u32(imm);
+    }
+
+    /// `dst = *(u64*)(rbx + disp)`
+    fn load_state_u64(&mut self, dst: u8, disp: i32) {
+        self.rex(true, dst, 0, RBX);
+        self.emit(0x8B);
+        self.modrm(2, dst, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `*(u64*)(rbx + disp) = src`
+    fn store_state_u64(&mut self, disp: i32, src: u8) {
+        self.rex(true, src, 0, RBX);
+        self.emit(0x89);
+        self.modrm(2, src, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `dst = *(u32*)(rbx + disp)`
+    fn load_state_u32(&mut self, dst: u8, disp: i32) {
+        self.rex(false, dst, 0, RBX);
+        self.emit(0x8B);
+        self.modrm(2, dst, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `*(u32*)(rbx + disp) = src`
+    fn store_state_u32(&mut self, disp: i32, src: u8) {
+        self.rex(false, src, 0, RBX);
+        self.emit(0x89);
+        self.modrm(2, src, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    fn mov_m64_imm64(&mut self, disp: i32, imm: u64) {
+        self.mov_r64_imm64(R11, imm);
+        self.store_state_u64(disp, R11);
+    }
+
+    fn add_m64_imm32(&mut self, disp: i32, imm: i32) {
+        self.rex(true, 0, 0, RBX);
+        self.emit(0x81);
+        self.modrm(2, 0, RBX);
+        self.emit_u32(disp as u32);
+        self.emit_u32(imm as u32);
+    }
+
+    fn add_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst);
+        self.emit(0x01);
+        self.modrm(3, src, dst);
+    }
+
+    fn sub_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst);
+        self.emit(0x29);
+        self.modrm(3, src, dst);
+    }
+
+    fn and_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst);
+        self.emit(0x21);
+        self.modrm(3, src, dst);
+    }
+
+    fn or_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst);
+        self.emit(0x09);
+        self.modrm(3, src, dst);
+    }
+
+    fn xor_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst);
+        self.emit(0x31);
+        self.modrm(3, src, dst);
+    }
+
+    fn not_r64(&mut self, dst: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0xF7);
+        self.modrm(3, 2, dst);
+    }
+
+    fn neg_r64(&mut self, dst: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0xF7);
+        self.modrm(3, 3, dst);
+    }
+
+    fn imul_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0xAF);
+        self.modrm(3, dst, src);
+    }
+
+    fn add_r64_imm32(&mut self, dst: u8, imm: i32) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0x81);
+        self.modrm(3, 0, dst);
+        self.emit_u32(imm as u32);
+    }
+
+    fn and_r32_imm32(&mut self, dst: u8, imm: u32) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0x81);
+        self.modrm(3, 4, dst);
+        self.emit_u32(imm);
+    }
+
+    fn or_r32_r32(&mut self, dst: u8, src: u8) {
+        self.rex(false, src, 0, dst);
+        self.emit(0x09);
+        self.modrm(3, src, dst);
+    }
+
+    fn shl_r64_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 4, dst);
+        self.emit(imm);
+    }
+
+    fn shr_r64_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 5, dst);
+        self.emit(imm);
+    }
+
+    fn shl_r32_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 4, dst);
+        self.emit(imm);
+    }
+
+    fn shr_r32_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 5, dst);
+        self.emit(imm);
+    }
+
+    fn rol_r32_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 0, dst);
+        self.emit(imm);
+    }
+
+    fn rol_r64_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 0, dst);
+        self.emit(imm);
+    }
+
+    fn sar_r64_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 7, dst);
+        self.emit(imm);
+    }
+
+    fn sar_r32_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 7, dst);
+        self.emit(imm);
+    }
+
+    fn and_r32_r32(&mut self, dst: u8, src: u8) {
+        self.rex(false, src, 0, dst);
+        self.emit(0x21);
+        self.modrm(3, src, dst);
+    }
+
+    /// `set<cc> cl; movzx ecx, cl`
+    fn setcc_ecx(&mut self, cc: u8) {
+        self.emit(0x0F);
+        self.emit(0x90 | cc);
+        self.modrm(3, 0, RCX);
+        self.emit(0x0F);
+        self.emit(0xB6);
+        self.modrm(3, RCX, RCX);
+    }
+
+    fn rol_r16_8(&mut self, dst: u8) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, dst);
+        self.emit(0xC1);
+        self.modrm(3, 0, dst);
+        self.emit(8);
+    }
+
+    fn shl_r32_cl(&mut self, dst: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xD3);
+        self.modrm(3, 4, dst);
+    }
+
+    fn shr_r32_cl(&mut self, dst: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xD3);
+        self.modrm(3, 5, dst);
+    }
+
+    fn movsxd_r64_r32(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src);
+        self.emit(0x63);
+        self.modrm(3, dst, src);
+    }
+
+    fn movsx_r64_r16(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0xBF);
+        self.modrm(3, dst, src);
+    }
+
+    fn movsx_r64_r8(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0xBE);
+        self.modrm(3, dst, src);
+    }
+
+    fn bswap_r32(&mut self, dst: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0x0F);
+        self.emit(0xC8 + (dst & 7));
+    }
+
+    fn bswap_r64(&mut self, dst: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0x0F);
+        self.emit(0xC8 + (dst & 7));
+    }
+
+    fn test_r64_r64(&mut self, a: u8, b: u8) {
+        self.rex(true, b, 0, a);
+        self.emit(0x85);
+        self.modrm(3, b, a);
+    }
+
+    fn cmp_r64_r64(&mut self, a: u8, b: u8) {
+        self.rex(true, b, 0, a);
+        self.emit(0x39);
+        self.modrm(3, b, a);
+    }
+
+    fn cmp_r32_r32(&mut self, a: u8, b: u8) {
+        self.rex(false, b, 0, a);
+        self.emit(0x39);
+        self.modrm(3, b, a);
+    }
+
+    fn cmp_r32_imm32(&mut self, a: u8, imm: u32) {
+        self.rex(false, 0, 0, a);
+        self.emit(0x81);
+        self.modrm(3, 7, a);
+        self.emit_u32(imm);
+    }
+
+    /// `cmov<cc> dst, src` (32-bit)
+    fn cmov_r32_r32(&mut self, cc: u8, dst: u8, src: u8) {
+        self.rex(false, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0x40 | cc);
+        self.modrm(3, dst, src);
+    }
+
+    /// `cmov<cc> dst, src` (64-bit)
+    fn cmov_r64_r64(&mut self, cc: u8, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0x40 | cc);
+        self.modrm(3, dst, src);
+    }
+
+    /// `j<cc> rel32` — returns offset of rel32 field to patch later.
+    fn jcc_rel32(&mut self, cc: u8) -> usize {
+        self.emit(0x0F);
+        self.emit(0x80 | cc);
+        let pos = self.code.len();
+        self.emit_u32(0);
+        pos
+    }
+
+    fn patch_rel32(&mut self, patch_off: usize, target: usize) {
+        let rel = (target as isize) - ((patch_off + 4) as isize);
+        self.code[patch_off..patch_off + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+    }
+
+    /// `cmp byte ptr [r8 + r10], 0`
+    fn cmp_page_zero(&mut self) {
+        self.rex(false, 0, R10, R8);
+        self.emit(0x80);
+        self.modrm(0, 7, 4); // SIB
+        self.sib(0, R10, R8);
+        self.emit(0);
+    }
+
+    /// `cmp qword ptr [r9], 0`
+    fn cmp_active_res_zero(&mut self) {
+        self.rex(true, 0, 0, R9);
+        self.emit(0x83);
+        self.modrm(0, 7, R9);
+        self.emit(0);
+    }
+
+    /// `mov eax, dword ptr [rdx + rax]`
+    fn load_mem_u32_rdx_rax(&mut self) {
+        self.emit(0x8B);
+        self.modrm(0, RAX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    /// `mov rax, qword ptr [rdx + rax]`
+    fn load_mem_u64_rdx_rax(&mut self) {
+        self.rex(true, RAX, RAX, RDX);
+        self.emit(0x8B);
+        self.modrm(0, RAX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    /// `movzx eax, byte ptr [rdx + rax]`
+    fn load_mem_u8_rdx_rax(&mut self) {
+        self.emit(0x0F);
+        self.emit(0xB6);
+        self.modrm(0, RAX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    /// `movzx eax, word ptr [rdx + rax]`
+    fn load_mem_u16_rdx_rax(&mut self) {
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.modrm(0, RAX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    /// `mov dword ptr [rdx + rax], ecx`
+    fn store_mem_u32_rdx_rax_rcx(&mut self) {
+        self.emit(0x89);
+        self.modrm(0, RCX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    /// `mov qword ptr [rdx + rax], rcx`
+    fn store_mem_u64_rdx_rax_rcx(&mut self) {
+        self.rex(true, RCX, RAX, RDX);
+        self.emit(0x89);
+        self.modrm(0, RCX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    /// `mov byte ptr [rdx + rax], cl`
+    fn store_mem_u8_rdx_rax_cl(&mut self) {
+        self.emit(0x88);
+        self.modrm(0, RCX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    /// `mov word ptr [rdx + rax], cx`
+    fn store_mem_u16_rdx_rax_cx(&mut self) {
+        self.emit(0x66);
+        self.emit(0x89);
+        self.modrm(0, RCX, 4);
+        self.sib(0, RAX, RDX);
+    }
+
+    // --- SSE2 scalar float helpers (xmm0, xmm1) ---
+
+    /// `movd xmm0, eax`
+    fn movd_xmm0_eax(&mut self) {
+        self.code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xC0]);
+    }
+
+    /// `movd ecx, xmm0`
+    fn movd_ecx_xmm0(&mut self) {
+        self.code.extend_from_slice(&[0x66, 0x0F, 0x7E, 0xC1]);
+    }
+
+    /// `cvtss2sd xmm0, xmm0`
+    fn cvtss2sd_xmm0(&mut self) {
+        self.code.extend_from_slice(&[0xF3, 0x0F, 0x5A, 0xC0]);
+    }
+
+    /// `cvtsd2ss xmm0, xmm0`
+    fn cvtsd2ss_xmm0(&mut self) {
+        self.code.extend_from_slice(&[0xF2, 0x0F, 0x5A, 0xC0]);
+    }
+
+    /// `movsd xmm, qword ptr [rbx + disp]`
+    fn load_state_f64(&mut self, xmm: u8, disp: i32) {
+        self.emit(0xF2);
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.modrm(2, xmm, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `movsd qword ptr [rbx + disp], xmm`
+    fn store_state_f64(&mut self, disp: i32, xmm: u8) {
+        self.emit(0xF2);
+        self.emit(0x0F);
+        self.emit(0x11);
+        self.modrm(2, xmm, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `cvtsd2ss xmm, qword ptr [rbx + disp]`
+    fn load_state_f64_as_f32(&mut self, xmm: u8, disp: i32) {
+        self.emit(0xF2);
+        self.emit(0x0F);
+        self.emit(0x5A);
+        self.modrm(2, xmm, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `addss/subss/mulss/divss xmm0, xmm1` (`op`: 0x58 add, 0x5C sub, 0x59 mul, 0x5E div)
+    fn sse_ss_op(&mut self, op: u8, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(op);
+        self.modrm(3, dst, src);
+    }
+
+    /// `addsd/subsd/mulsd/divsd xmm0, xmm1` (`op`: 0x58 add, 0x5C sub, 0x59 mul, 0x5E div)
+    fn sse_sd_op(&mut self, op: u8, dst: u8, src: u8) {
+        self.emit(0xF2);
+        self.emit(0x0F);
+        self.emit(op);
+        self.modrm(3, dst, src);
+    }
+}
+
+// x86-64 condition codes
+const CC_B: u8 = 0x2;
+const CC_AE: u8 = 0x3;
+const CC_E: u8 = 0x4;
+const CC_NE: u8 = 0x5;
+const CC_A: u8 = 0x7;
+const CC_S: u8 = 0x8;
+const CC_L: u8 = 0xC;
+const CC_G: u8 = 0xF;
+
+/// Updates CR0 from signed 64-bit value in `RAX` (preserves `RAX`).
+fn emit_update_cr0(e: &mut X64Emitter) {
+    e.mov_r32_imm32(RCX, 0x2000_0000); // EQ
+    e.mov_r32_imm32(R10, 0x8000_0000); // LT
+    e.mov_r32_imm32(R11, 0x4000_0000); // GT
+    e.test_r64_r64(RAX, RAX);
+    e.cmov_r32_r32(CC_S, RCX, R10);
+    e.cmov_r32_r32(CC_G, RCX, R11);
+    // OR in XER.SO (bit 31 -> CR0 bit 28)
+    e.load_state_u32(R10, OFF_XER);
+    e.shr_r32_imm8(R10, 31);
+    e.shl_r32_imm8(R10, 28);
+    e.or_r32_r32(RCX, R10);
+    e.load_state_u32(R10, OFF_CR);
+    e.and_r32_imm32(R10, 0x0FFF_FFFF);
+    e.or_r32_r32(R10, RCX);
+    e.store_state_u32(OFF_CR, R10);
+}
+
+/// Writes compare result (`RAX` vs `RCX`) into CR field `bf` (`0..7`).
+fn emit_cmp_cr(e: &mut X64Emitter, bf: u32, is_64: bool, signed: bool) {
+    let shift = ((7 - (bf & 7)) * 4) as u8;
+    e.mov_r32_imm32(R10, 0b0010); // EQ
+    e.mov_r32_imm32(R11, 0b1000); // LT
+    if is_64 {
+        e.cmp_r64_r64(RAX, RCX);
+    } else {
+        e.cmp_r32_r32(RAX, RCX);
+    }
+    e.cmov_r32_r32(if signed { CC_L } else { CC_B }, R10, R11);
+    e.mov_r32_imm32(R11, 0b0100); // GT
+    e.cmov_r32_r32(if signed { CC_G } else { CC_A }, R10, R11);
+    // OR in XER.SO (bit 31 -> bit 0 of field)
+    e.load_state_u32(R11, OFF_XER);
+    e.shr_r32_imm8(R11, 31);
+    e.or_r32_r32(R10, R11);
+    if shift > 0 {
+        e.shl_r32_imm8(R10, shift);
+    }
+    let mask = !(0xFu32 << shift);
+    e.load_state_u32(R11, OFF_CR);
+    e.and_r32_imm32(R11, mask);
+    e.or_r32_r32(R11, R10);
+    e.store_state_u32(OFF_CR, R11);
+}
+
+/// Updates `XER_CA` (bit 29 of `state.xer`) from current x86 CPU flags (`cc`).
+/// Preserves `RAX`; clobbers `RCX` and `R10`.
+fn emit_set_xer_ca_from_flags(e: &mut X64Emitter, cc: u8) {
+    e.setcc_ecx(cc);
+    e.shl_r32_imm8(RCX, 29);
+    e.load_state_u32(R10, OFF_XER);
+    e.and_r32_imm32(R10, !(1u32 << 29));
+    e.or_r32_r32(R10, RCX);
+    e.store_state_u32(OFF_XER, R10);
+}
+
+#[inline]
+fn mask64(mb: u32, me: u32) -> u64 {
+    let m1 = u64::MAX >> mb;
+    let m2 = u64::MAX << (63 - me);
+    if mb <= me { m1 & m2 } else { m1 | m2 }
+}
+
+/// Validates EA already in `RAX`: `(ea >> 32) == 0`, same-page for `len` bytes,
+/// page committed, and (if `is_store`) `*active_res == 0`.
+fn emit_ea_checks_rax(
+    e: &mut X64Emitter,
+    len: u32,
+    is_store: bool,
+    step_idx: u32,
+    bails: &mut Vec<(usize, u32)>,
+) {
+    // Check (ea >> 32) == 0
+    e.mov_r64_r64(R10, RAX);
+    e.shr_r64_imm8(R10, 32);
+    e.test_r64_r64(R10, R10);
+    let b1 = e.jcc_rel32(CC_NE);
+    bails.push((b1, step_idx));
+
+    // Check cross-page for len > 1
+    if len > 1 {
+        e.mov_r32_r32(R10, RAX);
+        e.and_r32_imm32(R10, 0xFFFF);
+        e.cmp_r32_imm32(R10, 0x10000 - len);
+        let b2 = e.jcc_rel32(CC_A);
+        bails.push((b2, step_idx));
+    }
+
+    // Check page committed: pages[ea >> 16] != 0
+    e.mov_r32_r32(R10, RAX);
+    e.shr_r32_imm8(R10, 16);
+    e.cmp_page_zero();
+    let b3 = e.jcc_rel32(CC_E);
+    bails.push((b3, step_idx));
+
+    // For stores, bail to interpreter if any LL/SC reservation is active
+    if is_store {
+        e.cmp_active_res_zero();
+        let b4 = e.jcc_rel32(CC_NE);
+        bails.push((b4, step_idx));
+    }
+}
+
+/// Computes `ea = (ra == 0 ? 0 : gpr[ra]) + disp` into `RAX` (and `R11` if `keep_ea_r11`),
+/// validates `(ea >> 32) == 0`, same-page for `len` bytes, page committed, and (if `is_store`)
+/// `*active_res == 0`. On any failure, jumps to the cold bailout stub for `step_idx`.
+fn emit_ea_and_checks(
+    e: &mut X64Emitter,
+    ra: usize,
+    disp: i32,
+    len: u32,
+    is_store: bool,
+    keep_ea_r11: bool,
+    step_idx: u32,
+    bails: &mut Vec<(usize, u32)>,
+) {
+    if ra == 0 {
+        e.mov_r64_imm64(RAX, disp as i64 as u64);
+    } else {
+        e.load_state_u64(RAX, gpr_off(ra));
+        if disp != 0 {
+            e.add_r64_imm32(RAX, disp);
+        }
+    }
+    if keep_ea_r11 {
+        e.mov_r64_r64(R11, RAX);
+    }
+    emit_ea_checks_rax(e, len, is_store, step_idx, bails);
+}
+
+/// Computes indexed `ea = (ra == 0 ? 0 : gpr[ra]) + gpr[rb]` into `RAX` and validates.
+fn emit_ea_indexed_and_checks(
+    e: &mut X64Emitter,
+    ra: usize,
+    rb: usize,
+    len: u32,
+    is_store: bool,
+    step_idx: u32,
+    bails: &mut Vec<(usize, u32)>,
+) {
+    e.load_state_u64(RAX, gpr_off(rb));
+    if ra != 0 {
+        e.load_state_u64(RCX, gpr_off(ra));
+        e.add_r64_r64(RAX, RCX);
+    }
+    emit_ea_checks_rax(e, len, is_store, step_idx, bails);
+}
+
+fn lower_insn(
+    e: &mut X64Emitter,
+    pc: u32,
+    insn: u32,
+    step_idx: u32,
+    bails: &mut Vec<(usize, u32)>,
+) -> LowerResult {
+    let op = bits(insn, 0, 5);
+    let next_pc = u64::from(pc.wrapping_add(4));
+
+    match op {
+        // mulli
+        7 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let si = sign_extend(u64::from(bits(insn, 16, 31)), 16);
+            e.load_state_u64(RAX, gpr_off(ra));
+            e.mov_r64_imm64(RCX, si);
+            e.imul_r64_r64(RAX, RCX);
+            e.store_state_u64(gpr_off(rt), RAX);
+            LowerResult::Continue
+        }
+        // subfic
+        8 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let si = sign_extend(u64::from(bits(insn, 16, 31)), 16);
+            e.mov_r64_imm64(RAX, si);
+            e.load_state_u64(RCX, gpr_off(ra));
+            e.sub_r64_r64(RAX, RCX);
+            emit_set_xer_ca_from_flags(e, CC_AE); // CA = !borrow
+            e.store_state_u64(gpr_off(rt), RAX);
+            LowerResult::Continue
+        }
+        // cmpli
+        10 => {
+            let bf = bits(insn, 6, 8);
+            let l = bits(insn, 10, 10) != 0;
+            let ra = bits(insn, 11, 15) as usize;
+            let ui = u64::from(bits(insn, 16, 31));
+            e.load_state_u64(RAX, gpr_off(ra));
+            e.mov_r64_imm64(RCX, ui);
+            emit_cmp_cr(e, bf, l, false);
+            LowerResult::Continue
+        }
+        // cmpi
+        11 => {
+            let bf = bits(insn, 6, 8);
+            let l = bits(insn, 10, 10) != 0;
+            let ra = bits(insn, 11, 15) as usize;
+            let si = sign_extend(u64::from(bits(insn, 16, 31)), 16);
+            e.load_state_u64(RAX, gpr_off(ra));
+            e.mov_r64_imm64(RCX, si);
+            emit_cmp_cr(e, bf, l, true);
+            LowerResult::Continue
+        }
+        // addic / addic.
+        12 | 13 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let si = sign_extend(u64::from(bits(insn, 16, 31)), 16);
+            e.load_state_u64(RAX, gpr_off(ra));
+            e.mov_r64_imm64(RCX, si);
+            e.add_r64_r64(RAX, RCX);
+            emit_set_xer_ca_from_flags(e, CC_B); // CA = carry
+            e.store_state_u64(gpr_off(rt), RAX);
+            if op == 13 {
+                emit_update_cr0(e);
+            }
+            LowerResult::Continue
+        }
+        // addi / li
+        14 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let si = sign_extend(u64::from(bits(insn, 16, 31)), 16);
+            if ra == 0 {
+                e.mov_r64_imm64(RAX, si);
+            } else {
+                e.load_state_u64(RAX, gpr_off(ra));
+                if si != 0 {
+                    e.add_r64_imm32(RAX, si as i32);
+                }
+            }
+            e.store_state_u64(gpr_off(rt), RAX);
+            LowerResult::Continue
+        }
+        // addis / lis
+        15 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let si = sign_extend(u64::from(bits(insn, 16, 31)) << 16, 32);
+            if ra == 0 {
+                e.mov_r64_imm64(RAX, si);
+            } else {
+                e.load_state_u64(RAX, gpr_off(ra));
+                if si != 0 {
+                    e.add_r64_imm32(RAX, si as i32);
+                }
+            }
+            e.store_state_u64(gpr_off(rt), RAX);
+            LowerResult::Continue
+        }
+        // bc (conditional branch — ends block)
+        16 => {
+            let bo = bits(insn, 6, 10);
+            let bi = bits(insn, 11, 15);
+            let bd = sign_extend(u64::from(bits(insn, 16, 29)) << 2, 16);
+            let aa = bits(insn, 30, 30) != 0;
+            let lk = bits(insn, 31, 31) != 0;
+            // Only lower common non-CTR-decrementing CR branches + unconditional CTR branches
+            let ignore_ctr = (bo & 0b00100) != 0;
+            let ignore_cr = (bo & 0b10000) != 0;
+            if !ignore_ctr && !ignore_cr {
+                return LowerResult::Unsupported;
+            }
+            let target = if aa { bd } else { u64::from(pc).wrapping_add(bd) };
+            if lk {
+                e.mov_m64_imm64(OFF_LR, next_pc);
+            }
+            e.mov_r64_imm64(RAX, next_pc);
+            e.mov_r64_imm64(RCX, target);
+            if !ignore_ctr {
+                // Decrement CTR and check zero/non-zero
+                e.load_state_u64(R10, OFF_CTR);
+                e.add_r64_imm32(R10, -1);
+                e.store_state_u64(OFF_CTR, R10);
+                e.test_r64_r64(R10, R10);
+                let want_zero = (bo & 0b00010) != 0;
+                e.cmov_r64_r64(if want_zero { CC_E } else { CC_NE }, RAX, RCX);
+            } else if ignore_cr {
+                e.mov_r64_r64(RAX, RCX);
+            } else {
+                let expected = (bo & 0b01000) != 0;
+                let shift = (31 - (bi & 31)) as u8;
+                e.load_state_u32(R10, OFF_CR);
+                e.and_r32_imm32(R10, 1u32 << shift);
+                e.cmp_r32_imm32(R10, 0);
+                e.cmov_r64_r64(if expected { CC_NE } else { CC_E }, RAX, RCX);
+            }
+            e.store_state_u64(OFF_PC, RAX);
+            let total = step_idx + 1;
+            e.add_m64_imm32(OFF_TB, (total * 16) as i32);
+            e.mov_r64_imm64(RAX, u64::from(total));
+            e.pop_rbx();
+            e.ret();
+            LowerResult::EndBlock
+        }
+        // b / bl / ba / bla (ends block)
+        18 => {
+            let li = sign_extend(u64::from(bits(insn, 6, 29)) << 2, 26);
+            let aa = bits(insn, 30, 30) != 0;
+            let lk = bits(insn, 31, 31) != 0;
+            let target = if aa { li } else { u64::from(pc).wrapping_add(li) };
+            if lk {
+                e.mov_m64_imm64(OFF_LR, next_pc);
+            }
+            e.mov_m64_imm64(OFF_PC, target);
+            let total = step_idx + 1;
+            e.add_m64_imm32(OFF_TB, (total * 16) as i32);
+            e.mov_r64_imm64(RAX, u64::from(total));
+            e.pop_rbx();
+            e.ret();
+            LowerResult::EndBlock
+        }
+        // op 19: bclr / bcctr (ends block)
+        19 => {
+            let bo = bits(insn, 6, 10);
+            let bi = bits(insn, 11, 15);
+            let xo = bits(insn, 21, 30);
+            let lk = bits(insn, 31, 31) != 0;
+            let ignore_ctr = (bo & 0b00100) != 0;
+            let ignore_cr = (bo & 0b10000) != 0;
+            match xo {
+                16 | 528 => {
+                    if xo == 16 && !ignore_ctr {
+                        return LowerResult::Unsupported;
+                    }
+                    let src_off = if xo == 16 { OFF_LR } else { OFF_CTR };
+                    e.load_state_u64(RCX, src_off);
+                    e.mov_r64_imm64(R11, !3u64);
+                    e.and_r64_r64(RCX, R11);
+                    if lk {
+                        e.mov_m64_imm64(OFF_LR, next_pc);
+                    }
+                    if ignore_cr {
+                        e.store_state_u64(OFF_PC, RCX);
+                    } else {
+                        let expected = (bo & 0b01000) != 0;
+                        let shift = (31 - (bi & 31)) as u8;
+                        e.mov_r64_imm64(RAX, next_pc);
+                        e.load_state_u32(R10, OFF_CR);
+                        e.and_r32_imm32(R10, 1u32 << shift);
+                        e.cmp_r32_imm32(R10, 0);
+                        e.cmov_r64_r64(if expected { CC_NE } else { CC_E }, RAX, RCX);
+                        e.store_state_u64(OFF_PC, RAX);
+                    }
+                    let total = step_idx + 1;
+                    e.add_m64_imm32(OFF_TB, (total * 16) as i32);
+                    e.mov_r64_imm64(RAX, u64::from(total));
+                    e.pop_rbx();
+                    e.ret();
+                    LowerResult::EndBlock
+                }
+                _ => LowerResult::Unsupported,
+            }
+        }
+        // rlwimi / rlwimi.
+        20 => {
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let sh = bits(insn, 16, 20) as u8;
+            let mb = bits(insn, 21, 25);
+            let me = bits(insn, 26, 30);
+            let rc = bits(insn, 31, 31) != 0;
+            let m32 = mask32(mb, me);
+            let m64 = if mb <= me {
+                u64::from(m32)
+            } else {
+                (u64::from(u32::MAX) << 32) | u64::from(m32)
+            };
+            e.load_state_u32(RAX, gpr_off(rs));
+            if sh != 0 {
+                e.rol_r32_imm8(RAX, sh);
+            }
+            if mb > me {
+                e.mov_r32_r32(RCX, RAX);
+                e.shl_r64_imm8(RCX, 32);
+                e.or_r64_r64(RAX, RCX);
+            }
+            e.mov_r64_imm64(R10, m64);
+            e.and_r64_r64(RAX, R10);
+            e.load_state_u64(RCX, gpr_off(ra));
+            e.mov_r64_imm64(R10, !m64);
+            e.and_r64_r64(RCX, R10);
+            e.or_r64_r64(RAX, RCX);
+            e.store_state_u64(gpr_off(ra), RAX);
+            if rc {
+                emit_update_cr0(e);
+            }
+            LowerResult::Continue
+        }
+        // rlwinm / rlwinm.
+        21 => {
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let sh = bits(insn, 16, 20) as u8;
+            let mb = bits(insn, 21, 25);
+            let me = bits(insn, 26, 30);
+            let rc = bits(insn, 31, 31) != 0;
+            let m = mask32(mb, me);
+            e.load_state_u32(RAX, gpr_off(rs));
+            if sh != 0 {
+                e.rol_r32_imm8(RAX, sh);
+            }
+            if mb <= me {
+                e.and_r32_imm32(RAX, m);
+            } else {
+                // Upper 32 bits = rot, lower 32 bits = rot & m
+                e.mov_r32_r32(RCX, RAX);
+                e.shl_r64_imm8(RCX, 32);
+                e.and_r32_imm32(RAX, m);
+                e.or_r64_r64(RAX, RCX);
+            }
+            e.store_state_u64(gpr_off(ra), RAX);
+            if rc {
+                emit_update_cr0(e);
+            }
+            LowerResult::Continue
+        }
+        // ori / oris / xori / xoris / andi. / andis.
+        24 | 25 | 26 | 27 | 28 | 29 => {
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let imm = u64::from(bits(insn, 16, 31));
+            let val = if matches!(op, 25 | 27 | 29) { imm << 16 } else { imm };
+            // Fast NOP (`ori r0, r0, 0`)
+            if op == 24 && rs == 0 && ra == 0 && val == 0 {
+                return LowerResult::Continue;
+            }
+            e.load_state_u64(RAX, gpr_off(rs));
+            e.mov_r64_imm64(RCX, val);
+            match op {
+                24 | 25 => e.or_r64_r64(RAX, RCX),
+                26 | 27 => e.xor_r64_r64(RAX, RCX),
+                28 | 29 => e.and_r64_r64(RAX, RCX),
+                _ => unreachable!(),
+            }
+            e.store_state_u64(gpr_off(ra), RAX);
+            if matches!(op, 28 | 29) {
+                emit_update_cr0(e);
+            }
+            LowerResult::Continue
+        }
+        // op 30: rldicl / rldicr / rldic / rldimi
+        30 => {
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let mb_me_raw = bits(insn, 21, 26);
+            let m = ((mb_me_raw & 1) << 5) | (mb_me_raw >> 1);
+            let xo = bits(insn, 27, 29);
+            let rc = bits(insn, 31, 31) != 0;
+            let sh = (bits(insn, 16, 20) | (bits(insn, 30, 30) << 5)) as u8;
+            match xo {
+                0 | 1 | 2 => {
+                    let mask = match xo {
+                        0 => u64::MAX >> m,
+                        1 => u64::MAX << (63 - m),
+                        2 => mask64(m, 63 - u32::from(sh)),
+                        _ => unreachable!(),
+                    };
+                    e.load_state_u64(RAX, gpr_off(rs));
+                    if sh != 0 {
+                        e.rol_r64_imm8(RAX, sh);
+                    }
+                    if mask != u64::MAX {
+                        e.mov_r64_imm64(RCX, mask);
+                        e.and_r64_r64(RAX, RCX);
+                    }
+                    e.store_state_u64(gpr_off(ra), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                3 => {
+                    let mask = mask64(m, 63 - u32::from(sh));
+                    e.load_state_u64(RAX, gpr_off(rs));
+                    if sh != 0 {
+                        e.rol_r64_imm8(RAX, sh);
+                    }
+                    e.mov_r64_imm64(R10, mask);
+                    e.and_r64_r64(RAX, R10);
+                    e.load_state_u64(RCX, gpr_off(ra));
+                    e.mov_r64_imm64(R10, !mask);
+                    e.and_r64_r64(RCX, R10);
+                    e.or_r64_r64(RAX, RCX);
+                    e.store_state_u64(gpr_off(ra), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                _ => LowerResult::Unsupported,
+            }
+        }
+        // op 31: integer ALU, compares, shifts, SPRs
+        31 => {
+            let xo = bits(insn, 21, 30);
+            let rc = bits(insn, 31, 31) != 0;
+            match xo {
+                // cmp / cmpl
+                0 | 32 => {
+                    let bf = bits(insn, 6, 8);
+                    let l = bits(insn, 10, 10) != 0;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u64(RAX, gpr_off(ra));
+                    e.load_state_u64(RCX, gpr_off(rb));
+                    emit_cmp_cr(e, bf, l, xo == 0);
+                    LowerResult::Continue
+                }
+                // slw / srw
+                24 | 536 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u32(RAX, gpr_off(rs));
+                    e.load_state_u32(RCX, gpr_off(rb));
+                    e.and_r32_imm32(RCX, 0x3F);
+                    e.mov_r32_imm32(R10, 0);
+                    if xo == 24 {
+                        e.shl_r32_cl(RAX);
+                    } else {
+                        e.shr_r32_cl(RAX);
+                    }
+                    e.cmp_r32_imm32(RCX, 32);
+                    e.cmov_r32_r32(CC_AE, RAX, R10); // if shift >= 32 -> 0
+                    e.store_state_u64(gpr_off(ra), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // and / andc / nor / xor / or
+                28 | 60 | 124 | 316 | 444 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u64(RAX, gpr_off(rs));
+                    if xo == 444 && rs == rb {
+                        // mr ra, rs
+                    } else {
+                        e.load_state_u64(RCX, gpr_off(rb));
+                        match xo {
+                            28 => e.and_r64_r64(RAX, RCX),
+                            60 => {
+                                e.not_r64(RCX);
+                                e.and_r64_r64(RAX, RCX);
+                            }
+                            124 => {
+                                e.or_r64_r64(RAX, RCX);
+                                e.not_r64(RAX);
+                            }
+                            316 => e.xor_r64_r64(RAX, RCX),
+                            444 => e.or_r64_r64(RAX, RCX),
+                            _ => unreachable!(),
+                        }
+                    }
+                    e.store_state_u64(gpr_off(ra), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // subf / add
+                40 | 266 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    if xo == 40 {
+                        e.load_state_u64(RAX, gpr_off(rb));
+                        e.load_state_u64(RCX, gpr_off(ra));
+                        e.sub_r64_r64(RAX, RCX);
+                    } else {
+                        e.load_state_u64(RAX, gpr_off(ra));
+                        e.load_state_u64(RCX, gpr_off(rb));
+                        e.add_r64_r64(RAX, RCX);
+                    }
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // neg
+                104 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    e.load_state_u64(RAX, gpr_off(ra));
+                    e.neg_r64(RAX);
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // mullw
+                235 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u32(RAX, gpr_off(ra));
+                    e.movsxd_r64_r32(RAX, RAX);
+                    e.load_state_u32(RCX, gpr_off(rb));
+                    e.movsxd_r64_r32(RCX, RCX);
+                    e.imul_r64_r64(RAX, RCX);
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // mfspr (LR=8, CTR=9)
+                339 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let spr = (bits(insn, 16, 20) << 5) | bits(insn, 11, 15);
+                    let src_off = match spr {
+                        8 => OFF_LR,
+                        9 => OFF_CTR,
+                        _ => return LowerResult::Unsupported,
+                    };
+                    e.load_state_u64(RAX, src_off);
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    LowerResult::Continue
+                }
+                // mtspr (LR=8, CTR=9)
+                467 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let spr = (bits(insn, 16, 20) << 5) | bits(insn, 11, 15);
+                    let dst_off = match spr {
+                        8 => OFF_LR,
+                        9 => OFF_CTR,
+                        _ => return LowerResult::Unsupported,
+                    };
+                    e.load_state_u64(RAX, gpr_off(rs));
+                    e.store_state_u64(dst_off, RAX);
+                    LowerResult::Continue
+                }
+                // extsh / extsb / extsw
+                922 | 954 | 986 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    e.load_state_u32(RAX, gpr_off(rs));
+                    match xo {
+                        922 => e.movsx_r64_r16(RAX, RAX),
+                        954 => e.movsx_r64_r8(RAX, RAX),
+                        986 => e.movsxd_r64_r32(RAX, RAX),
+                        _ => unreachable!(),
+                    }
+                    e.store_state_u64(gpr_off(ra), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // subfc / addc
+                8 | 10 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    if xo == 8 {
+                        e.load_state_u64(RAX, gpr_off(rb));
+                        e.load_state_u64(RCX, gpr_off(ra));
+                        e.sub_r64_r64(RAX, RCX);
+                        emit_set_xer_ca_from_flags(e, CC_AE);
+                    } else {
+                        e.load_state_u64(RAX, gpr_off(ra));
+                        e.load_state_u64(RCX, gpr_off(rb));
+                        e.add_r64_r64(RAX, RCX);
+                        emit_set_xer_ca_from_flags(e, CC_B);
+                    }
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // mulhwu / mulhw
+                11 | 75 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u32(RAX, gpr_off(ra));
+                    e.load_state_u32(RCX, gpr_off(rb));
+                    if xo == 75 {
+                        e.movsxd_r64_r32(RAX, RAX);
+                        e.movsxd_r64_r32(RCX, RCX);
+                        e.imul_r64_r64(RAX, RCX);
+                        e.sar_r64_imm8(RAX, 32);
+                    } else {
+                        e.imul_r64_r64(RAX, RCX);
+                        e.shr_r64_imm8(RAX, 32);
+                    }
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // addze
+                202 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    e.load_state_u32(RCX, OFF_XER);
+                    e.shr_r32_imm8(RCX, 29);
+                    e.and_r32_imm32(RCX, 1);
+                    e.load_state_u64(RAX, gpr_off(ra));
+                    e.add_r64_r64(RAX, RCX);
+                    emit_set_xer_ca_from_flags(e, CC_B);
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // srawi
+                824 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let sh = bits(insn, 16, 20) as u8;
+                    e.load_state_u32(RAX, gpr_off(rs));
+                    if sh == 0 {
+                        e.movsxd_r64_r32(RAX, RAX);
+                        e.load_state_u32(R10, OFF_XER);
+                        e.and_r32_imm32(R10, !(1u32 << 29));
+                        e.store_state_u32(OFF_XER, R10);
+                    } else {
+                        e.mov_r32_r32(RCX, RAX);
+                        e.sar_r32_imm8(RAX, sh);
+                        e.movsxd_r64_r32(RAX, RAX);
+                        e.mov_r32_r32(R10, RCX);
+                        e.sar_r32_imm8(R10, 31);
+                        e.and_r32_imm32(RCX, (1u32 << sh) - 1);
+                        e.and_r32_r32(RCX, R10);
+                        e.cmp_r32_imm32(RCX, 0);
+                        emit_set_xer_ca_from_flags(e, CC_NE);
+                    }
+                    e.store_state_u64(gpr_off(ra), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // Cache & barrier hints: dcbst, dcbf, dcbtst, dcbt, sync/lwsync, eieio, icbi
+                54 | 86 | 246 | 278 | 598 | 854 | 982 => LowerResult::Continue,
+                // Indexed loads: ldx(21), lwzx(23), lbzx(87), lhzx(279), lhax(343), lfsx(535)
+                21 | 23 | 87 | 279 | 343 | 535 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    let len = match xo {
+                        87 => 1,
+                        279 | 343 => 2,
+                        23 | 535 => 4,
+                        21 => 8,
+                        _ => unreachable!(),
+                    };
+                    emit_ea_indexed_and_checks(e, ra, rb, len, false, step_idx, bails);
+                    match xo {
+                        87 => {
+                            e.load_mem_u8_rdx_rax();
+                            e.store_state_u64(gpr_off(rt), RAX);
+                        }
+                        279 => {
+                            e.load_mem_u16_rdx_rax();
+                            e.rol_r16_8(RAX);
+                            e.store_state_u64(gpr_off(rt), RAX);
+                        }
+                        343 => {
+                            e.load_mem_u16_rdx_rax();
+                            e.rol_r16_8(RAX);
+                            e.movsx_r64_r16(RAX, RAX);
+                            e.store_state_u64(gpr_off(rt), RAX);
+                        }
+                        23 => {
+                            e.load_mem_u32_rdx_rax();
+                            e.bswap_r32(RAX);
+                            e.store_state_u64(gpr_off(rt), RAX);
+                        }
+                        21 => {
+                            e.load_mem_u64_rdx_rax();
+                            e.bswap_r64(RAX);
+                            e.store_state_u64(gpr_off(rt), RAX);
+                        }
+                        535 => {
+                            e.load_mem_u32_rdx_rax();
+                            e.bswap_r32(RAX);
+                            e.movd_xmm0_eax();
+                            e.cvtss2sd_xmm0();
+                            e.store_state_f64(fpr_off(rt), 0);
+                        }
+                        _ => unreachable!(),
+                    }
+                    LowerResult::Continue
+                }
+                // Indexed stores: stdx(149), stwx(151), stbx(215), sthx(407), stfsx(663)
+                149 | 151 | 215 | 407 | 663 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    let len = match xo {
+                        215 => 1,
+                        407 => 2,
+                        151 | 663 => 4,
+                        149 => 8,
+                        _ => unreachable!(),
+                    };
+                    emit_ea_indexed_and_checks(e, ra, rb, len, true, step_idx, bails);
+                    match xo {
+                        215 => {
+                            e.load_state_u32(RCX, gpr_off(rs));
+                            e.store_mem_u8_rdx_rax_cl();
+                        }
+                        407 => {
+                            e.load_state_u32(RCX, gpr_off(rs));
+                            e.rol_r16_8(RCX);
+                            e.store_mem_u16_rdx_rax_cx();
+                        }
+                        151 => {
+                            e.load_state_u32(RCX, gpr_off(rs));
+                            e.bswap_r32(RCX);
+                            e.store_mem_u32_rdx_rax_rcx();
+                        }
+                        149 => {
+                            e.load_state_u64(RCX, gpr_off(rs));
+                            e.bswap_r64(RCX);
+                            e.store_mem_u64_rdx_rax_rcx();
+                        }
+                        663 => {
+                            e.load_state_f64(0, fpr_off(rs));
+                            e.cvtsd2ss_xmm0();
+                            e.movd_ecx_xmm0();
+                            e.bswap_r32(RCX);
+                            e.store_mem_u32_rdx_rax_rcx();
+                        }
+                        _ => unreachable!(),
+                    }
+                    LowerResult::Continue
+                }
+                _ => LowerResult::Unsupported,
+            }
+        }
+        // lwz / lwzu
+        32 | 33 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let update = op == 33;
+            if update && (ra == 0 || ra == rt) {
+                return LowerResult::Unsupported;
+            }
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 4, false, update, step_idx, bails);
+            e.load_mem_u32_rdx_rax();
+            e.bswap_r32(RAX);
+            e.store_state_u64(gpr_off(rt), RAX);
+            if update {
+                e.store_state_u64(gpr_off(ra), R11);
+            }
+            LowerResult::Continue
+        }
+        // lbz / lbzu
+        34 | 35 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let update = op == 35;
+            if update && (ra == 0 || ra == rt) {
+                return LowerResult::Unsupported;
+            }
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 1, false, update, step_idx, bails);
+            e.load_mem_u8_rdx_rax();
+            e.store_state_u64(gpr_off(rt), RAX);
+            if update {
+                e.store_state_u64(gpr_off(ra), R11);
+            }
+            LowerResult::Continue
+        }
+        // stw / stwu
+        36 | 37 => {
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let update = op == 37;
+            if update && ra == 0 {
+                return LowerResult::Unsupported;
+            }
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 4, true, update, step_idx, bails);
+            e.load_state_u32(RCX, gpr_off(rs));
+            e.bswap_r32(RCX);
+            e.store_mem_u32_rdx_rax_rcx();
+            if update {
+                e.store_state_u64(gpr_off(ra), R11);
+            }
+            LowerResult::Continue
+        }
+        // stb / stbu
+        38 | 39 => {
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let update = op == 39;
+            if update && ra == 0 {
+                return LowerResult::Unsupported;
+            }
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 1, true, update, step_idx, bails);
+            e.load_state_u32(RCX, gpr_off(rs));
+            e.store_mem_u8_rdx_rax_cl();
+            if update {
+                e.store_state_u64(gpr_off(ra), R11);
+            }
+            LowerResult::Continue
+        }
+        // lhz / lha
+        40 | 42 => {
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 2, false, false, step_idx, bails);
+            e.load_mem_u16_rdx_rax();
+            e.rol_r16_8(RAX);
+            if op == 42 {
+                e.movsx_r64_r16(RAX, RAX);
+            }
+            e.store_state_u64(gpr_off(rt), RAX);
+            LowerResult::Continue
+        }
+        // sth
+        44 => {
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 2, true, false, step_idx, bails);
+            e.load_state_u32(RCX, gpr_off(rs));
+            e.rol_r16_8(RCX);
+            e.store_mem_u16_rdx_rax_cx();
+            LowerResult::Continue
+        }
+        // lfs
+        48 => {
+            let frt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 4, false, false, step_idx, bails);
+            e.load_mem_u32_rdx_rax();
+            e.bswap_r32(RAX);
+            e.movd_xmm0_eax();
+            e.cvtss2sd_xmm0();
+            e.store_state_f64(fpr_off(frt), 0);
+            LowerResult::Continue
+        }
+        // lfd
+        50 => {
+            let frt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 8, false, false, step_idx, bails);
+            e.load_mem_u64_rdx_rax();
+            e.bswap_r64(RAX);
+            e.store_state_u64(fpr_off(frt), RAX);
+            LowerResult::Continue
+        }
+        // stfs
+        52 => {
+            let frs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 4, true, false, step_idx, bails);
+            e.load_state_f64(0, fpr_off(frs));
+            e.cvtsd2ss_xmm0();
+            e.movd_ecx_xmm0();
+            e.bswap_r32(RCX);
+            e.store_mem_u32_rdx_rax_rcx();
+            LowerResult::Continue
+        }
+        // stfd
+        54 => {
+            let frs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let disp = sign_extend(u64::from(bits(insn, 16, 31)), 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 8, true, false, step_idx, bails);
+            e.load_state_u64(RCX, fpr_off(frs));
+            e.bswap_r64(RCX);
+            e.store_mem_u64_rdx_rax_rcx();
+            LowerResult::Continue
+        }
+        // ld / ldu / lwa
+        58 => {
+            let sub = insn & 3;
+            let rt = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let disp = sign_extend(u64::from(bits(insn, 16, 29)) << 2, 16) as i32;
+            match sub {
+                0 | 1 => {
+                    let update = sub == 1;
+                    if update && (ra == 0 || ra == rt) {
+                        return LowerResult::Unsupported;
+                    }
+                    emit_ea_and_checks(e, ra, disp, 8, false, update, step_idx, bails);
+                    e.load_mem_u64_rdx_rax();
+                    e.bswap_r64(RAX);
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if update {
+                        e.store_state_u64(gpr_off(ra), R11);
+                    }
+                    LowerResult::Continue
+                }
+                2 => {
+                    emit_ea_and_checks(e, ra, disp, 4, false, false, step_idx, bails);
+                    e.load_mem_u32_rdx_rax();
+                    e.bswap_r32(RAX);
+                    e.movsxd_r64_r32(RAX, RAX);
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    LowerResult::Continue
+                }
+                _ => LowerResult::Unsupported,
+            }
+        }
+        // op 59: single-precision FP arithmetic (Rc=0)
+        59 => {
+            if (insn & 1) != 0 {
+                return LowerResult::Unsupported;
+            }
+            let frt = bits(insn, 6, 10) as usize;
+            let fra = bits(insn, 11, 15) as usize;
+            let frb = bits(insn, 16, 20) as usize;
+            let frc = bits(insn, 21, 25) as usize;
+            let xo = bits(insn, 26, 30);
+            match xo {
+                18 | 20 | 21 => {
+                    e.load_state_f64_as_f32(0, fpr_off(fra));
+                    e.load_state_f64_as_f32(1, fpr_off(frb));
+                    let op_byte = match xo {
+                        18 => 0x5E,
+                        20 => 0x5C,
+                        _ => 0x58,
+                    };
+                    e.sse_ss_op(op_byte, 0, 1);
+                    e.cvtss2sd_xmm0();
+                    e.store_state_f64(fpr_off(frt), 0);
+                    LowerResult::Continue
+                }
+                25 => {
+                    e.load_state_f64_as_f32(0, fpr_off(fra));
+                    e.load_state_f64_as_f32(1, fpr_off(frc));
+                    e.sse_ss_op(0x59, 0, 1);
+                    e.cvtss2sd_xmm0();
+                    e.store_state_f64(fpr_off(frt), 0);
+                    LowerResult::Continue
+                }
+                28 | 29 => {
+                    e.load_state_f64_as_f32(0, fpr_off(fra));
+                    e.load_state_f64_as_f32(1, fpr_off(frc));
+                    e.sse_ss_op(0x59, 0, 1);
+                    e.load_state_f64_as_f32(1, fpr_off(frb));
+                    e.sse_ss_op(if xo == 29 { 0x58 } else { 0x5C }, 0, 1);
+                    e.cvtss2sd_xmm0();
+                    e.store_state_f64(fpr_off(frt), 0);
+                    LowerResult::Continue
+                }
+                _ => LowerResult::Unsupported,
+            }
+        }
+        // std / stdu
+        62 => {
+            let sub = insn & 3;
+            if sub > 1 {
+                return LowerResult::Unsupported;
+            }
+            let rs = bits(insn, 6, 10) as usize;
+            let ra = bits(insn, 11, 15) as usize;
+            let update = sub == 1;
+            if update && ra == 0 {
+                return LowerResult::Unsupported;
+            }
+            let disp = sign_extend(u64::from(bits(insn, 16, 29)) << 2, 16) as i32;
+            emit_ea_and_checks(e, ra, disp, 8, true, update, step_idx, bails);
+            e.load_state_u64(RCX, gpr_off(rs));
+            e.bswap_r64(RCX);
+            e.store_mem_u64_rdx_rax_rcx();
+            if update {
+                e.store_state_u64(gpr_off(ra), R11);
+            }
+            LowerResult::Continue
+        }
+        // op 63: double-precision FP arithmetic & fmr/fneg/fabs (Rc=0)
+        63 => {
+            if (insn & 1) != 0 {
+                return LowerResult::Unsupported;
+            }
+            let frt = bits(insn, 6, 10) as usize;
+            let fra = bits(insn, 11, 15) as usize;
+            let frb = bits(insn, 16, 20) as usize;
+            let frc = bits(insn, 21, 25) as usize;
+            let xo10 = bits(insn, 21, 30);
+            let xo5 = bits(insn, 26, 30);
+            match xo10 {
+                72 => {
+                    // fmr
+                    e.load_state_u64(RAX, fpr_off(frb));
+                    e.store_state_u64(fpr_off(frt), RAX);
+                    return LowerResult::Continue;
+                }
+                40 => {
+                    // fneg
+                    e.load_state_u64(RAX, fpr_off(frb));
+                    e.mov_r64_imm64(RCX, 1u64 << 63);
+                    e.xor_r64_r64(RAX, RCX);
+                    e.store_state_u64(fpr_off(frt), RAX);
+                    return LowerResult::Continue;
+                }
+                264 => {
+                    // fabs
+                    e.load_state_u64(RAX, fpr_off(frb));
+                    e.mov_r64_imm64(RCX, !(1u64 << 63));
+                    e.and_r64_r64(RAX, RCX);
+                    e.store_state_u64(fpr_off(frt), RAX);
+                    return LowerResult::Continue;
+                }
+                _ => {}
+            }
+            match xo5 {
+                18 | 20 | 21 => {
+                    e.load_state_f64(0, fpr_off(fra));
+                    e.load_state_f64(1, fpr_off(frb));
+                    let op_byte = match xo5 {
+                        18 => 0x5E,
+                        20 => 0x5C,
+                        _ => 0x58,
+                    };
+                    e.sse_sd_op(op_byte, 0, 1);
+                    e.store_state_f64(fpr_off(frt), 0);
+                    LowerResult::Continue
+                }
+                25 => {
+                    e.load_state_f64(0, fpr_off(fra));
+                    e.load_state_f64(1, fpr_off(frc));
+                    e.sse_sd_op(0x59, 0, 1);
+                    e.store_state_f64(fpr_off(frt), 0);
+                    LowerResult::Continue
+                }
+                _ => LowerResult::Unsupported,
+            }
+        }
+        _ => LowerResult::Unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PpuBackend, PpuInterpreter};
+    use cellforge_memory::PAGE_SIZE;
+
+    fn run_diff(insns: &[u32], init_state: impl Fn(&mut PpuThreadState), max_steps: u64) {
+        let mem_interp = MemoryBus::new().unwrap();
+        let mem_jit = MemoryBus::new().unwrap();
+        let code_base = 0x0001_0000u32;
+        let data_base = 0x0002_0000u32;
+        for m in [&mem_interp, &mem_jit] {
+            m.map_region(code_base, PAGE_SIZE).unwrap();
+            m.map_region(data_base, PAGE_SIZE).unwrap();
+            for (i, &w) in insns.iter().enumerate() {
+                m.write_u32(code_base + (i as u32) * 4, w).unwrap();
+            }
+            m.write_u32(data_base, 0x1234_5678).unwrap();
+            m.write_u64(data_base + 8, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+            m.write_u32(data_base + 16, 3.5f32.to_bits()).unwrap();
+            m.write_u32(data_base + 20, (-1.25f32).to_bits()).unwrap();
+        }
+
+        let mut st_i = PpuThreadState::new(1);
+        let mut st_j = PpuThreadState::new(1);
+        st_i.pc = u64::from(code_base);
+        st_j.pc = u64::from(code_base);
+        init_state(&mut st_i);
+        init_state(&mut st_j);
+
+        let mut interp = PpuInterpreter;
+        for _ in 0..max_steps {
+            let _ = interp.step(&mut st_i, &mem_interp).unwrap();
+        }
+
+        let mut jit = PpuJit::new();
+        let mut ran = 0u64;
+        mem_jit.with_batch_read_lock(|| {
+            while ran < max_steps {
+                let s = unsafe { jit.run_block(&mut st_j, &mem_jit, max_steps - ran) };
+                if s > 0 {
+                    ran += s;
+                } else {
+                    let _ = interp.step(&mut st_j, &mem_jit).unwrap();
+                    ran += 1;
+                }
+            }
+        });
+
+        assert_eq!(st_j.pc, st_i.pc, "PC mismatch");
+        assert_eq!(st_j.lr, st_i.lr, "LR mismatch");
+        assert_eq!(st_j.ctr, st_i.ctr, "CTR mismatch");
+        assert_eq!(st_j.cr, st_i.cr, "CR mismatch (jit={:#010X} interp={:#010X})", st_j.cr, st_i.cr);
+        assert_eq!(st_j.timebase, st_i.timebase, "TB mismatch");
+        assert_eq!(st_j.gpr, st_i.gpr, "GPR mismatch");
+        for i in 0..32 {
+            assert_eq!(
+                st_j.fpr[i].to_bits(),
+                st_i.fpr[i].to_bits(),
+                "FPR[{i}] mismatch: jit={} interp={}",
+                st_j.fpr[i],
+                st_i.fpr[i]
+            );
+        }
+        let mut b_i = [0u8; 64];
+        let mut b_j = [0u8; 64];
+        mem_interp.read_bytes(data_base, &mut b_i).unwrap();
+        mem_jit.read_bytes(data_base, &mut b_j).unwrap();
+        assert_eq!(b_j, b_i, "Data memory mismatch");
+    }
+
+    #[test]
+    fn test_jit_matches_interpreter_alu_mem_fp_and_branches() {
+        let insns = [
+            // lis r3, 2 ; ori r3, r3, 0 -> r3 = 0x20000
+            (15 << 26) | (3 << 21) | 2,
+            // lwz r4, 0(r3)
+            (32 << 26) | (4 << 21) | (3 << 16),
+            // ld r5, 8(r3)
+            (58 << 26) | (5 << 21) | (3 << 16) | 8,
+            // rlwinm. r6, r4, 4, 28, 3 (wrap mask MB > ME!)
+            (21 << 26) | (4 << 21) | (6 << 16) | (4 << 11) | (28 << 6) | (3 << 1) | 1,
+            // stw r6, 32(r3)
+            (36 << 26) | (6 << 21) | (3 << 16) | 32,
+            // std r5, 40(r3)
+            (62 << 26) | (5 << 21) | (3 << 16) | 40,
+            // lfs f1, 16(r3); lfs f2, 20(r3); fadds f3, f1, f2; stfs f3, 48(r3)
+            (48 << 26) | (1 << 21) | (3 << 16) | 16,
+            (48 << 26) | (2 << 21) | (3 << 16) | 20,
+            (59 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (21 << 1),
+            (52 << 26) | (3 << 21) | (3 << 16) | 48,
+            // li r7, 5; mtctr r7
+            (14 << 26) | (7 << 21) | 5,
+            (31 << 26) | (7 << 21) | (9 << 16) | (467 << 1),
+            // loop: addi r8, r8, 3; cmpwi cr2, r8, 12; bdnz loop (-8)
+            (14 << 26) | (8 << 21) | (8 << 16) | 3,
+            (11 << 26) | (2 << 23) | (8 << 16) | 12,
+            (16 << 26) | (16 << 21) | (((-8i32 as u32) >> 2) & 0x3FFF) << 2,
+            // nop
+            0x6000_0000,
+        ];
+        run_diff(
+            &insns,
+            |s| {
+                s.xer = 1u64 << 31; // test XER.SO propagation into CR!
+                s.gpr[8] = 0;
+            },
+            28,
+        );
+    }
+
+    #[test]
+    fn test_jit_matches_interpreter_shifts_ext_logic_and_indirect_branches() {
+        let insns = [
+            // slw r4, r3, r5 (shift 4); srw r6, r3, r7 (shift 32 -> must be 0!)
+            (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (24 << 1),
+            (31 << 26) | (3 << 21) | (6 << 16) | (7 << 11) | (536 << 1) | 1,
+            // extsb r8, r3; extsh r9, r3; extsw r10, r3
+            (31 << 26) | (3 << 21) | (8 << 16) | (954 << 1),
+            (31 << 26) | (3 << 21) | (9 << 16) | (922 << 1),
+            (31 << 26) | (3 << 21) | (10 << 16) | (986 << 1),
+            // andc r11, r3, r5; nor r12, r3, r5; neg r13, r5; mullw r14, r5, r13
+            (31 << 26) | (3 << 21) | (11 << 16) | (5 << 11) | (60 << 1),
+            (31 << 26) | (3 << 21) | (12 << 16) | (5 << 11) | (124 << 1),
+            (31 << 26) | (13 << 21) | (5 << 16) | (104 << 1),
+            (31 << 26) | (14 << 21) | (5 << 16) | (13 << 11) | (235 << 1) | 1,
+            // bl +8 (skip next insn, set LR)
+            (18 << 26) | (8) | 1,
+            // skipped: li r15, 999
+            (14 << 26) | (15 << 21) | 999,
+            // target: li r16, 42; blr (returns to skipped insn!)
+            (14 << 26) | (16 << 21) | 42,
+            (19 << 26) | (20 << 21) | (16 << 1),
+        ];
+        run_diff(
+            &insns,
+            |s| {
+                s.gpr[3] = 0xFFFF_FF85;
+                s.gpr[5] = 4;
+                s.gpr[7] = 32;
+            },
+            13,
+        );
+    }
+
+    #[test]
+    fn test_jit_bails_cleanly_when_reservation_active() {
+        let mem = MemoryBus::new().unwrap();
+        let code_base = 0x0001_0000u32;
+        let data_base = 0x0002_0000u32;
+        mem.map_region(code_base, PAGE_SIZE).unwrap();
+        mem.map_region(data_base, PAGE_SIZE).unwrap();
+        // addi r3, r0, 0x20000 (lis r3, 2); stw r4, 0(r3)
+        mem.write_u32(code_base, (15 << 26) | (3 << 21) | 2).unwrap();
+        mem.write_u32(code_base + 4, (36 << 26) | (4 << 21) | (3 << 16)).unwrap();
+
+        let _ = mem.reserve_line(99, data_base).unwrap();
+        let mut st = PpuThreadState::new(1);
+        st.pc = u64::from(code_base);
+        st.gpr[4] = 0xAABB_CCDD;
+
+        let mut jit = PpuJit::new();
+        let steps = mem.with_batch_read_lock(|| unsafe { jit.run_block(&mut st, &mem, 10) });
+        // Should execute lis (1 step) and bail right before stw so interpreter invalidates reservation!
+        assert_eq!(steps, 1);
+        assert_eq!(st.pc, u64::from(code_base + 4));
+        assert_eq!(st.gpr[3], 0x20000);
+        assert_eq!(mem.read_u32(data_base).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_jit_matches_interpreter_rld_carry_srawi_mulhw_and_indexed_mem() {
+        let enc_md = |rs: u32, ra: u32, sh: u32, m: u32, xo: u32, rc: u32| -> u32 {
+            let mb_me_raw = ((m & 0x1F) << 1) | ((m >> 5) & 1);
+            (30 << 26)
+                | (rs << 21)
+                | (ra << 16)
+                | ((sh & 0x1F) << 11)
+                | (mb_me_raw << 5)
+                | (xo << 2)
+                | (((sh >> 5) & 1) << 1)
+                | rc
+        };
+        let prog = [
+            // rldicl r4, r3, 0, 32 (zero-extend 32-bit)
+            enc_md(3, 4, 0, 32, 0, 0),
+            // rldicr r5, r3, 4, 59 (shift left 4)
+            enc_md(3, 5, 4, 59, 1, 1),
+            // rldimi r6, r3, 8, 48
+            enc_md(3, 6, 8, 48, 3, 0),
+            // rlwimi r7, r3, 4, 16, 27
+            (20 << 26) | (3 << 21) | (7 << 16) | (4 << 11) | (16 << 6) | (27 << 1) | 1,
+            // addic. r8, r9, 5 (triggers carry from 0xFFFF_FFFF_FFFF_FFFD + 5)
+            (13 << 26) | (8 << 21) | (9 << 16) | 5,
+            // addze r10, r11 (adds carry=1)
+            (31 << 26) | (10 << 21) | (11 << 16) | (202 << 1),
+            // subfc r12, r13, r14 (b - a, sets CA = !borrow)
+            (31 << 26) | (12 << 21) | (13 << 16) | (14 << 11) | (8 << 1) | 1,
+            // subfic r15, r14, 10
+            (8 << 26) | (15 << 21) | (14 << 16) | 10,
+            // addc r16, r9, r14
+            (31 << 26) | (16 << 21) | (9 << 16) | (14 << 11) | (10 << 1),
+            // mulhw r17, r18, r19 (signed high 32)
+            (31 << 26) | (17 << 21) | (18 << 16) | (19 << 11) | (75 << 1) | 1,
+            // mulhwu r20, r18, r19 (unsigned high 32)
+            (31 << 26) | (20 << 21) | (18 << 16) | (19 << 11) | (11 << 1),
+            // srawi r21, r18, 3 (negative with non-zero shifted-out bits -> CA=1)
+            (31 << 26) | (18 << 21) | (21 << 16) | (3 << 11) | (824 << 1) | 1,
+            // dcbt r0, r22 (NOP)
+            (31 << 26) | (22 << 11) | (278 << 1),
+            // stwx r3, r22, r23; lwzx r24, r22, r23
+            (31 << 26) | (3 << 21) | (22 << 16) | (23 << 11) | (151 << 1),
+            (31 << 26) | (24 << 21) | (22 << 16) | (23 << 11) | (23 << 1),
+            // stbx r3, r22, r25; lbzx r26, r22, r25
+            (31 << 26) | (3 << 21) | (22 << 16) | (25 << 11) | (215 << 1),
+            (31 << 26) | (26 << 21) | (22 << 16) | (25 << 11) | (87 << 1),
+            // stfsx f1, r22, r27; lfsx f2, r22, r27
+            (31 << 26) | (1 << 21) | (22 << 16) | (27 << 11) | (663 << 1),
+            (31 << 26) | (2 << 21) | (22 << 16) | (27 << 11) | (535 << 1),
+        ];
+        run_diff(
+            &prog,
+            |s| {
+                s.gpr[3] = 0xDEAD_BEEF_1234_5678;
+                s.gpr[6] = 0xFFFF_0000_FFFF_0000;
+                s.gpr[7] = 0xAAAA_BBBB_CCCC_DDDD;
+                s.gpr[9] = 0xFFFF_FFFF_FFFF_FFFD;
+                s.gpr[11] = 100;
+                s.gpr[13] = 50;
+                s.gpr[14] = 20;
+                s.gpr[18] = (-1234567i32 as i64) as u64;
+                s.gpr[19] = 0x4000_0003;
+                s.gpr[22] = 0x0002_0000;
+                s.gpr[23] = 16;
+                s.gpr[25] = 24;
+                s.gpr[27] = 32;
+                s.fpr[1] = 3.25;
+            },
+            prog.len() as u64,
+        );
+    }
+}

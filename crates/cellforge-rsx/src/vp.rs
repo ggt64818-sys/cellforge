@@ -186,17 +186,27 @@ pub fn execute_vp(
             base_const
         };
 
-        let src0 = ((d1 & 0xFF) << 9) | ((d2 >> 23) & 0x1FF);
-        let src1 = (d2 >> 6) & 0x1FFFF;
-        let src2 = ((d2 & 0x3F) << 11) | ((d3 >> 21) & 0x7FF);
-
-        let abs0 = ((d0 >> 21) & 1) != 0;
-        let abs1 = ((d0 >> 22) & 1) != 0;
-        let abs2 = ((d0 >> 23) & 1) != 0;
-
-        let s0 = fetch_src(src0, abs0, input_src, const_src, &regs, inputs, consts);
-        let s1 = fetch_src(src1, abs1, input_src, const_src, &regs, inputs, consts);
-        let s2 = fetch_src(src2, abs2, input_src, const_src, &regs, inputs, consts);
+        let s0 = if vec_op != 0 {
+            let src0 = ((d1 & 0xFF) << 9) | ((d2 >> 23) & 0x1FF);
+            let abs0 = ((d0 >> 21) & 1) != 0;
+            fetch_src(src0, abs0, input_src, const_src, &regs, inputs, consts)
+        } else {
+            [0.0; 4]
+        };
+        let s1 = if matches!(vec_op, 2 | 4..=12) {
+            let src1 = (d2 >> 6) & 0x1FFFF;
+            let abs1 = ((d0 >> 22) & 1) != 0;
+            fetch_src(src1, abs1, input_src, const_src, &regs, inputs, consts)
+        } else {
+            [0.0; 4]
+        };
+        let s2 = if sca_op != 0 || matches!(vec_op, 3 | 4) {
+            let src2 = ((d2 & 0x3F) << 11) | ((d3 >> 21) & 0x7FF);
+            let abs2 = ((d0 >> 23) & 1) != 0;
+            fetch_src(src2, abs2, input_src, const_src, &regs, inputs, consts)
+        } else {
+            [0.0; 4]
+        };
 
         let sat = ((d0 >> 29) & 1) != 0;
         let clamp_sat = |mut v: [f32; 4]| -> [f32; 4] {
