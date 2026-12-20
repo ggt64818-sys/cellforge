@@ -1030,21 +1030,21 @@ fn dispatch_hle(
     mem: &MemoryBus,
 ) -> SyscallOutcome {
     let sample_frame = (2500..=2505).contains(&kernel.rsx.stats.flip_count);
-    if let Some((module, nid)) = kernel.hle.lookup_unresolved(num) {
-        let module = module.to_owned();
-        if sample_frame {
-            *kernel
-                .frame_hle_counts
-                .entry(format!("UNRES:{module}::0x{nid:08X}"))
-                .or_insert(0) += 1;
-        }
-        if kernel.logged_unresolved.insert(num) {
-            eprintln!("[HLE-STUB] unresolved {module}::0x{nid:08X} -> returning CELL_OK");
-        }
-        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
-        return SyscallOutcome::Continue;
-    }
     let Some(func) = HleFunction::from_syscall_num(num) else {
+        if let Some((module, nid)) = kernel.hle.lookup_unresolved(num) {
+            let module = module.to_owned();
+            if sample_frame {
+                *kernel
+                    .frame_hle_counts
+                    .entry(format!("UNRES:{module}::0x{nid:08X}"))
+                    .or_insert(0) += 1;
+            }
+            if kernel.logged_unresolved.insert(num) {
+                eprintln!("[HLE-STUB] unresolved {module}::0x{nid:08X} -> returning CELL_OK");
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            return SyscallOutcome::Continue;
+        }
         return SyscallOutcome::Unhandled(num);
     };
     if sample_frame {
@@ -1309,10 +1309,16 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::SysTimeGetSystemTime => {
-            let us = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
+            static EPOCH_T0: std::sync::OnceLock<(std::time::Instant, u64)> =
+                std::sync::OnceLock::new();
+            let (t0, base_us) = *EPOCH_T0.get_or_init(|| {
+                let us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros() as u64;
+                (std::time::Instant::now(), us)
+            });
+            let us = base_us.wrapping_add(t0.elapsed().as_micros() as u64);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = us;
             SyscallOutcome::Continue
         }

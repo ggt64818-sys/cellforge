@@ -1524,7 +1524,7 @@ fn flush_indexed_runs(rsx: &mut RsxEngine, mem: &MemoryBus, runs: &[(u32, u32)])
     let is_u16 = rsx.index_array_type == 1;
     let vtx_base_idx = rsx.vertex_base_index;
 
-    // Parallelize large indexed meshes across CPU cores with rayon
+    // Parallelize large indexed meshes across CPU cores with zero-alloc output slice
     if total_indices >= 512 && vp_ref.is_some() {
         use rayon::prelude::*;
         let mut indices = Vec::with_capacity(total_indices);
@@ -1563,18 +1563,29 @@ fn flush_indexed_runs(rsx: &mut RsxEngine, mem: &MemoryBus, runs: &[(u32, u32)])
                 }
             }
             let ptrs = RawMemPtrs { mem_base, pages_ptr };
-            let rsx_ref: &RsxEngine = rsx;
-            let chunks: Vec<Vec<crate::raster::RsxVertex>> = indices
-                .par_chunks(128)
-                .map(|chunk| {
+            let start_len = rsx.immediate_verts.len();
+            let count_out = indices.len();
+            rsx.immediate_verts
+                .resize(start_len + count_out, crate::raster::RsxVertex::default());
+            // Split borrows so rayon writes directly into the pre-allocated output slice
+            let out_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    rsx.immediate_verts.as_mut_ptr().add(start_len),
+                    count_out,
+                )
+            };
+            let rsx_ref: &RsxEngine = &*rsx;
+            out_slice
+                .par_chunks_mut(64)
+                .zip(indices.par_chunks(64))
+                .for_each(|(dst_chunk, idx_chunk)| {
                     let p = ptrs;
-                    let mut out = Vec::with_capacity(chunk.len());
                     let mut c_keys = [u32::MAX; 32];
                     let mut c_vals = [crate::raster::RsxVertex::default(); 32];
-                    for &full_idx in chunk {
+                    for (dst, &full_idx) in dst_chunk.iter_mut().zip(idx_chunk.iter()) {
                         let slot = (full_idx as usize) & 31;
                         if full_idx != u32::MAX && c_keys[slot] == full_idx {
-                            out.push(c_vals[slot]);
+                            *dst = c_vals[slot];
                             continue;
                         }
                         if let Some(v) = unsafe {
@@ -1593,15 +1604,10 @@ fn flush_indexed_runs(rsx: &mut RsxEngine, mem: &MemoryBus, runs: &[(u32, u32)])
                                 c_keys[slot] = full_idx;
                                 c_vals[slot] = v;
                             }
-                            out.push(v);
+                            *dst = v;
                         }
                     }
-                    out
-                })
-                .collect();
-            for chunk in chunks {
-                rsx.immediate_verts.extend(chunk);
-            }
+                });
         });
         return;
     }
