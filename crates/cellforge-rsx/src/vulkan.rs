@@ -133,6 +133,7 @@ pub struct VulkanRenderer {
     egui_textures: HashMap<egui::TextureId, TextureResource>,
     egui_vb: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     egui_ib: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+    tex_staging_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
 }
 
 impl VulkanRenderer {
@@ -452,6 +453,7 @@ impl VulkanRenderer {
                 egui_textures: HashMap::new(),
                 egui_vb: None,
                 egui_ib: None,
+                tex_staging_buf: None,
             })
         }
     }
@@ -531,26 +533,77 @@ impl VulkanRenderer {
                     self.upload_rgba_to_image(wt.image, 0, 0, 1, 1, &[255, 255, 255, 255], false)?;
                     self.rsx_white_tex = Some(wt);
                 }
-                for (key, rgba) in &hw.new_textures {
-                    if self.rsx_hw_textures.contains_key(key) {
-                        continue;
-                    }
-                    // Guard descriptor pool capacity (evict all cached textures if near limit)
-                    if self.rsx_hw_textures.len() >= 3800 {
-                        let old: Vec<_> = self.rsx_hw_textures.drain().map(|(_, t)| t).collect();
-                        for t in old {
-                            self.destroy_texture(t);
+                if !hw.new_textures.is_empty() {
+                    let mut batch: Vec<(vk::Image, u32, u32, usize)> = Vec::new();
+                    let mut total_bytes: usize = 0;
+                    for (key, rgba) in &hw.new_textures {
+                        if self.rsx_hw_textures.contains_key(key) {
+                            continue;
                         }
+                        if self.rsx_hw_textures.len() >= 3800 {
+                            let old: Vec<_> = self.rsx_hw_textures.drain().map(|(_, t)| t).collect();
+                            for t in old {
+                                self.destroy_texture(t);
+                            }
+                        }
+                        let clamp =
+                            matches!(key.wrap_s, 3 | 4 | 5) && matches!(key.wrap_t, 3 | 4 | 5);
+                        let samp = if clamp {
+                            self.rsx_sampler_clamp
+                        } else {
+                            self.rsx_sampler_repeat
+                        };
+                        let tex = self.create_texture_with_sampler(key.width, key.height, samp)?;
+                        let off = (total_bytes + 15) & !15;
+                        total_bytes = off + rgba.len();
+                        batch.push((tex.image, key.width, key.height, off));
+                        self.rsx_hw_textures.insert(*key, tex);
                     }
-                    let clamp = matches!(key.wrap_s, 3 | 4 | 5) && matches!(key.wrap_t, 3 | 4 | 5);
-                    let samp = if clamp {
-                        self.rsx_sampler_clamp
-                    } else {
-                        self.rsx_sampler_repeat
-                    };
-                    let tex = self.create_texture_with_sampler(key.width, key.height, samp)?;
-                    self.upload_rgba_to_image(tex.image, 0, 0, key.width, key.height, rgba, false)?;
-                    self.rsx_hw_textures.insert(*key, tex);
+                    if !batch.is_empty() {
+                        // Reuse a single persistent staging buffer and ONE command buffer + submit for the entire batch
+                        let need_realloc = match self.tex_staging_buf {
+                            Some((_, _, _, cap)) => total_bytes > cap,
+                            None => true,
+                        };
+                        if need_realloc {
+                            if let Some((ob, om, _, _)) = self.tex_staging_buf.take() {
+                                self.device.unmap_memory(om);
+                                self.device.destroy_buffer(ob, None);
+                                self.device.free_memory(om, None);
+                            }
+                            let new_cap = total_bytes.next_power_of_two().max(4 * 1024 * 1024);
+                            let (buf, mem) = Self::create_host_buffer_uninit(
+                                &self.instance,
+                                self.physical_device,
+                                &self.device,
+                                new_cap as u64,
+                                vk::BufferUsageFlags::TRANSFER_SRC,
+                            )?;
+                            let mapped = self
+                                .device
+                                .map_memory(mem, 0, new_cap as u64, vk::MemoryMapFlags::empty())?
+                                .cast::<u8>();
+                            self.tex_staging_buf = Some((buf, mem, mapped, new_cap));
+                        }
+                        let (staging, _, dst_base, _) = self.tex_staging_buf.unwrap();
+                        let mut bi = 0usize;
+                        for (key, rgba) in &hw.new_textures {
+                            if bi < batch.len()
+                                && self
+                                    .rsx_hw_textures
+                                    .get(key)
+                                    .is_some_and(|t| t.image == batch[bi].0)
+                            {
+                                ptr::copy_nonoverlapping(
+                                    rgba.as_ptr(),
+                                    dst_base.add(batch[bi].3),
+                                    rgba.len(),
+                                );
+                                bi += 1;
+                            }
+                        }
+                        self.upload_batch_rgba_images(staging, &batch)?;
+                    }
                 }
             } else if let Some(f) = frame {
                 if !f.rgba.is_empty() {
@@ -1446,6 +1499,105 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// Uploads a batch of newly created RGBA8 textures in a single command buffer and single submit.
+    unsafe fn upload_batch_rgba_images(
+        &self,
+        staging: vk::Buffer,
+        batch: &[(vk::Image, u32, u32, usize)],
+    ) -> Result<(), VulkanError> {
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd = self.device.allocate_command_buffers(&alloc)?[0];
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        self.device.begin_command_buffer(cmd, &begin)?;
+
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_dst: Vec<vk::ImageMemoryBarrier> = batch
+            .iter()
+            .map(|&(image, _, _, _)| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(image)
+                    .subresource_range(range)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            })
+            .collect();
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+
+        for &(image, w, h, offset) in batch {
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(offset as u64)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                });
+            self.device.cmd_copy_buffer_to_image(
+                cmd,
+                staging,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+
+        let to_read: Vec<vk::ImageMemoryBarrier> = batch
+            .iter()
+            .map(|&(image, _, _, _)| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(image)
+                    .subresource_range(range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            })
+            .collect();
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+
+        self.device.end_command_buffer(cmd)?;
+        let bufs = [cmd];
+        let submit = vk::SubmitInfo::default().command_buffers(&bufs);
+        self.device
+            .queue_submit(self.queue, &[submit], vk::Fence::null())?;
+        self.device.queue_wait_idle(self.queue)?;
+        self.device.free_command_buffers(self.command_pool, &[cmd]);
+        Ok(())
+    }
+
     unsafe fn create_host_buffer_uninit(
         instance: &ash::Instance,
         pdev: vk::PhysicalDevice,
@@ -2104,6 +2256,7 @@ impl Drop for VulkanRenderer {
                 self.gpu_vp_index_buf.take(),
                 self.egui_vb.take(),
                 self.egui_ib.take(),
+                self.tex_staging_buf.take(),
             ]
             .into_iter()
             .flatten()

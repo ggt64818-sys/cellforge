@@ -1280,6 +1280,42 @@ impl X64Emitter {
         self.code.extend_from_slice(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]);
     }
 
+    fn cvtsd2si_rax_xmm0(&mut self) {
+        self.code.extend_from_slice(&[0xF2, 0x48, 0x0F, 0x2D, 0xC0]);
+    }
+
+    /// `movups xmm, [rbx + disp]`
+    fn load_state_v128(&mut self, xmm: u8, disp: i32) {
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.modrm(2, xmm, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `movups [rbx + disp], xmm`
+    fn store_state_v128(&mut self, disp: i32, xmm: u8) {
+        self.emit(0x0F);
+        self.emit(0x11);
+        self.modrm(2, xmm, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// 4-lane SSE2 packed single / bitwise op: `0x58`=addps, `0x5C`=subps, `0x59`=mulps, `0x54`=andps, `0x56`=orps, `0x57`=xorps
+    fn sse_ps_op(&mut self, op_byte: u8, dst: u8, src: u8) {
+        self.emit(0x0F);
+        self.emit(op_byte);
+        self.modrm(3, dst, src);
+    }
+
+    /// `pshufd dst, src, imm8`
+    fn pshufd(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x70);
+        self.modrm(3, dst, src);
+        self.emit(imm8);
+    }
+
     fn bswap_r32(&mut self, dst: u8) {
         self.rex(false, 0, 0, dst);
         self.emit(0x0F);
@@ -1708,6 +1744,89 @@ fn lower_insn(
     let next_pc = u64::from(pc.wrapping_add(4));
 
     match op {
+        // op 4: hot VMX/AltiVec 128-bit SIMD ops lowered directly to SSE2
+        4 => {
+            let vd = bits(insn, 6, 10) as usize;
+            let va = bits(insn, 11, 15) as usize;
+            let vb = bits(insn, 16, 20) as usize;
+            let vc = bits(insn, 21, 25) as usize;
+            let xo6 = bits(insn, 26, 31);
+            let xo11 = bits(insn, 21, 31);
+            let vr_off = |v: usize| OFF_VR + (v as i32) * 16;
+            match xo6 {
+                // vmaddfp (46): vd = va * vc + vb
+                46 => {
+                    e.load_state_v128(0, vr_off(va));
+                    e.load_state_v128(1, vr_off(vc));
+                    e.sse_ps_op(0x59, 0, 1); // mulps
+                    e.load_state_v128(1, vr_off(vb));
+                    e.sse_ps_op(0x58, 0, 1); // addps
+                    e.store_state_v128(vr_off(vd), 0);
+                    return LowerResult::Continue;
+                }
+                // vnmsubfp (47): vd = -(va * vc - vb) = vb - va * vc
+                47 => {
+                    e.load_state_v128(0, vr_off(vb));
+                    e.load_state_v128(1, vr_off(va));
+                    e.load_state_v128(2, vr_off(vc));
+                    e.sse_ps_op(0x59, 1, 2); // mulps xmm1, xmm2
+                    e.sse_ps_op(0x5C, 0, 1); // subps xmm0, xmm1
+                    e.store_state_v128(vr_off(vd), 0);
+                    return LowerResult::Continue;
+                }
+                _ => {}
+            }
+            match xo11 {
+                // vaddfp (10)
+                10 => {
+                    e.load_state_v128(0, vr_off(va));
+                    e.load_state_v128(1, vr_off(vb));
+                    e.sse_ps_op(0x58, 0, 1);
+                    e.store_state_v128(vr_off(vd), 0);
+                    LowerResult::Continue
+                }
+                // vsubfp (74)
+                74 => {
+                    e.load_state_v128(0, vr_off(va));
+                    e.load_state_v128(1, vr_off(vb));
+                    e.sse_ps_op(0x5C, 0, 1);
+                    e.store_state_v128(vr_off(vd), 0);
+                    LowerResult::Continue
+                }
+                // vspltw (652)
+                652 => {
+                    let lane = (va & 3) as u8;
+                    let imm = lane | (lane << 2) | (lane << 4) | (lane << 6);
+                    e.load_state_v128(0, vr_off(vb));
+                    e.pshufd(0, 0, imm);
+                    e.store_state_v128(vr_off(vd), 0);
+                    LowerResult::Continue
+                }
+                // vspltisw (908)
+                908 => {
+                    let simm5 = ((va as i32) << 27) >> 27;
+                    e.mov_r32_imm32(RAX, simm5 as u32);
+                    e.movd_xmm0_eax();
+                    e.pshufd(0, 0, 0);
+                    e.store_state_v128(vr_off(vd), 0);
+                    LowerResult::Continue
+                }
+                // vand (1028), vor (1156), vxor (1220)
+                1028 | 1156 | 1220 => {
+                    let op_byte = match xo11 {
+                        1028 => 0x54,
+                        1156 => 0x56,
+                        _ => 0x57,
+                    };
+                    e.load_state_v128(0, vr_off(va));
+                    e.load_state_v128(1, vr_off(vb));
+                    e.sse_ps_op(op_byte, 0, 1);
+                    e.store_state_v128(vr_off(vd), 0);
+                    LowerResult::Continue
+                }
+                _ => LowerResult::Unsupported,
+            }
+        }
         // mulli
         7 => {
             let rt = bits(insn, 6, 10) as usize;
@@ -2948,10 +3067,14 @@ fn lower_insn(
                     e.store_state_u64(fpr_off(frt), RAX);
                     return LowerResult::Continue;
                 }
-                815 => {
-                    // fctidz: trunc f64 -> i64; bail on i64::MIN (NaN/overflow/MIN) for exact PPC saturation
+                814 | 815 => {
+                    // fctid (814, round ties even) / fctidz (815, trunc): f64 -> i64; bail on i64::MIN for exact PPC saturation
                     e.load_state_f64(0, fpr_off(frb));
-                    e.cvttsd2si_rax_xmm0();
+                    if xo10 == 814 {
+                        e.cvtsd2si_rax_xmm0();
+                    } else {
+                        e.cvttsd2si_rax_xmm0();
+                    }
                     e.mov_r64_imm64(RCX, i64::MIN as u64);
                     e.cmp_r64_r64(RAX, RCX);
                     bails.push((e.jcc_rel32(CC_E), step_idx));
@@ -3113,6 +3236,7 @@ mod tests {
         assert_eq!(st_j.cr, st_i.cr, "CR mismatch (jit={:#010X} interp={:#010X})", st_j.cr, st_i.cr);
         assert_eq!(st_j.timebase, st_i.timebase, "TB mismatch");
         assert_eq!(st_j.gpr, st_i.gpr, "GPR mismatch");
+        assert_eq!(st_j.vr, st_i.vr, "VR mismatch");
         for i in 0..32 {
             assert_eq!(
                 st_j.fpr[i].to_bits(),
@@ -3375,6 +3499,26 @@ mod tests {
             (63 << 26) | (11 << 21) | (2 << 11) | (815 << 1),
             // fctiwz f12, f3 (NaN -> bails to interpreter -> i32::MIN)
             (63 << 26) | (12 << 21) | (3 << 11) | (15 << 1),
+            // fctid f13, f4 (round_ties_even: 2.5 -> 2)
+            (63 << 26) | (13 << 21) | (4 << 11) | (814 << 1),
+            // vspltisw v4, -3 (simm5 = 29)
+            (4 << 26) | (4 << 21) | (29 << 16) | 908,
+            // vspltw v5, v2, 2
+            (4 << 26) | (5 << 21) | (2 << 16) | (2 << 11) | 652,
+            // vor v6, v2, v4
+            (4 << 26) | (6 << 21) | (2 << 16) | (4 << 11) | 1156,
+            // vxor v7, v2, v5
+            (4 << 26) | (7 << 21) | (2 << 16) | (5 << 11) | 1220,
+            // vand v8, v2, v4
+            (4 << 26) | (8 << 21) | (2 << 16) | (4 << 11) | 1028,
+            // vaddfp v9, v10, v11
+            (4 << 26) | (9 << 21) | (10 << 16) | (11 << 11) | 10,
+            // vsubfp v12, v10, v11
+            (4 << 26) | (12 << 21) | (10 << 16) | (11 << 11) | 74,
+            // vmaddfp v13, v10, v11, v14 (v10*v14 + v11)
+            (4 << 26) | (13 << 21) | (10 << 16) | (11 << 11) | (14 << 6) | 46,
+            // vnmsubfp v15, v10, v11, v14 (v11 - v10*v14)
+            (4 << 26) | (15 << 21) | (10 << 16) | (11 << 11) | (14 << 6) | 47,
         ];
         run_diff(
             &prog,
@@ -3389,9 +3533,13 @@ mod tests {
                 s.gpr[20] = u64::MAX;
                 s.gpr[21] = 0x0002_0107; // unaligned -> masked to 0x0002_0100
                 s.vr[2] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+                s.vr[10] = [1.5f32.to_bits(), (-2.0f32).to_bits(), 3.25f32.to_bits(), 0.5f32.to_bits()];
+                s.vr[11] = [0.5f32.to_bits(), 4.0f32.to_bits(), (-1.25f32).to_bits(), 2.0f32.to_bits()];
+                s.vr[14] = [2.0f32.to_bits(), 3.0f32.to_bits(), 4.0f32.to_bits(), (-1.0f32).to_bits()];
                 s.fpr[1] = -42.9;
                 s.fpr[2] = 123_456_789_012.7;
                 s.fpr[3] = f64::NAN;
+                s.fpr[4] = 2.5;
             },
             prog.len() as u64,
         );
