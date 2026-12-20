@@ -126,6 +126,10 @@ impl AudioEngine {
         Ok(p.read_index)
     }
 
+    pub fn has_host_output(&self) -> bool {
+        self._stream.is_some()
+    }
+
     pub fn queued_stereo_frames(&self) -> usize {
         self.output_queue.lock().map(|q| q.len() / 2).unwrap_or(0)
     }

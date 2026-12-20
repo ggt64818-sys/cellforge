@@ -297,17 +297,22 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
                     )
             });
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
-            if has_other_active {
-                let wait = if is_audio_eq {
-                    // Audio notify thread sleeps until `mix_audio_block()` wakes it (or ~1.5M steps safety fallback)
-                    1_500_000
-                } else if args[2] == 0 {
+            if is_audio_eq {
+                if kernel.audio_notify_pending > 0 {
+                    kernel.audio_notify_pending -= 1;
+                } else if has_other_active {
+                    kernel.threads.block_current(WaitReason::LwCond(0xFFFF_FFFA));
+                } else {
+                    kernel.threads.yield_current();
+                }
+            } else if has_other_active {
+                let wait = if args[2] == 0 {
                     500_000
                 } else {
                     args[2].clamp(10_000, 1_000_000)
                 };
                 kernel.threads.block_current(WaitReason::LwCondTimed {
-                    addr: if is_audio_eq { 0xFFFF_FFFA } else { 0xFFFF_FFFE },
+                    addr: 0xFFFF_FFFE,
                     wake_step: kernel.current_step.saturating_add(wait),
                 });
             } else {
@@ -1258,6 +1263,7 @@ fn dispatch_hle(
         }
         HleFunction::CellAudioRemoveNotifyEventQueue => {
             kernel.audio_notify_eq_id = None;
+            kernel.audio_notify_pending = 0;
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
@@ -2133,7 +2139,7 @@ fn dispatch_hle(
                 task.signaled = true;
                 task.waiting_signal = false;
             }
-            poll_spurs_tasks(kernel, mem);
+            step_spurs_audio_block(kernel, mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
@@ -2500,6 +2506,19 @@ fn load_spurs_task(
 }
 
 pub(crate) fn poll_spurs_tasks(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    step_spurs_tasks_inner(kernel, mem, 4_000, false);
+}
+
+pub(crate) fn step_spurs_audio_block(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    step_spurs_tasks_inner(kernel, mem, 2_000_000, true);
+}
+
+fn step_spurs_tasks_inner(
+    kernel: &mut Lv2Kernel,
+    mem: &MemoryBus,
+    max_steps: usize,
+    stop_on_audio_pair: bool,
+) {
     let t0 = if kernel.bench_prof { Some(std::time::Instant::now()) } else { None };
     for task in kernel.spurs_tasks.values_mut() {
         if task.exited || (task.waiting_signal && !task.signaled) {
@@ -2509,11 +2528,17 @@ pub(crate) fn poll_spurs_tasks(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
             task.signaled = false;
             task.waiting_signal = false;
         }
-        for _ in 0..4_000 {
-            task.steps_total += 1;
-            match SpuInterpreter.step(&mut task.spu, mem) {
-                Ok(SpuStepOutcome::Continue) => {}
-                Ok(SpuStepOutcome::Stop(0x2000)) => {
+        task.spu.audio_dma_puts = 0;
+        let mut remaining = max_steps;
+        while remaining > 0 {
+            match SpuInterpreter.run_batch(&mut task.spu, mem, remaining, stop_on_audio_pair) {
+                Ok((ran, SpuStepOutcome::Continue)) => {
+                    task.steps_total += ran;
+                    break;
+                }
+                Ok((ran, SpuStepOutcome::Stop(0x2000))) => {
+                    task.steps_total += ran;
+                    remaining = remaining.saturating_sub(ran as usize);
                     let sc = task.spu.gpr[3][0];
                     let ret_pc = task.spu.gpr[0][0] & 0x3FFFC;
                     match sc {
@@ -2559,7 +2584,8 @@ pub(crate) fn poll_spurs_tasks(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
                         }
                     }
                 }
-                Ok(SpuStepOutcome::Stop(code)) => {
+                Ok((ran, SpuStepOutcome::Stop(code))) => {
+                    task.steps_total += ran;
                     if !task.logged_fault {
                         task.logged_fault = true;
                         eprintln!(
@@ -2570,7 +2596,8 @@ pub(crate) fn poll_spurs_tasks(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
                     task.exited = true;
                     break;
                 }
-                Ok(SpuStepOutcome::Unimplemented(insn)) => {
+                Ok((ran, SpuStepOutcome::Unimplemented(insn))) => {
+                    task.steps_total += ran;
                     if !task.logged_fault {
                         task.logged_fault = true;
                         eprintln!(

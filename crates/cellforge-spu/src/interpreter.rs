@@ -26,8 +26,38 @@ fn sext(val: u32, width: u32) -> i32 {
     ((val << shift) as i32) >> shift
 }
 
-impl SpuBackend for SpuInterpreter {
-    fn step(
+impl SpuInterpreter {
+    /// Tight in-crate SPU execution loop avoiding cross-crate dispatch overhead per instruction.
+    /// When `stop_on_audio_pair` is true, stops 512 instructions after two `cellAudio` DMA puts
+    /// (one full 512-sample Sony MultiStream mix pair + post-DMA bookkeeping).
+    pub fn run_batch(
+        &mut self,
+        state: &mut SpuThreadState,
+        mem: &MemoryBus,
+        max_steps: usize,
+        stop_on_audio_pair: bool,
+    ) -> Result<(u64, SpuStepOutcome), MemoryError> {
+        let mut ran = 0u64;
+        let mut post_put_steps = 0usize;
+        for _ in 0..max_steps {
+            ran += 1;
+            match self.step_inline(state, mem)? {
+                SpuStepOutcome::Continue => {
+                    if stop_on_audio_pair && state.audio_dma_puts >= 2 {
+                        post_put_steps += 1;
+                        if post_put_steps >= 512 {
+                            return Ok((ran, SpuStepOutcome::Continue));
+                        }
+                    }
+                }
+                other => return Ok((ran, other)),
+            }
+        }
+        Ok((ran, SpuStepOutcome::Continue))
+    }
+
+    #[inline(always)]
+    fn step_inline(
         &mut self,
         state: &mut SpuThreadState,
         mem: &MemoryBus,
@@ -60,15 +90,24 @@ impl SpuBackend for SpuInterpreter {
                         ((a[2] as i16 as i32).wrapping_mul(b[2] as i16 as i32)).wrapping_add(c[2] as i32) as u32,
                         ((a[3] as i16 as i32).wrapping_mul(b[3] as i16 as i32)).wrapping_add(c[3] as i32) as u32,
                     ],
-                    0xD => std::array::from_fn(|i| {
-                        (-(f32::from_bits(a[i]).mul_add(f32::from_bits(b[i]), -f32::from_bits(c[i])))).to_bits()
-                    }),
-                    0xE => std::array::from_fn(|i| {
-                        f32::from_bits(a[i]).mul_add(f32::from_bits(b[i]), f32::from_bits(c[i])).to_bits()
-                    }),
-                    0xF => std::array::from_fn(|i| {
-                        f32::from_bits(a[i]).mul_add(f32::from_bits(b[i]), -f32::from_bits(c[i])).to_bits()
-                    }),
+                    0xD => [
+                        (f32::from_bits(c[0]) - f32::from_bits(a[0]) * f32::from_bits(b[0])).to_bits(),
+                        (f32::from_bits(c[1]) - f32::from_bits(a[1]) * f32::from_bits(b[1])).to_bits(),
+                        (f32::from_bits(c[2]) - f32::from_bits(a[2]) * f32::from_bits(b[2])).to_bits(),
+                        (f32::from_bits(c[3]) - f32::from_bits(a[3]) * f32::from_bits(b[3])).to_bits(),
+                    ],
+                    0xE => [
+                        (f32::from_bits(a[0]) * f32::from_bits(b[0]) + f32::from_bits(c[0])).to_bits(),
+                        (f32::from_bits(a[1]) * f32::from_bits(b[1]) + f32::from_bits(c[1])).to_bits(),
+                        (f32::from_bits(a[2]) * f32::from_bits(b[2]) + f32::from_bits(c[2])).to_bits(),
+                        (f32::from_bits(a[3]) * f32::from_bits(b[3]) + f32::from_bits(c[3])).to_bits(),
+                    ],
+                    0xF => [
+                        (f32::from_bits(a[0]) * f32::from_bits(b[0]) - f32::from_bits(c[0])).to_bits(),
+                        (f32::from_bits(a[1]) * f32::from_bits(b[1]) - f32::from_bits(c[1])).to_bits(),
+                        (f32::from_bits(a[2]) * f32::from_bits(b[2]) - f32::from_bits(c[2])).to_bits(),
+                        (f32::from_bits(a[3]) * f32::from_bits(b[3]) - f32::from_bits(c[3])).to_bits(),
+                    ],
                     _ => unreachable!(),
                 };
                 state.pc = next_pc;
@@ -384,6 +423,17 @@ impl SpuBackend for SpuInterpreter {
 
         state.pc = next_pc;
         Ok(SpuStepOutcome::Continue)
+    }
+}
+
+impl SpuBackend for SpuInterpreter {
+    #[inline]
+    fn step(
+        &mut self,
+        state: &mut SpuThreadState,
+        mem: &MemoryBus,
+    ) -> Result<SpuStepOutcome, MemoryError> {
+        self.step_inline(state, mem)
     }
 }
 

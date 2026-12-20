@@ -86,6 +86,7 @@ pub struct Lv2Kernel {
     pub prof_spu_jobs: u64,
     pub prof_gcm_ns: u64,
     pub audio_notify_eq_id: Option<u32>,
+    pub audio_notify_pending: u32,
 }
 
 pub struct SpursTask {
@@ -150,6 +151,7 @@ impl Lv2Kernel {
             prof_spu_jobs: 0,
             prof_gcm_ns: 0,
             audio_notify_eq_id: None,
+            audio_notify_pending: 0,
         }
     }
 
@@ -218,24 +220,39 @@ impl Lv2Kernel {
         if !self.spurs_jobchains.is_empty() {
             syscalls::poll_spurs_jobchains(self, mem);
         }
-        if !self.spurs_tasks.is_empty() {
+        if !self.spurs_tasks.is_empty() && !self.audio.has_running_port() {
             syscalls::poll_spurs_tasks(self, mem);
         }
     }
 
+    /// Drives active SPURS audio tasks in 1:1 lockstep until one 256-sample block is DMA'd to `cellAudio`.
+    pub fn step_spurs_audio_block(&mut self, mem: &MemoryBus) {
+        if !self.spurs_tasks.is_empty() {
+            syscalls::step_spurs_audio_block(self, mem);
+        }
+    }
+
     /// Wakes any thread blocked on `sys_event_queue_receive` for the registered `cellAudio`
-    /// notify event queue (`addr == 0xFFFF_FFFA`), letting the game's audio thread render the next block.
+    /// notify event queue (`WaitReason::LwCond(0xFFFF_FFFA)`), or queues a pending event if
+    /// the audio thread is currently running so no notify tick is ever lost.
     pub fn wake_audio_notify_waiters(&mut self) {
         let mut to_wake: Vec<u64> = Vec::new();
         for (&tid, t) in &self.threads.threads {
-            if let ThreadStatus::Blocked(WaitReason::LwCondTimed { addr: 0xFFFF_FFFA, .. }) =
-                t.status
-            {
+            if matches!(
+                t.status,
+                ThreadStatus::Blocked(WaitReason::LwCond(0xFFFF_FFFA))
+            ) {
                 to_wake.push(tid);
             }
         }
-        for tid in to_wake {
-            self.threads.wake(tid);
+        if to_wake.is_empty() {
+            if self.audio_notify_eq_id.is_some() {
+                self.audio_notify_pending = (self.audio_notify_pending + 1).min(8);
+            }
+        } else {
+            for tid in to_wake {
+                self.threads.wake(tid);
+            }
         }
     }
 

@@ -287,28 +287,49 @@ impl EmulatorSession {
         out
     }
 
-    /// Pumps any due 256-sample (5.333 ms) 48 kHz audio blocks into the host WASAPI ringbuffer
+    /// Pumps one due 256-sample (5.333 ms) 48 kHz audio block into the host WASAPI ringbuffer
     /// and wakes the guest's `cellAudio` notify thread.
+    ///
+    /// Mixing at most one block per call guarantees that the guest PPU audio thread gets scheduled
+    /// between consecutive `cellAudio` ticks to service the notify event and signal SPURS MultiStream.
+    /// When live WASAPI output is active, maintains an 8-block (~42.7 ms) jitter buffer so 60 Hz
+    /// VSync presentation never starves the host audio callback.
     pub fn pump_audio(&mut self) {
         if !self.kernel.audio.has_running_port() {
             self.last_audio_mix = std::time::Instant::now();
             return;
         }
         const BLOCK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(5_333);
+        const MAX_LAG: std::time::Duration = std::time::Duration::from_micros(5_333 * 6);
         let now = std::time::Instant::now();
         let elapsed = now.saturating_duration_since(self.last_audio_mix);
-        if elapsed < BLOCK_INTERVAL {
+
+        let interval = if self.kernel.audio.has_host_output() {
+            let queued = self.kernel.audio.queued_stereo_frames();
+            let target_frames = cellforge_audio::AUDIO_BLOCK_SAMPLES * 8;
+            let high_water = cellforge_audio::AUDIO_BLOCK_SAMPLES * 12;
+            if queued >= high_water {
+                self.last_audio_mix = now;
+                return;
+            }
+            if queued < target_frames {
+                std::time::Duration::from_micros(2_000)
+            } else {
+                BLOCK_INTERVAL
+            }
+        } else {
+            BLOCK_INTERVAL
+        };
+
+        if elapsed < interval {
             return;
         }
-        let blocks = ((elapsed.as_micros() / 5_333) as usize).min(4);
-        if blocks == 4 {
+        if elapsed > MAX_LAG || interval != BLOCK_INTERVAL {
             self.last_audio_mix = now;
         } else {
-            self.last_audio_mix += std::time::Duration::from_micros((blocks as u64) * 5_333);
+            self.last_audio_mix += BLOCK_INTERVAL;
         }
-        for _ in 0..blocks {
-            let _ = self.mix_audio_block();
-        }
+        let _ = self.mix_audio_block();
     }
 
     pub fn current_ppu_state(&self) -> Option<&PpuThreadState> {

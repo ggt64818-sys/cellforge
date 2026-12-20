@@ -152,6 +152,9 @@ fn execute_dma(state: &mut SpuThreadState, mem: &MemoryBus, cmd: u32) -> Result<
             if ea == 0 {
                 return Ok(());
             }
+            if size >= 0x800 && (0xB000_0000..0xB040_0000).contains(&ea) {
+                state.audio_dma_puts = state.audio_dma_puts.saturating_add(1);
+            }
             mem.write_bytes(ea, &state.ls[lsa..lsa + size])?;
         }
         MFC_GETL_CMD | MFC_GETLB_CMD | MFC_GETLF_CMD => execute_dma_list(state, mem, false)?,
