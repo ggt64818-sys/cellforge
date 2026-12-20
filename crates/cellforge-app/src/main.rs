@@ -192,8 +192,9 @@ fn main() -> ExitCode {
                 }
                 print!("{}", session.tty_output());
                 let stats = session.rsx_stats();
+                let (a_blks, a_peak, a_on) = session.audio_stats();
                 eprintln!(
-                    "[CELLFORGE] Completed {flips}/{target_flips} flips in {} steps (RSX FIFO cmds: {}, draws: {}, verts: {}, halt: {:?})",
+                    "[CELLFORGE] Completed {flips}/{target_flips} flips in {} steps (RSX FIFO cmds: {}, draws: {}, verts: {}, audio: on={a_on} blks={a_blks} peak={a_peak:.4}, halt: {:?})",
                     session.steps, stats.fifo_commands, stats.draw_calls, stats.drawn_vertices, session.halted
                 );
                 eprint!("{}", session.diagnostic_summary());

@@ -66,6 +66,7 @@ pub struct EmulatorSession {
     slice_limit: u64,
     slice_used: u64,
     last_poll_step: u64,
+    last_audio_mix: std::time::Instant,
     pub steps: u64,
     pub halted: Option<HaltReason>,
 }
@@ -164,6 +165,7 @@ impl EmulatorSession {
             slice_limit: cfg.slice_instructions.max(1),
             slice_used: 0,
             last_poll_step: 0,
+            last_audio_mix: std::time::Instant::now(),
             steps: 0,
             halted: None,
         })
@@ -264,8 +266,49 @@ impl EmulatorSession {
         out
     }
 
+    pub fn start_host_audio(&mut self) {
+        if let Err(err) = self.kernel.audio.start_host_output() {
+            eprintln!("[CELLFORGE] Audio output unavailable: {err}");
+        }
+        self.last_audio_mix = std::time::Instant::now();
+    }
+
+    pub fn audio_stats(&self) -> (u64, f32, bool) {
+        (
+            self.kernel.audio.blocks_mixed,
+            self.kernel.audio.max_peak,
+            self.kernel.audio.has_running_port(),
+        )
+    }
+
     pub fn mix_audio_block(&mut self) -> [f32; cellforge_audio::AUDIO_BLOCK_SAMPLES * 2] {
-        self.kernel.audio.mix_block(&self.mem).unwrap_or([0.0; 512])
+        let out = self.kernel.audio.mix_block(&self.mem).unwrap_or([0.0; 512]);
+        self.kernel.wake_audio_notify_waiters();
+        out
+    }
+
+    /// Pumps any due 256-sample (5.333 ms) 48 kHz audio blocks into the host WASAPI ringbuffer
+    /// and wakes the guest's `cellAudio` notify thread.
+    pub fn pump_audio(&mut self) {
+        if !self.kernel.audio.has_running_port() {
+            self.last_audio_mix = std::time::Instant::now();
+            return;
+        }
+        const BLOCK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(5_333);
+        let now = std::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_audio_mix);
+        if elapsed < BLOCK_INTERVAL {
+            return;
+        }
+        let blocks = ((elapsed.as_micros() / 5_333) as usize).min(4);
+        if blocks == 4 {
+            self.last_audio_mix = now;
+        } else {
+            self.last_audio_mix += std::time::Duration::from_micros((blocks as u64) * 5_333);
+        }
+        for _ in 0..blocks {
+            let _ = self.mix_audio_block();
+        }
     }
 
     pub fn current_ppu_state(&self) -> Option<&PpuThreadState> {
@@ -538,14 +581,17 @@ impl EmulatorSession {
         let start_flips = self.kernel.rsx.stats.flip_count;
         let target_steps = self.steps.saturating_add(step_budget);
         while self.steps < target_steps {
+            self.pump_audio();
             let rem = target_steps - self.steps;
             if self.step_slice(rem).is_some() {
                 break;
             }
             if self.kernel.rsx.stats.flip_count > start_flips {
+                self.pump_audio();
                 return self.kernel.rsx.take_latest_frame();
             }
         }
+        self.pump_audio();
         self.kernel.rsx.take_latest_frame()
     }
 }

@@ -282,21 +282,32 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         }
         // sys_event_queue_receive (130): (equeue_id, *event, timeout)
         130 => {
+            let eq_id = args[0] as u32;
             if let Ok(ev_addr) = u32::try_from(args[1]) {
                 if ev_addr != 0 && mem.is_mapped(ev_addr, 32) {
                     let _ = mem.write_bytes(ev_addr, &[0u8; 32]);
                 }
             }
-            let has_other_ready = kernel
-                .threads
-                .threads
-                .iter()
-                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
+            let is_audio_eq = kernel.audio_notify_eq_id == Some(eq_id);
+            let has_other_active = kernel.threads.threads.iter().any(|(&other_tid, t)| {
+                other_tid != tid
+                    && matches!(
+                        t.status,
+                        ThreadStatus::Ready | ThreadStatus::Blocked(WaitReason::LwCondTimed { .. })
+                    )
+            });
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
-            if has_other_ready {
-                let wait = if args[2] == 0 { 500_000 } else { args[2].clamp(10_000, 1_000_000) };
+            if has_other_active {
+                let wait = if is_audio_eq {
+                    // Audio notify thread sleeps until `mix_audio_block()` wakes it (or ~1.5M steps safety fallback)
+                    1_500_000
+                } else if args[2] == 0 {
+                    500_000
+                } else {
+                    args[2].clamp(10_000, 1_000_000)
+                };
                 kernel.threads.block_current(WaitReason::LwCondTimed {
-                    addr: 0xFFFF_FFFE,
+                    addr: if is_audio_eq { 0xFFFF_FFFA } else { 0xFFFF_FFFE },
                     wake_step: kernel.current_step.saturating_add(wait),
                 });
             } else {
@@ -1218,6 +1229,133 @@ fn dispatch_hle(
         HleFunction::CellAudioGetPortConfig => {
             let ret = hle_audio_get_port_config(kernel, args[0] as u32, args[1], mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioCreateNotifyEventQueue => {
+            // cellAudioCreateNotifyEventQueue(sys_event_queue_t* id, u64* key)
+            const AUDIO_NOTIFY_EQ_ID: u32 = 0x0000_A001;
+            const AUDIO_NOTIFY_EQ_KEY: u64 = 0x8000_0000_0000_A001;
+            let mut ret = CELL_OK;
+            if let Ok(id_addr) = u32::try_from(args[0]) {
+                if id_addr != 0 && mem.write_u32(id_addr, AUDIO_NOTIFY_EQ_ID).is_err() {
+                    ret = CELL_EFAULT;
+                }
+            }
+            if ret == CELL_OK {
+                if let Ok(key_addr) = u32::try_from(args[1]) {
+                    if key_addr != 0 && mem.write_u64(key_addr, AUDIO_NOTIFY_EQ_KEY).is_err() {
+                        ret = CELL_EFAULT;
+                    }
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioSetNotifyEventQueue => {
+            kernel.audio_notify_eq_id = Some(0x0000_A001);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioRemoveNotifyEventQueue => {
+            kernel.audio_notify_eq_id = None;
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioSetPortLevel => {
+            // cellAudioSetPortLevel(u32 portNum, float level) — float passed in fpr[1]
+            let port = args[0] as u32;
+            let level = kernel.threads.threads[&tid].state.fpr[1] as f32;
+            let _ = kernel.audio.set_port_level(port, level);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioGetPortTimestamp => {
+            // cellAudioGetPortTimestamp(u32 portNum, u64 tag, u64* stamp)
+            if let Ok(out_addr) = u32::try_from(args[2]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 8) {
+                    let ts = kernel.audio.blocks_mixed.saturating_mul(5_333);
+                    let _ = mem.write_u64(out_addr, ts);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioGetPortBlockTag => {
+            // cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
+            if let Ok(out_addr) = u32::try_from(args[2]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 8) {
+                    let _ = mem.write_u64(out_addr, kernel.audio.blocks_mixed);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioOutGetSoundAvailability => {
+            // cellAudioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option)
+            // type 0 = LPCM -> return 2 channels available for stereo 48 kHz (0 = unsupported for AC3/DTS)
+            let audio_out = args[0] as u32;
+            let coding_type = args[1] as u32;
+            let ch = if audio_out == 0 && coding_type == 0 { 2u64 } else { 0u64 };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ch;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioOutGetState => {
+            // cellAudioOutGetState(u32 audioOut, u32 deviceIndex, CellAudioOutState* state)
+            // CellAudioOutState (24 bytes): state(u8=0 ENABLED), encoder(u8=0 LPCM), pad(6),
+            // downMixer(u32=0), soundMode { type(u8=0), channel(u8=2), fs(u8=0x04 48kHz), pad(1), layout(u32=1 2ch) }
+            if let Ok(addr) = u32::try_from(args[2]) {
+                if addr != 0 && mem.is_mapped(addr, 24) {
+                    let mut st = [0u8; 24];
+                    st[0] = 0; // CELL_AUDIO_OUT_OUTPUT_STATE_ENABLED
+                    st[1] = 0; // CELL_AUDIO_OUT_CODING_TYPE_LPCM
+                    // downMixer = 0 (bytes 8..12)
+                    // soundMode at offset 12: type=0, channel=2, fs=0x04 (48kHz), layout=1 (2ch)
+                    st[12] = 0;
+                    st[13] = 2;
+                    st[14] = 0x04;
+                    st[19] = 1;
+                    let _ = mem.write_bytes(addr, &st);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioOutGetConfiguration => {
+            // cellAudioOutGetConfiguration(u32 audioOut, CellAudioOutConfiguration* config, CellAudioOutOption* option)
+            // CellAudioOutConfiguration (8 bytes): channel(u8=2), encoder(u8=0), pad(2), downMixer(u32=0)
+            if let Ok(addr) = u32::try_from(args[1]) {
+                if addr != 0 && mem.is_mapped(addr, 8) {
+                    let mut cfg = [0u8; 8];
+                    cfg[0] = 2; // 2 channels
+                    cfg[1] = 0; // LPCM
+                    let _ = mem.write_bytes(addr, &cfg);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioOutConfigure => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellAudioOutGetDeviceInfo => {
+            // cellAudioOutGetDeviceInfo(u32 audioOut, u32 deviceIndex, CellAudioOutDeviceInfo* info)
+            // portType(u8=1 HDMI), availableModeCount(u8=1), state(u8=0 ENABLED), pad(1), latency(u32=0),
+            // availableModes[0] at offset 8: { type(0), channel(2), fs(0x04), pad(0), layout(1) }
+            if let Ok(addr) = u32::try_from(args[2]) {
+                if addr != 0 && mem.is_mapped(addr, 24) {
+                    let mut info = [0u8; 24];
+                    info[0] = 1; // HDMI
+                    info[1] = 1; // 1 available mode
+                    info[2] = 0; // ENABLED
+                    info[8] = 0; // LPCM
+                    info[9] = 2; // 2 channels
+                    info[10] = 0x04; // 48 kHz
+                    info[15] = 1; // 2ch layout
+                    let _ = mem.write_bytes(addr, &info);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
         HleFunction::CellSysutilGetSystemParamInt => {

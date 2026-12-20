@@ -82,6 +82,7 @@ pub struct Lv2Kernel {
     pub prof_spu_ns: u64,
     pub prof_spu_jobs: u64,
     pub prof_gcm_ns: u64,
+    pub audio_notify_eq_id: Option<u32>,
 }
 
 impl Default for Lv2Kernel {
@@ -130,6 +131,7 @@ impl Lv2Kernel {
             prof_spu_ns: 0,
             prof_spu_jobs: 0,
             prof_gcm_ns: 0,
+            audio_notify_eq_id: None,
         }
     }
 
@@ -197,6 +199,22 @@ impl Lv2Kernel {
         syscalls::drain_gcm_fifo(self, mem);
         if !self.spurs_jobchains.is_empty() {
             syscalls::poll_spurs_jobchains(self, mem);
+        }
+    }
+
+    /// Wakes any thread blocked on `sys_event_queue_receive` for the registered `cellAudio`
+    /// notify event queue (`addr == 0xFFFF_FFFA`), letting the game's audio thread render the next block.
+    pub fn wake_audio_notify_waiters(&mut self) {
+        let mut to_wake: Vec<u64> = Vec::new();
+        for (&tid, t) in &self.threads.threads {
+            if let ThreadStatus::Blocked(WaitReason::LwCondTimed { addr: 0xFFFF_FFFA, .. }) =
+                t.status
+            {
+                to_wake.push(tid);
+            }
+        }
+        for tid in to_wake {
+            self.threads.wake(tid);
         }
     }
 

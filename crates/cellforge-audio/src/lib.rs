@@ -73,6 +73,10 @@ pub struct AudioEngine {
     ports: [AudioPort; MAX_AUDIO_PORTS],
     output_queue: Arc<Mutex<VecDeque<f32>>>,
     _stream: Option<cpal::Stream>,
+    pub host_sample_rate: u32,
+    pub blocks_mixed: u64,
+    pub last_peak: f32,
+    pub max_peak: f32,
 }
 
 impl Default for AudioEngine {
@@ -86,9 +90,44 @@ impl AudioEngine {
         Self {
             initialized: false,
             ports: std::array::from_fn(|_| AudioPort::default()),
-            output_queue: Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_BLOCK_SAMPLES * 16))),
+            output_queue: Arc::new(Mutex::new(VecDeque::with_capacity(
+                AUDIO_BLOCK_SAMPLES * 2 * 32,
+            ))),
             _stream: None,
+            host_sample_rate: AUDIO_SAMPLE_RATE,
+            blocks_mixed: 0,
+            last_peak: 0.0,
+            max_peak: 0.0,
         }
+    }
+
+    pub fn has_running_port(&self) -> bool {
+        self.initialized && self.ports.iter().any(|p| p.open && p.running)
+    }
+
+    pub fn set_port_level(&mut self, port: u32, level: f32) -> Result<(), AudioError> {
+        let p = self
+            .ports
+            .get_mut(port as usize)
+            .filter(|p| p.open)
+            .ok_or(AudioError::InvalidPort(port))?;
+        if level.is_finite() {
+            p.level = level.clamp(0.0, 2.0);
+        }
+        Ok(())
+    }
+
+    pub fn port_read_index(&self, port: u32) -> Result<u64, AudioError> {
+        let p = self
+            .ports
+            .get(port as usize)
+            .filter(|p| p.open)
+            .ok_or(AudioError::InvalidPort(port))?;
+        Ok(p.read_index)
+    }
+
+    pub fn queued_stereo_frames(&self) -> usize {
+        self.output_queue.lock().map(|q| q.len() / 2).unwrap_or(0)
     }
 
     pub fn init(&mut self, mem: &MemoryBus) -> Result<(), AudioError> {
@@ -110,26 +149,82 @@ impl AudioEngine {
         self.output_queue.lock().unwrap().clear();
     }
 
-    /// Starts live Windows WASAPI stereo 48 kHz output via `cpal` (optional; skipped in headless tests).
+    /// Starts live Windows WASAPI output via `cpal` using the host's native output config
+    /// (with automatic linear resampling if the host device isn't 48 kHz).
     pub fn start_host_output(&mut self) -> Result<(), AudioError> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        if self._stream.is_some() {
+            return Ok(());
+        }
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or_else(|| AudioError::HostAudio("no default output device".into()))?;
-        let config = cpal::StreamConfig {
-            channels: 2,
-            sample_rate: cpal::SampleRate(AUDIO_SAMPLE_RATE),
-            buffer_size: cpal::BufferSize::Default,
-        };
+        let def_cfg = device
+            .default_output_config()
+            .map_err(|e| AudioError::HostAudio(e.to_string()))?;
+        let out_channels = usize::from(def_cfg.channels().max(1));
+        let out_rate = def_cfg.sample_rate().0.max(8_000);
+        self.host_sample_rate = out_rate;
+        let config: cpal::StreamConfig = def_cfg.into();
         let queue = Arc::clone(&self.output_queue);
+        let ratio = (AUDIO_SAMPLE_RATE as f64) / (out_rate as f64);
+        let mut frac: f64 = 0.0;
+        let mut cur_l: f32 = 0.0;
+        let mut cur_r: f32 = 0.0;
+        let mut next_l: f32 = 0.0;
+        let mut next_r: f32 = 0.0;
+        let mut primed = false;
+
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
                     let mut q = queue.lock().unwrap();
-                    for sample in data.iter_mut() {
-                        *sample = q.pop_front().unwrap_or(0.0);
+                    if out_rate == AUDIO_SAMPLE_RATE {
+                        for frame in data.chunks_exact_mut(out_channels) {
+                            let l = q.pop_front().unwrap_or(0.0);
+                            let r = q.pop_front().unwrap_or(0.0);
+                            if out_channels == 1 {
+                                frame[0] = (l + r) * 0.5;
+                            } else {
+                                frame[0] = l;
+                                frame[1] = r;
+                                for extra in &mut frame[2..] {
+                                    *extra = 0.0;
+                                }
+                            }
+                        }
+                    } else {
+                        for frame in data.chunks_exact_mut(out_channels) {
+                            if !primed && q.len() >= 4 {
+                                cur_l = q.pop_front().unwrap_or(0.0);
+                                cur_r = q.pop_front().unwrap_or(0.0);
+                                next_l = q.pop_front().unwrap_or(0.0);
+                                next_r = q.pop_front().unwrap_or(0.0);
+                                primed = true;
+                            }
+                            let t = frac as f32;
+                            let l = cur_l + (next_l - cur_l) * t;
+                            let r = cur_r + (next_r - cur_r) * t;
+                            if out_channels == 1 {
+                                frame[0] = (l + r) * 0.5;
+                            } else {
+                                frame[0] = l;
+                                frame[1] = r;
+                                for extra in &mut frame[2..] {
+                                    *extra = 0.0;
+                                }
+                            }
+                            frac += ratio;
+                            while frac >= 1.0 {
+                                frac -= 1.0;
+                                cur_l = next_l;
+                                cur_r = next_r;
+                                next_l = q.pop_front().unwrap_or(0.0);
+                                next_r = q.pop_front().unwrap_or(0.0);
+                            }
+                        }
                     }
                 },
                 |err| eprintln!("[cellAudio] host output error: {err}"),
@@ -140,6 +235,9 @@ impl AudioEngine {
             .play()
             .map_err(|e| AudioError::HostAudio(e.to_string()))?;
         self._stream = Some(stream);
+        eprintln!(
+            "[cellAudio] Host WASAPI output started ({out_rate} Hz, {out_channels} ch)"
+        );
         Ok(())
     }
 
@@ -246,7 +344,8 @@ impl AudioEngine {
             return Ok(mixed);
         }
 
-        let mut block_buf = vec![0u8; AUDIO_BLOCK_SAMPLES * 8 * 4];
+        let mut block_buf = [0u8; AUDIO_BLOCK_SAMPLES * 8 * 4];
+        const ZERO_BLOCK: [u8; AUDIO_BLOCK_SAMPLES * 8 * 4] = [0u8; AUDIO_BLOCK_SAMPLES * 8 * 4];
         for port in &mut self.ports {
             if !port.open || !port.running {
                 continue;
@@ -259,38 +358,78 @@ impl AudioEngine {
                 continue;
             }
             let level = port.level;
-            for i in 0..AUDIO_BLOCK_SAMPLES {
-                let base = i * ch * 4;
-                let left = f32::from_be_bytes([
-                    block_buf[base],
-                    block_buf[base + 1],
-                    block_buf[base + 2],
-                    block_buf[base + 3],
-                ]);
-                let right = f32::from_be_bytes([
-                    block_buf[base + 4],
-                    block_buf[base + 5],
-                    block_buf[base + 6],
-                    block_buf[base + 7],
-                ]);
-                mixed[i * 2] += left * level;
-                mixed[i * 2 + 1] += right * level;
+            if ch == 8 {
+                for i in 0..AUDIO_BLOCK_SAMPLES {
+                    let base = i * 32;
+                    let sample = |c: usize| -> f32 {
+                        let o = base + c * 4;
+                        f32::from_be_bytes([
+                            block_buf[o],
+                            block_buf[o + 1],
+                            block_buf[o + 2],
+                            block_buf[o + 3],
+                        ])
+                    };
+                    // 7.1 -> Stereo downmix: FL, FR, FC, LFE, RL, RR, SL, SR
+                    let fl = sample(0);
+                    let fr = sample(1);
+                    let fc = sample(2);
+                    let lfe = sample(3);
+                    let rl = sample(4);
+                    let rr = sample(5);
+                    let sl = sample(6);
+                    let sr = sample(7);
+                    mixed[i * 2] += (fl + 0.707 * fc + 0.5 * (lfe + rl + sl)) * level;
+                    mixed[i * 2 + 1] += (fr + 0.707 * fc + 0.5 * (lfe + rr + sr)) * level;
+                }
+            } else {
+                for i in 0..AUDIO_BLOCK_SAMPLES {
+                    let base = i * ch * 4;
+                    let left = f32::from_be_bytes([
+                        block_buf[base],
+                        block_buf[base + 1],
+                        block_buf[base + 2],
+                        block_buf[base + 3],
+                    ]);
+                    let right = f32::from_be_bytes([
+                        block_buf[base + 4],
+                        block_buf[base + 5],
+                        block_buf[base + 6],
+                        block_buf[base + 7],
+                    ]);
+                    mixed[i * 2] += left * level;
+                    mixed[i * 2 + 1] += right * level;
+                }
             }
+            // Clear consumed block in guest RAM (real PS3 cellAudio DMA consumes each block once)
+            let _ = mem.write_bytes(addr, &ZERO_BLOCK[..block_bytes]);
             port.read_index = (port.read_index + 1) % u64::from(port.blocks);
             let _ = mem.write_u64(port.read_index_addr, port.read_index);
         }
 
+        let mut peak = 0.0f32;
         for s in &mut mixed {
             *s = if s.is_finite() {
-                s.clamp(-1.0, 1.0)
+                let c = s.clamp(-1.0, 1.0);
+                let a = c.abs();
+                if a > peak {
+                    peak = a;
+                }
+                c
             } else {
                 0.0
             };
         }
+        self.blocks_mixed += 1;
+        self.last_peak = peak;
+        if peak > self.max_peak {
+            self.max_peak = peak;
+        }
 
         if self._stream.is_some() {
             let mut q = self.output_queue.lock().unwrap();
-            if q.len() < AUDIO_BLOCK_SAMPLES * 16 {
+            // Cap queue at ~170ms (32 blocks = 16384 stereo samples) to prevent latency buildup
+            if q.len() < AUDIO_BLOCK_SAMPLES * 2 * 32 {
                 q.extend(mixed.iter().copied());
             }
         }

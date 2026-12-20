@@ -110,7 +110,10 @@ struct AppWindow {
 }
 
 impl AppWindow {
-    fn new(session: Option<EmulatorSession>, active_title: String) -> Self {
+    fn new(mut session: Option<EmulatorSession>, active_title: String) -> Self {
+        if let Some(sess) = session.as_mut() {
+            sess.start_host_audio();
+        }
         let detected_games = scan_default_games();
         let default_path = detected_games
             .first()
@@ -148,6 +151,7 @@ impl AppWindow {
         }) {
             Ok(mut sess) => {
                 sess.enable_hw_vulkan(true);
+                sess.start_host_audio();
                 self.session = Some(sess);
                 self.active_title = title.to_owned();
                 self.latest_frame = None;
@@ -166,6 +170,7 @@ impl AppWindow {
         match EmulatorSession::new(&bytes, &cfg) {
             Ok(mut sess) => {
                 sess.enable_hw_vulkan(true);
+                sess.start_host_audio();
                 self.session = Some(sess);
                 self.active_title = "Built-in 2D PS3 Demo".to_owned();
                 self.latest_frame = None;
@@ -417,6 +422,7 @@ impl ApplicationHandler for AppWindow {
                         s.input().get_state(0),
                         s.current_ppu_state().cloned(),
                         s.halted.as_ref().map(|h| format!("HALTED: {h:?}")),
+                        s.audio_stats(),
                     )
                 });
 
@@ -483,7 +489,7 @@ impl ApplicationHandler for AppWindow {
                     if !show_dbg {
                         return;
                     }
-                    let Some((steps, rsx_stats, pad, ppu_snap, halted_str)) = &sess_snap else {
+                    let Some((steps, rsx_stats, pad, ppu_snap, halted_str, (audio_blks, audio_peak, audio_on))) = &sess_snap else {
                         return;
                     };
                     egui::Window::new("CellForge PS3 Debugger (F1)")
@@ -521,6 +527,12 @@ impl ApplicationHandler for AppWindow {
                                 } else {
                                     "Not detected".to_owned()
                                 }
+                            ));
+                            ui.label(format!(
+                                "Audio: {} | blocks={} | peak={:.2}",
+                                if *audio_on { "RUNNING (48 kHz)" } else { "IDLE" },
+                                audio_blks,
+                                audio_peak
                             ));
                             if let Some(h) = halted_str {
                                 ui.colored_label(egui::Color32::LIGHT_RED, h);
