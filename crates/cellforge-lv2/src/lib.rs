@@ -92,6 +92,8 @@ pub struct Lv2Kernel {
 
 pub struct SpursWorkerControl {
     pub pending_signals: u64,
+    pub busy: bool,
+    pub completed_pairs: u64,
     pub shutdown: bool,
 }
 

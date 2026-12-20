@@ -314,7 +314,7 @@ impl EmulatorSession {
                 return;
             }
             if queued < target_frames {
-                std::time::Duration::from_micros(2_000)
+                std::time::Duration::from_micros(4_200)
             } else {
                 BLOCK_INTERVAL
             }

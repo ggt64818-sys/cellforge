@@ -2144,8 +2144,23 @@ fn dispatch_hle(
             if let Some(task) = kernel.spurs_tasks.get_mut(&(taskset, task_id)) {
                 if let Some(worker) = &task.async_worker {
                     let mut ctrl = worker.ctrl.0.lock().unwrap();
-                    ctrl.pending_signals = (ctrl.pending_signals + 1).min(4);
-                    worker.ctrl.1.notify_one();
+                    // Ensure the previous 512-sample pair finished before kicking the next one
+                    // so PPU and SPU never race on MultiStream's shared command/status memory.
+                    // In steady state (5.5ms SPU < 10.67ms audio period), `busy` is already false.
+                    while (ctrl.busy || ctrl.pending_signals > 0) && !ctrl.shutdown {
+                        ctrl = worker.ctrl.1.wait(ctrl).unwrap();
+                    }
+                    let is_first_init = ctrl.completed_pairs == 0;
+                    ctrl.pending_signals = 1;
+                    ctrl.busy = true;
+                    worker.ctrl.1.notify_all();
+                    // On the very first signal (~2.3ms), wait once so MultiStream PPU observes
+                    // SPU initialization complete before enabling music/SFX voices.
+                    if is_first_init {
+                        while (ctrl.busy || ctrl.pending_signals > 0) && !ctrl.shutdown {
+                            ctrl = worker.ctrl.1.wait(ctrl).unwrap();
+                        }
+                    }
                     dispatched_async = true;
                 } else {
                     task.signaled = true;
@@ -2529,6 +2544,8 @@ fn spawn_spurs_async_worker(
     let ctrl = std::sync::Arc::new((
         std::sync::Mutex::new(crate::SpursWorkerControl {
             pending_signals: 0,
+            busy: false,
+            completed_pairs: 0,
             shutdown: false,
         }),
         std::sync::Condvar::new(),
@@ -2547,6 +2564,9 @@ fn spawn_spurs_async_worker(
                         c = worker_ctrl.1.wait(c).unwrap();
                     }
                     if c.shutdown || exited {
+                        c.busy = false;
+                        c.pending_signals = 0;
+                        worker_ctrl.1.notify_all();
                         break;
                     }
                     c.pending_signals -= 1;
@@ -2622,6 +2642,10 @@ fn spawn_spurs_async_worker(
                         }
                     }
                 }
+                let mut c = worker_ctrl.0.lock().unwrap();
+                c.busy = false;
+                c.completed_pairs += 1;
+                worker_ctrl.1.notify_all();
             }
         })
         .ok();
