@@ -20,6 +20,7 @@ use crate::PpuThreadState;
 const JIT_ARENA_SIZE: usize = 128 * 1024 * 1024; // 128 MiB RWX code cache
 const MAX_BLOCK_INSNS: usize = 64;
 
+const OFF_VR: i32 = offset_of!(PpuThreadState, vr) as i32;
 const OFF_GPR: i32 = offset_of!(PpuThreadState, gpr) as i32;
 const OFF_FPR: i32 = offset_of!(PpuThreadState, fpr) as i32;
 const OFF_CR: i32 = offset_of!(PpuThreadState, cr) as i32;
@@ -1206,6 +1207,77 @@ impl X64Emitter {
         self.emit(0x0F);
         self.emit(0xBE);
         self.modrm(3, dst, src);
+    }
+
+    fn bsr_r32_r32(&mut self, dst: u8, src: u8) {
+        self.rex(false, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0xBD);
+        self.modrm(3, dst, src);
+    }
+
+    fn bsr_r64_r64(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0xBD);
+        self.modrm(3, dst, src);
+    }
+
+    fn xor_r32_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0x83);
+        self.modrm(3, 6, dst);
+        self.emit(imm);
+    }
+
+    fn xor_r32_r32(&mut self, dst: u8, src: u8) {
+        self.rex(false, src, 0, dst);
+        self.emit(0x31);
+        self.modrm(3, src, dst);
+    }
+
+    fn test_r32_r32(&mut self, a: u8, b: u8) {
+        self.rex(false, b, 0, a);
+        self.emit(0x85);
+        self.modrm(3, b, a);
+    }
+
+    fn and_r64_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0x83);
+        self.modrm(3, 4, dst);
+        self.emit(imm);
+    }
+
+    fn add_r64_imm8(&mut self, dst: u8, imm: u8) {
+        self.rex(true, 0, 0, dst);
+        self.emit(0x83);
+        self.modrm(3, 0, dst);
+        self.emit(imm);
+    }
+
+    fn div_r32(&mut self, src: u8) {
+        self.rex(false, 0, 0, src);
+        self.emit(0xF7);
+        self.modrm(3, 6, src);
+    }
+
+    fn idiv_r32(&mut self, src: u8) {
+        self.rex(false, 0, 0, src);
+        self.emit(0xF7);
+        self.modrm(3, 7, src);
+    }
+
+    fn cdq(&mut self) {
+        self.emit(0x99);
+    }
+
+    fn cvttsd2si_eax_xmm0(&mut self) {
+        self.code.extend_from_slice(&[0xF2, 0x0F, 0x2C, 0xC0]);
+    }
+
+    fn cvttsd2si_rax_xmm0(&mut self) {
+        self.code.extend_from_slice(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]);
     }
 
     fn bswap_r32(&mut self, dst: u8) {
@@ -2425,6 +2497,134 @@ fn lower_insn(
                     }
                     LowerResult::Continue
                 }
+                // cntlzw (26) / cntlzd (58)
+                26 | 58 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    if xo == 26 {
+                        e.load_state_u32(RAX, gpr_off(rs));
+                        e.test_r32_r32(RAX, RAX);
+                        let jz = e.jcc_rel32(CC_E);
+                        e.bsr_r32_r32(RAX, RAX);
+                        e.xor_r32_imm8(RAX, 31);
+                        let jdone = e.jmp_rel32_placeholder();
+                        let z_lbl = e.code.len();
+                        e.patch_rel32(jz, z_lbl);
+                        e.mov_r32_imm32(RAX, 32);
+                        let d_lbl = e.code.len();
+                        e.patch_rel32(jdone, d_lbl);
+                    } else {
+                        e.load_state_u64(RAX, gpr_off(rs));
+                        e.test_r64_r64(RAX, RAX);
+                        let jz = e.jcc_rel32(CC_E);
+                        e.bsr_r64_r64(RAX, RAX);
+                        e.xor_r32_imm8(RAX, 63);
+                        let jdone = e.jmp_rel32_placeholder();
+                        let z_lbl = e.code.len();
+                        e.patch_rel32(jz, z_lbl);
+                        e.mov_r32_imm32(RAX, 64);
+                        let d_lbl = e.code.len();
+                        e.patch_rel32(jdone, d_lbl);
+                    }
+                    e.store_state_u64(gpr_off(ra), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // divwu (459) / divw (491)
+                459 | 491 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u32(RCX, gpr_off(rb));
+                    e.test_r32_r32(RCX, RCX);
+                    let jz = e.jcc_rel32(CC_E);
+                    e.load_state_u32(RAX, gpr_off(ra));
+                    let mut jovf = None;
+                    if xo == 491 {
+                        // Guard i32::MIN / -1 (raises #DE on x86 idiv; PPC returns 0)
+                        e.cmp_r32_imm32(RCX, u32::MAX);
+                        let jnotm1 = e.jcc_rel32(CC_NE);
+                        e.cmp_r32_imm32(RAX, 0x8000_0000);
+                        jovf = Some(e.jcc_rel32(CC_E));
+                        let cont = e.code.len();
+                        e.patch_rel32(jnotm1, cont);
+                    }
+                    // Preserve RDX (mem_base) in R11 across x86 div/idiv
+                    e.mov_r64_r64(R11, RDX);
+                    if xo == 459 {
+                        e.xor_r32_r32(RDX, RDX);
+                        e.div_r32(RCX);
+                    } else {
+                        e.cdq();
+                        e.idiv_r32(RCX);
+                        e.movsxd_r64_r32(RAX, RAX);
+                    }
+                    e.mov_r64_r64(RDX, R11);
+                    let jdone = e.jmp_rel32_placeholder();
+                    let z_lbl = e.code.len();
+                    e.patch_rel32(jz, z_lbl);
+                    if let Some(j) = jovf {
+                        e.patch_rel32(j, z_lbl);
+                    }
+                    e.xor_r32_r32(RAX, RAX);
+                    let d_lbl = e.code.len();
+                    e.patch_rel32(jdone, d_lbl);
+                    e.store_state_u64(gpr_off(rt), RAX);
+                    if rc {
+                        emit_update_cr0(e);
+                    }
+                    LowerResult::Continue
+                }
+                // lvx (103) — 16-byte aligned VMX vector load
+                103 => {
+                    let rt = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u64(RAX, gpr_off(rb));
+                    if ra != 0 {
+                        e.load_state_u64(RCX, gpr_off(ra));
+                        e.add_r64_r64(RAX, RCX);
+                    }
+                    e.and_r64_imm8(RAX, 0xF0);
+                    emit_ea_checks_rax(e, 16, false, step_idx, bails);
+                    e.mov_r64_r64(R11, RAX);
+                    let voff = OFF_VR + (rt as i32) * 16;
+                    for w in 0..4i32 {
+                        if w > 0 {
+                            e.add_r64_imm8(R11, 4);
+                            e.mov_r64_r64(RAX, R11);
+                        }
+                        e.load_mem_u32_rdx_rax();
+                        e.bswap_r32(RAX);
+                        e.store_state_u32(voff + w * 4, RAX);
+                    }
+                    LowerResult::Continue
+                }
+                // stvx (231) — 16-byte aligned VMX vector store
+                231 => {
+                    let rs = bits(insn, 6, 10) as usize;
+                    let ra = bits(insn, 11, 15) as usize;
+                    let rb = bits(insn, 16, 20) as usize;
+                    e.load_state_u64(RAX, gpr_off(rb));
+                    if ra != 0 {
+                        e.load_state_u64(RCX, gpr_off(ra));
+                        e.add_r64_r64(RAX, RCX);
+                    }
+                    e.and_r64_imm8(RAX, 0xF0);
+                    emit_ea_checks_rax(e, 16, true, step_idx, bails);
+                    let voff = OFF_VR + (rs as i32) * 16;
+                    for w in 0..4i32 {
+                        if w > 0 {
+                            e.add_r64_imm8(RAX, 4);
+                        }
+                        e.load_state_u32(RCX, voff + w * 4);
+                        e.bswap_r32(RCX);
+                        e.store_mem_u32_rdx_rax_rcx();
+                    }
+                    LowerResult::Continue
+                }
                 _ => LowerResult::Unsupported,
             }
         }
@@ -2737,6 +2937,25 @@ fn lower_insn(
                     e.cvtsd2ss_xmm0();
                     e.cvtss2sd_xmm0();
                     e.store_state_f64(fpr_off(frt), 0);
+                    return LowerResult::Continue;
+                }
+                15 => {
+                    // fctiwz: trunc f64 -> i32; bail on 0x8000_0000 (NaN/overflow/MIN) for exact PPC saturation
+                    e.load_state_f64(0, fpr_off(frb));
+                    e.cvttsd2si_eax_xmm0();
+                    e.cmp_r32_imm32(RAX, 0x8000_0000);
+                    bails.push((e.jcc_rel32(CC_E), step_idx));
+                    e.store_state_u64(fpr_off(frt), RAX);
+                    return LowerResult::Continue;
+                }
+                815 => {
+                    // fctidz: trunc f64 -> i64; bail on i64::MIN (NaN/overflow/MIN) for exact PPC saturation
+                    e.load_state_f64(0, fpr_off(frb));
+                    e.cvttsd2si_rax_xmm0();
+                    e.mov_r64_imm64(RCX, i64::MIN as u64);
+                    e.cmp_r64_r64(RAX, RCX);
+                    bails.push((e.jcc_rel32(CC_E), step_idx));
+                    e.store_state_u64(fpr_off(frt), RAX);
                     return LowerResult::Continue;
                 }
                 72 => {
@@ -3125,5 +3344,56 @@ mod tests {
         run_diff(&prog, |s| { s.ctr = 200; s.gpr[3] = 1; s.gpr[4] = 0; }, 600);
         // Partial budget: stop mid-loop after 100 instructions (33 iters + 1 insn)
         run_diff(&prog, |s| { s.ctr = 200; s.gpr[3] = 1; s.gpr[4] = 0; }, 100);
+    }
+
+    #[test]
+    fn test_jit_matches_interpreter_cntlz_div_lvx_stvx_and_fcti() {
+        let prog = [
+            // cntlzw r10, r3
+            (31 << 26) | (3 << 21) | (10 << 16) | (26 << 1) | 1,
+            // cntlzw r11, r4 (zero)
+            (31 << 26) | (4 << 21) | (11 << 16) | (26 << 1),
+            // cntlzd r12, r5
+            (31 << 26) | (5 << 21) | (12 << 16) | (58 << 1) | 1,
+            // cntlzd r13, r4 (zero)
+            (31 << 26) | (4 << 21) | (13 << 16) | (58 << 1),
+            // divwu r14, r3, r6
+            (31 << 26) | (14 << 21) | (3 << 16) | (6 << 11) | (459 << 1) | 1,
+            // divwu r15, r3, r4 (div by zero -> 0)
+            (31 << 26) | (15 << 21) | (3 << 16) | (4 << 11) | (459 << 1),
+            // divw r16, r7, r8 (negative / positive)
+            (31 << 26) | (16 << 21) | (7 << 16) | (8 << 11) | (491 << 1) | 1,
+            // divw r17, r9, r20 (i32::MIN / -1 -> 0)
+            (31 << 26) | (17 << 21) | (9 << 16) | (20 << 11) | (491 << 1),
+            // stvx v2, r0, r21 (unaligned EA masked to 16 bytes)
+            (31 << 26) | (2 << 21) | (0 << 16) | (21 << 11) | (231 << 1),
+            // lvx v3, r0, r21
+            (31 << 26) | (3 << 21) | (0 << 16) | (21 << 11) | (103 << 1),
+            // fctiwz f10, f1 (-42.9 -> -42)
+            (63 << 26) | (10 << 21) | (1 << 11) | (15 << 1),
+            // fctidz f11, f2 (123456789012.7 -> 123456789012)
+            (63 << 26) | (11 << 21) | (2 << 11) | (815 << 1),
+            // fctiwz f12, f3 (NaN -> bails to interpreter -> i32::MIN)
+            (63 << 26) | (12 << 21) | (3 << 11) | (15 << 1),
+        ];
+        run_diff(
+            &prog,
+            |s| {
+                s.gpr[3] = 0x0012_3456;
+                s.gpr[4] = 0;
+                s.gpr[5] = 0x0000_0000_0080_0000;
+                s.gpr[6] = 17;
+                s.gpr[7] = (-1000i64) as u64;
+                s.gpr[8] = 33;
+                s.gpr[9] = 0x8000_0000;
+                s.gpr[20] = u64::MAX;
+                s.gpr[21] = 0x0002_0107; // unaligned -> masked to 0x0002_0100
+                s.vr[2] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+                s.fpr[1] = -42.9;
+                s.fpr[2] = 123_456_789_012.7;
+                s.fpr[3] = f64::NAN;
+            },
+            prog.len() as u64,
+        );
     }
 }

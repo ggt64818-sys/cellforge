@@ -131,6 +131,8 @@ pub struct VulkanRenderer {
     egui_pipeline_layout: vk::PipelineLayout,
     egui_pipeline: vk::Pipeline,
     egui_textures: HashMap<egui::TextureId, TextureResource>,
+    egui_vb: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+    egui_ib: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
 }
 
 impl VulkanRenderer {
@@ -259,14 +261,14 @@ impl VulkanRenderer {
             let pool_sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1024),
+                    .descriptor_count(4096),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(8),
             ];
             let dp_info = vk::DescriptorPoolCreateInfo::default()
                 .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                .max_sets(1032)
+                .max_sets(4104)
                 .pool_sizes(&pool_sizes);
             let descriptor_pool = device.create_descriptor_pool(&dp_info, None)?;
 
@@ -448,6 +450,8 @@ impl VulkanRenderer {
                 egui_pipeline_layout,
                 egui_pipeline,
                 egui_textures: HashMap::new(),
+                egui_vb: None,
+                egui_ib: None,
             })
         }
     }
@@ -532,7 +536,7 @@ impl VulkanRenderer {
                         continue;
                     }
                     // Guard descriptor pool capacity (evict all cached textures if near limit)
-                    if self.rsx_hw_textures.len() >= 900 {
+                    if self.rsx_hw_textures.len() >= 3800 {
                         let old: Vec<_> = self.rsx_hw_textures.drain().map(|(_, t)| t).collect();
                         for t in old {
                             self.destroy_texture(t);
@@ -622,6 +626,7 @@ impl VulkanRenderer {
                 }
             }
 
+            // Reuse persistent host-visible egui vertex/index buffers (zero per-frame allocation or fence stall)
             let egui_buffers = if !draw_cmds.is_empty() {
                 let v_bytes = std::slice::from_raw_parts(
                     egui_verts.as_ptr().cast::<u8>(),
@@ -631,21 +636,23 @@ impl VulkanRenderer {
                     egui_indices.as_ptr().cast::<u8>(),
                     egui_indices.len() * std::mem::size_of::<u32>(),
                 );
-                let (vb, vbm) = Self::create_host_buffer(
+                Self::upload_mapped_buf(
                     &self.instance,
                     self.physical_device,
                     &self.device,
+                    &mut self.egui_vb,
                     v_bytes,
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                 )?;
-                let (ib, ibm) = Self::create_host_buffer(
+                Self::upload_mapped_buf(
                     &self.instance,
                     self.physical_device,
                     &self.device,
+                    &mut self.egui_ib,
                     i_bytes,
                     vk::BufferUsageFlags::INDEX_BUFFER,
                 )?;
-                Some((vb, vbm, ib, ibm))
+                Some((self.egui_vb.unwrap().0, self.egui_ib.unwrap().0))
             } else {
                 None
             };
@@ -1089,7 +1096,7 @@ impl VulkanRenderer {
             }
 
             // 2. Draw egui debugger overlay primitives
-            if let Some((vb, _, ib, _)) = egui_buffers {
+            if let Some((vb, ib)) = egui_buffers {
                 self.device.cmd_bind_pipeline(
                     self.command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -1159,15 +1166,6 @@ impl VulkanRenderer {
                 .swapchains(&swapchains)
                 .image_indices(&indices);
             let present_res = self.swapchain_loader.queue_present(self.queue, &present_info);
-
-            // Wait before freeing temporary egui vertex/index buffers
-            if let Some((vb, vbm, ib, ibm)) = egui_buffers {
-                self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?;
-                self.device.destroy_buffer(vb, None);
-                self.device.free_memory(vbm, None);
-                self.device.destroy_buffer(ib, None);
-                self.device.free_memory(ibm, None);
-            }
 
             if matches!(
                 present_res,
@@ -2104,6 +2102,8 @@ impl Drop for VulkanRenderer {
                 self.gpu_vp_data_buf.take(),
                 self.gpu_vp_uniforms_buf.take(),
                 self.gpu_vp_index_buf.take(),
+                self.egui_vb.take(),
+                self.egui_ib.take(),
             ]
             .into_iter()
             .flatten()
