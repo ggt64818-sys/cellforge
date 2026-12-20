@@ -78,11 +78,26 @@ pub struct Lv2Kernel {
     pub next_tls_addr: u32,
     pub(crate) spurs_jobchain_attrs: HashMap<u32, (u32, String)>,
     pub(crate) spurs_jobchains: HashMap<u32, (u32, String, bool)>,
+    pub(crate) spurs_taskset_attrs: HashMap<u32, u64>,
+    pub(crate) spurs_tasksets: HashMap<u32, (u64, u32)>,
+    pub(crate) spurs_tasks: HashMap<(u32, u32), SpursTask>,
     pub bench_prof: bool,
     pub prof_spu_ns: u64,
     pub prof_spu_jobs: u64,
     pub prof_gcm_ns: u64,
     pub audio_notify_eq_id: Option<u32>,
+}
+
+pub struct SpursTask {
+    pub taskset: u32,
+    pub task_id: u32,
+    pub elf_ea: u32,
+    pub spu: Box<SpuThreadState>,
+    pub signaled: bool,
+    pub waiting_signal: bool,
+    pub exited: bool,
+    pub steps_total: u64,
+    pub logged_fault: bool,
 }
 
 impl Default for Lv2Kernel {
@@ -127,6 +142,9 @@ impl Lv2Kernel {
             next_tls_addr: 0x2F00_0000,
             spurs_jobchain_attrs: HashMap::new(),
             spurs_jobchains: HashMap::new(),
+            spurs_taskset_attrs: HashMap::new(),
+            spurs_tasksets: HashMap::new(),
+            spurs_tasks: HashMap::new(),
             bench_prof: std::env::var_os("CELLFORGE_BENCH").is_some(),
             prof_spu_ns: 0,
             prof_spu_jobs: 0,
@@ -199,6 +217,9 @@ impl Lv2Kernel {
         syscalls::drain_gcm_fifo(self, mem);
         if !self.spurs_jobchains.is_empty() {
             syscalls::poll_spurs_jobchains(self, mem);
+        }
+        if !self.spurs_tasks.is_empty() {
+            syscalls::poll_spurs_tasks(self, mem);
         }
     }
 

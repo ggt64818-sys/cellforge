@@ -596,6 +596,36 @@ impl EmulatorSession {
     }
 }
 
+pub fn discover_dev_flash() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("CELLFORGE_DEV_FLASH") {
+        let p = PathBuf::from(env_dir);
+        if p.join("sys").join("external").exists() {
+            return Some(p);
+        }
+    }
+    let mut candidates = vec![PathBuf::from("dev_flash")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("dev_flash"));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let dl = PathBuf::from(&profile).join("Downloads");
+        if let Ok(rd) = std::fs::read_dir(&dl) {
+            for ent in rd.flatten() {
+                let p = ent.path().join("dev_flash");
+                if p.join("sys").join("external").exists() {
+                    candidates.push(p);
+                }
+            }
+        }
+        candidates.push(PathBuf::from(&profile).join("AppData").join("Roaming").join("rpcs3").join("dev_flash"));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.join("sys").join("external").exists())
+}
+
 pub fn run_elf_bytes(elf_bytes: &[u8], cfg: &RunConfig) -> Result<RunResult, LoaderError> {
     let mut session = EmulatorSession::new(elf_bytes, cfg)?;
     let halt_reason = loop {

@@ -940,6 +940,65 @@ fn exec_ext(insn: u32, pc: u32, next_pc: u32, state: &mut SpuThreadState) -> Opt
                 if f32::from_bits(a[i]) > f32::from_bits(b[i]) { u32::MAX } else { 0 }
             });
         }
+        // Double-precision FPD: dfcgt(0x2C3), dfcmgt(0x2CB), dfa(0x2CC), dfs(0x2CD), dfm(0x2CE),
+        // dfma(0x35C), dfms(0x35D), dfnms(0x35E), dfnma(0x35F), fesd(0x3B8), frds(0x3B9),
+        // dfceq(0x3C3), dfcmeq(0x3CB)
+        0x2C3 | 0x2CB | 0x3C3 | 0x3CB => {
+            let a0 = f64::from_bits((u64::from(a[0]) << 32) | u64::from(a[1]));
+            let a1 = f64::from_bits((u64::from(a[2]) << 32) | u64::from(a[3]));
+            let b0 = f64::from_bits((u64::from(b[0]) << 32) | u64::from(b[1]));
+            let b1 = f64::from_bits((u64::from(b[2]) << 32) | u64::from(b[3]));
+            let cmp = |x: f64, y: f64| -> u32 {
+                let ok = match op11 {
+                    0x2C3 => x > y,
+                    0x2CB => x.abs() > y.abs(),
+                    0x3C3 => x == y,
+                    0x3CB => x.abs() == y.abs(),
+                    _ => false,
+                };
+                if ok { u32::MAX } else { 0 }
+            };
+            let m0 = cmp(a0, b0);
+            let m1 = cmp(a1, b1);
+            state.gpr[rt] = [m0, m0, m1, m1];
+        }
+        0x2CC | 0x2CD | 0x2CE | 0x35C | 0x35D | 0x35E | 0x35F => {
+            let a0 = f64::from_bits((u64::from(a[0]) << 32) | u64::from(a[1]));
+            let a1 = f64::from_bits((u64::from(a[2]) << 32) | u64::from(a[3]));
+            let b0 = f64::from_bits((u64::from(b[0]) << 32) | u64::from(b[1]));
+            let b1 = f64::from_bits((u64::from(b[2]) << 32) | u64::from(b[3]));
+            let t = state.gpr[rt];
+            let t0 = f64::from_bits((u64::from(t[0]) << 32) | u64::from(t[1]));
+            let t1 = f64::from_bits((u64::from(t[2]) << 32) | u64::from(t[3]));
+            let eval = |x: f64, y: f64, z: f64| -> u64 {
+                let r = match op11 {
+                    0x2CC => x + y,
+                    0x2CD => x - y,
+                    0x2CE => x * y,
+                    0x35C => x * y + z,
+                    0x35D => x * y - z,
+                    0x35E => z - x * y,
+                    0x35F => -(x * y + z),
+                    _ => 0.0,
+                };
+                r.to_bits()
+            };
+            let r0 = eval(a0, b0, t0);
+            let r1 = eval(a1, b1, t1);
+            state.gpr[rt] = [(r0 >> 32) as u32, r0 as u32, (r1 >> 32) as u32, r1 as u32];
+        }
+        0x3B8 => {
+            // fesd: single (word 0, word 2) -> double (words 0..1, 2..3)
+            let d0 = f64::from(f32::from_bits(a[0])).to_bits();
+            let d1 = f64::from(f32::from_bits(a[2])).to_bits();
+            state.gpr[rt] = [(d0 >> 32) as u32, d0 as u32, (d1 >> 32) as u32, d1 as u32];
+        }
+        0x3B9 => {
+            // frds: double (words 0..1, 2..3) -> single (word 0, word 2; words 1, 3 = 0)
+            let s0 = (f64::from_bits((u64::from(a[0]) << 32) | u64::from(a[1])) as f32).to_bits();
+            let s1 = (f64::from_bits((u64::from(a[2]) << 32) | u64::from(a[3])) as f32).to_bits();
+            state.gpr[rt] = [s0, 0, s1, 0];
+        }
         0x2C8 => {
             state.gpr[rt] = std::array::from_fn(|i| {
                 let hi = if ((a[i] >> 16) as u16) > ((b[i] >> 16) as u16) { 0xFFFF_0000 } else { 0 };

@@ -70,6 +70,9 @@ fn main() -> ExitCode {
         let bdvd_root = ps3_game.parent().unwrap_or(&ps3_game).to_path_buf();
         auto_mounts.push(("/dev_bdvd".to_owned(), bdvd_root));
         auto_mounts.push(("/app_home".to_owned(), ps3_game.clone()));
+        if let Some(dev_flash) = cellforge_app::discover_dev_flash() {
+            auto_mounts.push(("/dev_flash".to_owned(), dev_flash));
+        }
 
         let candidate_elf = ps3_game.join("USRDIR").join("EBOOT.ELF");
         let candidate_bin = ps3_game.join("USRDIR").join("EBOOT.BIN");

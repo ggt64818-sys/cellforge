@@ -28,6 +28,8 @@ pub const MFC_SYNC_CMD: u32 = 0xCC;
 pub const MFC_GETLLAR_CMD: u32 = 0xD0;
 
 // SPU channel numbers
+pub const CH_SPU_WR_DEC: u32 = 7;
+pub const CH_SPU_RD_DEC: u32 = 8;
 pub const CH_SPU_RD_TAG_MASK: u32 = 12;
 pub const CH_SPU_RD_MACH_STAT: u32 = 13;
 pub const CH_MFC_LSA: u32 = 16;
@@ -51,6 +53,7 @@ pub fn write_channel(
     val: u32,
 ) -> Result<(), MemoryError> {
     match ch {
+        CH_SPU_WR_DEC => state.decrementer = val,
         CH_MFC_LSA => state.mfc_lsa = val & SPU_LS_MASK,
         CH_MFC_EAH => state.mfc_eah = val,
         CH_MFC_EAL => state.mfc_eal = val,
@@ -67,6 +70,10 @@ pub fn write_channel(
 
 pub fn read_channel(state: &mut SpuThreadState, ch: u32) -> u32 {
     match ch {
+        CH_SPU_RD_DEC => {
+            state.decrementer = state.decrementer.wrapping_sub(64);
+            state.decrementer
+        }
         CH_SPU_RD_TAG_MASK => state.mfc_tag_mask,
         CH_SPU_RD_MACH_STAT => 0,
         CH_MFC_RD_TAG_STAT => state.mfc_tag_mask,
@@ -127,10 +134,22 @@ fn execute_dma(state: &mut SpuThreadState, mem: &MemoryBus, cmd: u32) -> Result<
             if size == 0 || lsa.saturating_add(size) > SPU_LS_SIZE {
                 return Ok(());
             }
+            if ea == 0 {
+                state.ls[lsa..lsa + size].fill(0);
+                // If an optional PIC plugin slot is NULL, place `bi $lr` (`0x35000000`) at entry
+                // so calling an unattached DSP plugin acts as a clean no-op instead of `stop 0`.
+                if lsa == 0x1A900 && size >= 4 {
+                    state.ls[lsa..lsa + 4].copy_from_slice(&0x3500_0000u32.to_be_bytes());
+                }
+                return Ok(());
+            }
             mem.read_bytes(ea, &mut state.ls[lsa..lsa + size])?;
         }
         MFC_PUT_CMD | MFC_PUTB_CMD | MFC_PUTF_CMD => {
             if size == 0 || lsa.saturating_add(size) > SPU_LS_SIZE {
+                return Ok(());
+            }
+            if ea == 0 {
                 return Ok(());
             }
             mem.write_bytes(ea, &state.ls[lsa..lsa + size])?;

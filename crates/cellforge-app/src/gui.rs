@@ -24,6 +24,10 @@ pub fn load_game_or_elf(path: &Path) -> Result<(Vec<u8>, RunConfig), String> {
     let local_hdd0 = PathBuf::from("dev_hdd0");
     let _ = fs::create_dir_all(&local_hdd0);
     mounts.push(("/dev_hdd0".to_owned(), local_hdd0));
+    if let Some(dev_flash) = crate::discover_dev_flash() {
+        eprintln!("[CELLFORGE] Mounted /dev_flash -> {}", dev_flash.display());
+        mounts.push(("/dev_flash".to_owned(), dev_flash));
+    }
 
     let elf_path = if path.is_dir() {
         let ps3_game = if path.join("USRDIR").exists() {

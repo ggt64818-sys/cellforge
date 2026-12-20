@@ -96,6 +96,13 @@ pub enum HleFunction {
     CellAudioOutGetSoundAvailability = 84,
     CellAudioOutGetConfiguration = 85,
     CellAudioOutGetDeviceInfo = 86,
+    CellSpursCreateTaskset = 87,
+    CellSpursCreateTasksetWithAttribute = 88,
+    CellSpursTasksetAttributeInitialize = 89,
+    CellSpursCreateTask = 90,
+    CellSpursSendSignal = 91,
+    CellSpursEventFlagInitialize = 92,
+    CellSpursEventFlagWait = 93,
 }
 
 impl HleFunction {
@@ -191,6 +198,13 @@ impl HleFunction {
             84 => Some(Self::CellAudioOutGetSoundAvailability),
             85 => Some(Self::CellAudioOutGetConfiguration),
             86 => Some(Self::CellAudioOutGetDeviceInfo),
+            87 => Some(Self::CellSpursCreateTaskset),
+            88 => Some(Self::CellSpursCreateTasksetWithAttribute),
+            89 => Some(Self::CellSpursTasksetAttributeInitialize),
+            90 => Some(Self::CellSpursCreateTask),
+            91 => Some(Self::CellSpursSendSignal),
+            92 => Some(Self::CellSpursEventFlagInitialize),
+            93 => Some(Self::CellSpursEventFlagWait),
             _ => None,
         }
     }
@@ -267,6 +281,13 @@ impl HleRegistry {
             ("cellSysutil", 0x4692_AB35, HleFunction::CellAudioOutGetSoundAvailability),
             ("cellSysutil", 0xF4E3_CAA0, HleFunction::CellAudioOutGetConfiguration),
             ("cellSysutil", 0xE7FA_820B, HleFunction::CellAudioOutGetDeviceInfo),
+            ("cellSpurs", 0x52CC_6C82, HleFunction::CellSpursCreateTaskset),
+            ("cellSpurs", 0x1656_D49F, HleFunction::CellSpursCreateTasksetWithAttribute),
+            ("cellSpurs", 0xC109_31CB, HleFunction::CellSpursTasksetAttributeInitialize),
+            ("cellSpurs", 0xBEB6_00AC, HleFunction::CellSpursCreateTask),
+            ("cellSpurs", 0xE0A6_DBE4, HleFunction::CellSpursSendSignal),
+            ("cellSpurs", 0x5EF9_6465, HleFunction::CellSpursEventFlagInitialize),
+            ("cellSpurs", 0x3735_23D4, HleFunction::CellSpursEventFlagWait),
             ("cellSysutil", 0x40E8_95D3, HleFunction::CellSysutilGetSystemParamInt),
             ("cellSysmodule", 0x63CA_D10C, HleFunction::CellSysmoduleInitialize),
             ("cellSysmodule", 0x3226_7A31, HleFunction::CellSysmoduleLoadModule),

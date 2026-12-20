@@ -2079,6 +2079,92 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
+        HleFunction::CellSpursTasksetAttributeInitialize => {
+            // _cellSpursTasksetAttributeInitialize(attr, revision, sdkVersion, args, priority, maxContention)
+            let attr = args[0] as u32;
+            let ts_args = args[3];
+            kernel.spurs_taskset_attrs.insert(attr, ts_args);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursCreateTaskset => {
+            // cellSpursCreateTaskset(spurs, taskset, args, priority, maxContention)
+            let taskset = args[1] as u32;
+            let ts_args = args[2];
+            kernel.spurs_tasksets.insert(taskset, (ts_args, 0));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursCreateTasksetWithAttribute => {
+            // cellSpursCreateTasksetWithAttribute(spurs, taskset, attr)
+            let taskset = args[1] as u32;
+            let attr = args[2] as u32;
+            let ts_args = kernel.spurs_taskset_attrs.get(&attr).copied().unwrap_or(0);
+            kernel.spurs_tasksets.insert(taskset, (ts_args, 0));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursCreateTask => {
+            // cellSpursCreateTask(taskset, *idTask, eaElf, eaContext, sizeContext, lsPattern, argument)
+            let taskset = args[0] as u32;
+            let id_out = args[1] as u32;
+            let elf_ea = args[2] as u32;
+            let arg_ptr = kernel.threads.threads[&tid].state.gpr[9] as u32;
+            let (ts_args, task_id) = {
+                let entry = kernel.spurs_tasksets.entry(taskset).or_insert((0, 0));
+                let id = entry.1;
+                entry.1 += 1;
+                (entry.0, id)
+            };
+            if id_out != 0 && mem.is_mapped(id_out, 4) {
+                let _ = mem.write_u32(id_out, task_id);
+            }
+            if let Some(task) = load_spurs_task(mem, taskset, task_id, elf_ea, ts_args, arg_ptr) {
+                kernel.spurs_tasks.insert((taskset, task_id), task);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursSendSignal => {
+            // _cellSpursSendSignal(taskset, idTask)
+            let taskset = args[0] as u32;
+            let task_id = args[1] as u32;
+            if let Some(task) = kernel.spurs_tasks.get_mut(&(taskset, task_id)) {
+                task.signaled = true;
+                task.waiting_signal = false;
+            }
+            poll_spurs_tasks(kernel, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursEventFlagInitialize => {
+            // _cellSpursEventFlagInitialize(spurs, flag, clearMode, direction)
+            let flag = args[1] as u32;
+            if flag != 0 && mem.is_mapped(flag, 16) {
+                let _ = mem.write_bytes(flag, &[0u8; 16]);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursEventFlagWait => {
+            // cellSpursEventFlagWait(flag, *mask, mode)
+            let flag = args[0] as u32;
+            let mask_ptr = args[1] as u32;
+            if !kernel.spurs_tasks.is_empty() {
+                poll_spurs_tasks(kernel, mem);
+            }
+            if flag != 0 && mask_ptr != 0 && mem.is_mapped(flag, 4) && mem.is_mapped(mask_ptr, 2) {
+                let cur = mem.read_u16(flag).unwrap_or(0);
+                let wanted = mem.read_u16(mask_ptr).unwrap_or(0);
+                let matched = cur & wanted;
+                if matched != 0 {
+                    let _ = mem.write_u16(mask_ptr, matched);
+                    let _ = mem.write_u16(flag, cur & !matched);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
     }
 }
 
@@ -2322,6 +2408,195 @@ pub(crate) fn poll_spurs_jobchains(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
     if let Some(t) = t0 {
         kernel.prof_spu_ns += t.elapsed().as_nanos() as u64;
         kernel.prof_spu_jobs += jobs_ran;
+    }
+}
+
+fn load_spurs_task(
+    mem: &MemoryBus,
+    taskset: u32,
+    task_id: u32,
+    elf_ea: u32,
+    ts_args: u64,
+    arg_ptr: u32,
+) -> Option<crate::SpursTask> {
+    if elf_ea == 0 || !mem.is_mapped(elf_ea, 52) {
+        return None;
+    }
+    let magic = mem.read_u32(elf_ea).ok()?;
+    if magic != 0x7F45_4C46 {
+        return None;
+    }
+    let e_entry = mem.read_u32(elf_ea + 24).ok()?;
+    let e_phoff = mem.read_u32(elf_ea + 28).ok()?;
+    let e_phentsize = u32::from(mem.read_u16(elf_ea + 42).ok()?);
+    let e_phnum = u32::from(mem.read_u16(elf_ea + 44).ok()?);
+
+    let mut spu = Box::new(SpuThreadState::new(0x100 + task_id));
+    for i in 0..e_phnum.min(32) {
+        let ph = elf_ea.wrapping_add(e_phoff).wrapping_add(i * e_phentsize);
+        if !mem.is_mapped(ph, 24) {
+            continue;
+        }
+        let p_type = mem.read_u32(ph).ok()?;
+        if p_type != 1 {
+            continue;
+        }
+        let p_off = mem.read_u32(ph + 4).ok()?;
+        let p_vaddr = mem.read_u32(ph + 8).ok()? as usize;
+        let p_filesz = mem.read_u32(ph + 16).ok()? as usize;
+        let p_memsz = mem.read_u32(ph + 20).ok()? as usize;
+        if p_vaddr < SPU_LS_SIZE && p_filesz > 0 {
+            let copy_len = p_filesz.min(SPU_LS_SIZE - p_vaddr);
+            let _ = mem.read_bytes(
+                elf_ea.wrapping_add(p_off),
+                &mut spu.ls[p_vaddr..p_vaddr + copy_len],
+            );
+        }
+        if p_memsz > p_filesz && p_vaddr + p_filesz < SPU_LS_SIZE {
+            let z_start = p_vaddr + p_filesz;
+            let z_end = (p_vaddr + p_memsz).min(SPU_LS_SIZE);
+            spu.ls[z_start..z_end].fill(0);
+        }
+    }
+
+    // Install SPURS Task Kernel syscall trap (`stop 0x2000`) at LS 0x0104 and guard at 0x0000
+    spu.ls_write_u32(0x0000, 0x0000_2001);
+    spu.ls_write_u32(0x0100, 0x0000_2000);
+    spu.ls_write_u32(0x0104, 0x0000_2000);
+    // SPURS kernel LS info slots (0x0170: task_id/spu_num, 0x01C0: taskset EA)
+    spu.ls_write_u32(0x0170, task_id);
+    spu.ls_write_u32(0x01C0, 0);
+    spu.ls_write_u32(0x01C4, taskset);
+
+    spu.pc = e_entry & 0x3FFFC;
+    spu.gpr[0] = [0x0100, 0, 0, 0]; // return to SPURS exit trap
+    spu.gpr[1] = [0x3FF80, 0, 0, 0]; // stack pointer
+    // r3 = CellSpursTaskArgument (16 bytes from arg_ptr)
+    if arg_ptr != 0 && mem.is_mapped(arg_ptr, 16) {
+        let mut ab = [0u8; 16];
+        if mem.read_bytes(arg_ptr, &mut ab).is_ok() {
+            spu.gpr[3] = [
+                u32::from_be_bytes([ab[0], ab[1], ab[2], ab[3]]),
+                u32::from_be_bytes([ab[4], ab[5], ab[6], ab[7]]),
+                u32::from_be_bytes([ab[8], ab[9], ab[10], ab[11]]),
+                u32::from_be_bytes([ab[12], ab[13], ab[14], ab[15]]),
+            ];
+        }
+    }
+    // r4 = taskset args (u64 in word 0..1)
+    spu.gpr[4] = [(ts_args >> 32) as u32, ts_args as u32, 0, 0];
+
+    Some(crate::SpursTask {
+        taskset,
+        task_id,
+        elf_ea,
+        spu,
+        signaled: false,
+        waiting_signal: true,
+        exited: false,
+        steps_total: 0,
+        logged_fault: false,
+    })
+}
+
+pub(crate) fn poll_spurs_tasks(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    let t0 = if kernel.bench_prof { Some(std::time::Instant::now()) } else { None };
+    for task in kernel.spurs_tasks.values_mut() {
+        if task.exited || (task.waiting_signal && !task.signaled) {
+            continue;
+        }
+        if task.signaled && task.waiting_signal {
+            task.signaled = false;
+            task.waiting_signal = false;
+        }
+        for _ in 0..4_000 {
+            task.steps_total += 1;
+            match SpuInterpreter.step(&mut task.spu, mem) {
+                Ok(SpuStepOutcome::Continue) => {}
+                Ok(SpuStepOutcome::Stop(0x2000)) => {
+                    let sc = task.spu.gpr[3][0];
+                    let ret_pc = task.spu.gpr[0][0] & 0x3FFFC;
+                    match sc {
+                        0 => {
+                            // CELL_SPURS_TASK_SYSCALL_EXIT
+                            task.exited = true;
+                            break;
+                        }
+                        1 => {
+                            // CELL_SPURS_TASK_SYSCALL_YIELD
+                            task.spu.gpr[3] = [0; 4];
+                            task.spu.pc = ret_pc;
+                            break;
+                        }
+                        2 => {
+                            // CELL_SPURS_TASK_SYSCALL_WAIT_SIGNAL
+                            task.spu.gpr[3] = [0; 4];
+                            task.spu.pc = ret_pc;
+                            if task.signaled {
+                                task.signaled = false;
+                            } else {
+                                task.waiting_signal = true;
+                                break;
+                            }
+                        }
+                        3 => {
+                            // CELL_SPURS_TASK_SYSCALL_POLL
+                            let v = u32::from(task.signaled);
+                            task.spu.gpr[3] = [v, 0, 0, 0];
+                            task.spu.pc = ret_pc;
+                        }
+                        other => {
+                            if !task.logged_fault {
+                                task.logged_fault = true;
+                                eprintln!(
+                                    "[SPURS-TASK] id={} unknown syscall={} r4={:08X?} ret=0x{ret_pc:04X} steps={}",
+                                    task.task_id, other, task.spu.gpr[4], task.steps_total
+                                );
+                            }
+                            task.spu.gpr[3] = [0; 4];
+                            task.spu.pc = ret_pc;
+                            break;
+                        }
+                    }
+                }
+                Ok(SpuStepOutcome::Stop(code)) => {
+                    if !task.logged_fault {
+                        task.logged_fault = true;
+                        eprintln!(
+                            "[SPURS-TASK] id={} stop=0x{code:X} pc=0x{:04X} steps={}",
+                            task.task_id, task.spu.pc, task.steps_total
+                        );
+                    }
+                    task.exited = true;
+                    break;
+                }
+                Ok(SpuStepOutcome::Unimplemented(insn)) => {
+                    if !task.logged_fault {
+                        task.logged_fault = true;
+                        eprintln!(
+                            "[SPURS-TASK] id={} UNIMPL insn=0x{insn:08X} pc=0x{:04X} steps={}",
+                            task.task_id, task.spu.pc, task.steps_total
+                        );
+                    }
+                    task.exited = true;
+                    break;
+                }
+                Err(err) => {
+                    if !task.logged_fault {
+                        task.logged_fault = true;
+                        eprintln!(
+                            "[SPURS-TASK] id={} mem_err={err} pc=0x{:04X} lr=0x{:04X} lsa=0x{:X} eal=0x{:X} sz=0x{:X} r3={:08X?} r4={:08X?} steps={}",
+                            task.task_id, task.spu.pc, task.spu.gpr[0][0], task.spu.mfc_lsa, task.spu.mfc_eal, task.spu.mfc_size, task.spu.gpr[3], task.spu.gpr[4], task.steps_total
+                        );
+                    }
+                    task.exited = true;
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(t) = t0 {
+        kernel.prof_spu_ns += t.elapsed().as_nanos() as u64;
     }
 }
 
