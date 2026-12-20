@@ -302,6 +302,7 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             let comp = word_off % 4;
             if c_idx < crate::vp::VP_MAX_CONSTS {
                 rsx.vp_consts[c_idx][comp] = f32::from_bits(arg);
+                rsx.gpu_consts_dirty = true;
             }
         }
         NV4097_INLINE_ARRAY => {
@@ -340,7 +341,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         NV4097_DRAW_ARRAYS => {
             let first = arg & 0x00FF_FFFF;
             let count = ((arg >> 24) & 0xFF) + 1;
-            draw_vertex_arrays(rsx, mem, first, count);
+            if rsx.begin_mode != 0 && count > 0 && !hw_should_skip_draw(rsx) {
+                rsx.pending_array_runs.push((first, count));
+            }
         }
         NV4097_DRAW_INDEX_ARRAY => {
             let first = arg & 0x00FF_FFFF;
@@ -383,12 +386,37 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         NV4097_SET_BEGIN_END => {
             if arg == 0 {
                 let mode = rsx.begin_mode;
-                if !rsx.pending_index_runs.is_empty() {
-                    let runs = std::mem::take(&mut rsx.pending_index_runs);
-                    flush_indexed_runs(rsx, mem, &runs);
+                if !rsx.pending_array_runs.is_empty() {
+                    let t_vp = std::time::Instant::now();
+                    let runs = std::mem::take(&mut rsx.pending_array_runs);
+                    let handled_on_gpu = rsx.hw_vulkan
+                        && !rsx.gpu_vp_disabled
+                        && try_record_gpu_vp_arrays(rsx, mem, mode, &runs);
+                    if !handled_on_gpu {
+                        for &(first, count) in &runs {
+                            draw_vertex_arrays(rsx, mem, first, count);
+                        }
+                    }
+                    rsx.pending_array_runs = runs;
+                    rsx.pending_array_runs.clear();
+                    rsx.prof_vp_ns += t_vp.elapsed().as_nanos() as u64;
                 }
-                let verts = std::mem::take(&mut rsx.immediate_verts);
-                if !verts.is_empty() {
+                if !rsx.pending_index_runs.is_empty() {
+                    let t_vp = std::time::Instant::now();
+                    let runs = std::mem::take(&mut rsx.pending_index_runs);
+                    let handled_on_gpu = rsx.hw_vulkan
+                        && !rsx.gpu_vp_disabled
+                        && try_record_gpu_vp_indexed(rsx, mem, mode, &runs);
+                    if !handled_on_gpu {
+                        flush_indexed_runs(rsx, mem, &runs);
+                    }
+                    rsx.pending_index_runs = runs;
+                    rsx.pending_index_runs.clear();
+                    rsx.prof_vp_ns += t_vp.elapsed().as_nanos() as u64;
+                }
+                if !rsx.immediate_verts.is_empty() {
+                    let t_rec = std::time::Instant::now();
+                    let verts = std::mem::take(&mut rsx.immediate_verts);
                     rsx.stats.draw_calls += 1;
                     rsx.stats.drawn_vertices += verts.len() as u64;
                     if rsx.hw_vulkan {
@@ -397,16 +425,22 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                         ensure_active_fp(rsx, mem);
                         crate::raster::draw_primitives(rsx, mem, mode, &verts);
                     }
+                    rsx.immediate_verts = verts;
+                    rsx.immediate_verts.clear();
+                    rsx.prof_raster_ns += t_rec.elapsed().as_nanos() as u64;
                 }
-                let inline = std::mem::take(&mut rsx.inline_words);
-                if !inline.is_empty() {
+                if !rsx.inline_words.is_empty() {
+                    let inline = std::mem::take(&mut rsx.inline_words);
                     draw_inline_array(rsx, mem, mode, &inline);
+                    rsx.inline_words = inline;
+                    rsx.inline_words.clear();
                 }
                 rsx.begin_mode = 0;
             } else {
                 rsx.begin_mode = arg;
                 rsx.immediate_verts.clear();
                 rsx.pending_index_runs.clear();
+                rsx.pending_array_runs.clear();
                 rsx.inline_words.clear();
                 rsx.vtx_cache_epoch = rsx.vtx_cache_epoch.wrapping_add(1);
                 if rsx.vtx_cache_epoch == 0 {
@@ -475,6 +509,7 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             let len = rsx.dma_line_len.min(16 * 1024 * 1024) as usize;
             let lines = rsx.dma_line_count.min(4096);
             if len > 0 && lines > 0 {
+                let t_dma = std::time::Instant::now();
                 let mut buf = vec![0u8; len];
                 for y in 0..lines {
                     let s_off = rsx.dma_offset_in.wrapping_add(y.wrapping_mul(rsx.dma_pitch_in));
@@ -484,6 +519,7 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                     }
                 }
                 rsx.dma_transfers += 1;
+                rsx.prof_blit_ns += t_dma.elapsed().as_nanos() as u64;
             }
         }
         NV3062_SET_CONTEXT_DMA_IMAGE_DESTIN => {
@@ -855,13 +891,541 @@ fn record_hw_draw(
     };
 
     rsx.hw_draws.push(crate::HwDrawCmd {
-        first_vertex,
-        vertex_count,
+        kind: crate::HwDrawKind::Cpu {
+            first_vertex,
+            vertex_count,
+        },
         tex_key,
         mask_tex_key,
         blend,
         scissor,
     });
+}
+
+/// Coalesces interleaved vertex attribute streams (same `stride` and nearby `base_addr`)
+/// into a single `memcpy` per vertex buffer into `gpu_data`, with zero redundant zero-fill!
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_gpu_attrs_coalesced(
+    attrs: &[PreparedAttr],
+    inputs_mask: u16,
+    min_vtx: u32,
+    max_vtx: u32,
+    mem_base: *const u8,
+    pages_ptr: *const u8,
+    gpu_data: &mut Vec<u32>,
+    attr_descs: &mut [crate::GpuAttrDesc; 16],
+) -> bool {
+    let vtx_span = max_vtx - min_vtx;
+    // Collect active attributes that are read by the VP
+    let mut active = [0usize; 16];
+    let mut n_active = 0usize;
+    for (i, attr) in attrs.iter().enumerate() {
+        if (inputs_mask & (1u16 << attr.slot_idx)) != 0 {
+            active[n_active] = i;
+            n_active += 1;
+        }
+    }
+    if n_active == 0 {
+        return true;
+    }
+
+    // Group interleaved attributes: same `stride` and within `stride` bytes of group's min `base_addr`
+    let mut done = [false; 16];
+    for i in 0..n_active {
+        if done[i] {
+            continue;
+        }
+        let a0 = &attrs[active[i]];
+        let stride = a0.stride;
+        let mut grp_min = a0.base_addr;
+        let mut grp_max_end = a0.base_addr.saturating_add(a0.byte_len);
+        let mut grp_members = [0usize; 16];
+        let mut grp_len = 0usize;
+
+        // First pass: find group min/max for attributes interleaved in the same vertex buffer
+        for j in i..n_active {
+            if done[j] {
+                continue;
+            }
+            let aj = &attrs[active[j]];
+            if aj.stride == stride && stride > 0 {
+                let lo = grp_min.min(aj.base_addr);
+                let hi = grp_max_end.max(aj.base_addr.saturating_add(aj.byte_len));
+                if hi.saturating_sub(lo) <= stride.max(64) {
+                    grp_min = lo;
+                    grp_max_end = hi;
+                    grp_members[grp_len] = active[j];
+                    grp_len += 1;
+                    done[j] = true;
+                }
+            }
+        }
+        if grp_len == 0 {
+            grp_members[0] = active[i];
+            grp_len = 1;
+            done[i] = true;
+        }
+
+        let elem_span = grp_max_end.saturating_sub(grp_min);
+        let Some(start_off) = min_vtx.checked_mul(stride) else {
+            return false;
+        };
+        let Some(start_addr) = grp_min.checked_add(start_off) else {
+            return false;
+        };
+        let Some(span_bytes) = vtx_span
+            .checked_mul(stride)
+            .and_then(|s| s.checked_add(elem_span))
+        else {
+            return false;
+        };
+        if span_bytes == 0 || span_bytes > 8 * 1024 * 1024 {
+            return false;
+        }
+        let end_addr = u64::from(start_addr) + u64::from(span_bytes);
+        if end_addr > (1u64 << 32) {
+            return false;
+        }
+        let p0 = (start_addr >> 16) as usize;
+        let p1 = ((end_addr - 1) >> 16) as usize;
+        for p in p0..=p1 {
+            if *pages_ptr.add(p) == 0 {
+                return false;
+            }
+        }
+
+        let grp_byte_offset = (gpu_data.len() * 4) as u32;
+        let n_words = (span_bytes as usize).div_ceil(4);
+        let old_len = gpu_data.len();
+        gpu_data.reserve(n_words);
+        // Zero only the final padding word (if `span_bytes` isn't 4-byte aligned) and copy raw bytes directly
+        gpu_data.as_mut_ptr().add(old_len + n_words - 1).write(0);
+        std::ptr::copy_nonoverlapping(
+            mem_base.add(start_addr as usize),
+            gpu_data.as_mut_ptr().add(old_len).cast::<u8>(),
+            span_bytes as usize,
+        );
+        gpu_data.set_len(old_len + n_words);
+
+        for &idx in &grp_members[..grp_len] {
+            let am = &attrs[idx];
+            attr_descs[am.slot_idx] = crate::GpuAttrDesc {
+                byte_offset: grp_byte_offset + (am.base_addr - grp_min),
+                stride: am.stride,
+                vtype: u32::from(am.vtype),
+                size: am.n as u32,
+            };
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gpu_vp_draw_cmd(
+    rsx: &mut RsxEngine,
+    mem: &MemoryBus,
+    mode: u32,
+    raw_indices: &[u32],
+    min_vtx: u32,
+    attr_descs: [crate::GpuAttrDesc; 16],
+    vp_hash: u64,
+    const_len: usize,
+    spv_clone: std::sync::Arc<Vec<u32>>,
+    data_rollback: usize,
+) -> bool {
+    let first_index = rsx.gpu_indices.len() as u32;
+    let topology = match mode {
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLES => {
+            let n = (raw_indices.len() / 3) * 3;
+            rsx.gpu_indices.extend_from_slice(&raw_indices[..n]);
+            crate::GpuTopology::Triangles
+        }
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_STRIP => {
+            rsx.gpu_indices.extend_from_slice(raw_indices);
+            crate::GpuTopology::TriangleStrip
+        }
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_FAN => {
+            let v0 = raw_indices[0];
+            for i in 1..(raw_indices.len() - 1) {
+                rsx.gpu_indices.push(v0);
+                rsx.gpu_indices.push(raw_indices[i]);
+                rsx.gpu_indices.push(raw_indices[i + 1]);
+            }
+            crate::GpuTopology::Triangles
+        }
+        crate::raster::CELL_GCM_PRIMITIVE_QUADS => {
+            for q in raw_indices.chunks_exact(4) {
+                rsx.gpu_indices.push(q[0]);
+                rsx.gpu_indices.push(q[1]);
+                rsx.gpu_indices.push(q[2]);
+                rsx.gpu_indices.push(q[0]);
+                rsx.gpu_indices.push(q[2]);
+                rsx.gpu_indices.push(q[3]);
+            }
+            crate::GpuTopology::Triangles
+        }
+        _ => unreachable!(),
+    };
+    let index_count = (rsx.gpu_indices.len() as u32) - first_index;
+    if index_count == 0 {
+        rsx.gpu_data.truncate(data_rollback);
+        return true;
+    }
+
+    let const_base = if const_len == 0 {
+        0
+    } else if rsx.gpu_consts_dirty || const_len > rsx.gpu_last_const_len {
+        let base = rsx.gpu_consts.len() as u32;
+        rsx.gpu_consts.extend_from_slice(&rsx.vp_consts[..const_len]);
+        rsx.gpu_consts_dirty = false;
+        rsx.gpu_last_const_base = base;
+        rsx.gpu_last_const_len = const_len;
+        base
+    } else {
+        rsx.gpu_last_const_base
+    };
+
+    if rsx.gpu_uploaded_shaders.insert(vp_hash) {
+        rsx.gpu_pending_shaders.push((vp_hash, spv_clone));
+    }
+
+    let tex0 = rsx.textures[0];
+    let tex_key = upload_hw_tex(rsx, mem, &tex0);
+    let mask_tex_key = if rsx.textures[4].enabled && fp_uses_t4_mask(rsx, mem) {
+        let tex4 = rsx.textures[4];
+        upload_hw_tex(rsx, mem, &tex4)
+    } else {
+        None
+    };
+
+    let s_rgb = rsx.blend.sfactor & 0xFFFF;
+    let d_rgb = rsx.blend.dfactor & 0xFFFF;
+    let blend = if !rsx.blend.enabled {
+        crate::HwBlendMode::Opaque
+    } else if d_rgb == crate::raster::NV40_BLEND_ONE
+        || (s_rgb == crate::raster::NV40_BLEND_ONE
+            && d_rgb == crate::raster::NV40_BLEND_ONE_MINUS_SRC_COLOR)
+    {
+        crate::HwBlendMode::Additive
+    } else {
+        crate::HwBlendMode::Alpha
+    };
+
+    let scissor = if rsx.scissor.enabled {
+        Some([rsx.scissor.x, rsx.scissor.y, rsx.scissor.w, rsx.scissor.h])
+    } else {
+        None
+    };
+
+    let draw_uniform_idx = rsx.gpu_uniforms.len() as u32;
+    rsx.gpu_uniforms.push(crate::GpuDrawUniform {
+        attrs: attr_descs,
+        viewport_scale: rsx.viewport_scale,
+        viewport_offset: rsx.viewport_offset,
+        screen_and_flags: [rsx.surface_clip_w as f32, rsx.surface_clip_h as f32, 0.0, 0.0],
+        const_base,
+        min_vertex: min_vtx,
+        vp_output_mask: rsx.vp_output_mask,
+        _pad: 0,
+    });
+
+    rsx.stats.draw_calls += 1;
+    rsx.stats.drawn_vertices += raw_indices.len() as u64;
+    rsx.hw_draws.push(crate::HwDrawCmd {
+        kind: crate::HwDrawKind::GpuVp {
+            vp_hash,
+            draw_uniform_idx,
+            first_index,
+            index_count,
+            topology,
+        },
+        tex_key,
+        mask_tex_key,
+        blend,
+        scissor,
+    });
+    true
+}
+
+/// Fast GPU NV40 VP recorder for `NV4097_DRAW_ARRAYS`.
+fn try_record_gpu_vp_arrays(
+    rsx: &mut RsxEngine,
+    mem: &MemoryBus,
+    mode: u32,
+    runs: &[(u32, u32)],
+) -> bool {
+    if hw_should_skip_draw(rsx) {
+        return true;
+    }
+    let tex0 = rsx.textures[0];
+    if !rsx.blend.enabled
+        && tex0.enabled
+        && tex0.width > 0
+        && tex0.width * 2 == rsx.surface_clip_w
+        && tex0.height * 2 == rsx.surface_clip_h
+    {
+        return true;
+    }
+    if !matches!(
+        mode,
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLES
+            | crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_STRIP
+            | crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_FAN
+            | crate::raster::CELL_GCM_PRIMITIVE_QUADS
+    ) {
+        return false;
+    }
+    let Some(decoded_vp) = ensure_decoded_vp(rsx) else {
+        return false;
+    };
+    let Some(spv_arc) = decoded_vp.spirv() else {
+        return false;
+    };
+    let vp_hash = decoded_vp.prog_hash();
+    let inputs_mask = decoded_vp.inputs_mask() | (1 << 0) | (1 << 3) | (1 << 8);
+    let const_len = decoded_vp.max_const_plus1();
+    let spv_clone = std::sync::Arc::clone(spv_arc);
+
+    let total_verts: usize = runs.iter().map(|&(_, c)| c.min(4096) as usize).sum();
+    if total_verts < 3 {
+        return true;
+    }
+    let mut prepared = [PreparedAttr {
+        slot_idx: 0,
+        base_addr: 0,
+        stride: 0,
+        vtype: 0,
+        n: 0,
+        byte_len: 0,
+    }; 16];
+    let n_attrs = prepare_attrs(rsx, &mut prepared);
+    let attrs = &prepared[..n_attrs];
+    if !attrs.iter().any(|a| a.slot_idx == 0) {
+        return true;
+    }
+
+    let mut raw_indices = Vec::with_capacity(total_verts);
+    let mut min_vtx = u32::MAX;
+    let mut max_vtx = 0u32;
+    for &(first, count) in runs {
+        let n = count.min(4096);
+        for i in 0..n {
+            let v = first.wrapping_add(i);
+            if v < min_vtx {
+                min_vtx = v;
+            }
+            if v > max_vtx {
+                max_vtx = v;
+            }
+            raw_indices.push(v);
+        }
+    }
+    if raw_indices.len() < 3 || max_vtx.saturating_sub(min_vtx) > 65536 {
+        return false;
+    }
+
+    let data_rollback = rsx.gpu_data.len();
+    let mut attr_descs = [crate::GpuAttrDesc::default(); 16];
+    let mut copy_ok = false;
+    mem.with_batch_read_lock(|| {
+        let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
+        copy_ok = unsafe {
+            copy_gpu_attrs_coalesced(
+                attrs,
+                inputs_mask,
+                min_vtx,
+                max_vtx,
+                mem_base,
+                pages_ptr,
+                &mut rsx.gpu_data,
+                &mut attr_descs,
+            )
+        };
+    });
+    if !copy_ok {
+        rsx.gpu_data.truncate(data_rollback);
+        return false;
+    }
+    emit_gpu_vp_draw_cmd(
+        rsx,
+        mem,
+        mode,
+        &raw_indices,
+        min_vtx,
+        attr_descs,
+        vp_hash,
+        const_len,
+        spv_clone,
+        data_rollback,
+    )
+}
+
+/// Fast GPU NV40 VP draw recorder: copies coalesced raw big-endian vertex attribute spans + indices
+/// into per-frame Vulkan SSBO staging buffers with ZERO CPU vertex shader execution!
+fn try_record_gpu_vp_indexed(
+    rsx: &mut RsxEngine,
+    mem: &MemoryBus,
+    mode: u32,
+    runs: &[(u32, u32)],
+) -> bool {
+    if hw_should_skip_draw(rsx) {
+        return true;
+    }
+    let tex0 = rsx.textures[0];
+    if !rsx.blend.enabled
+        && tex0.enabled
+        && tex0.width > 0
+        && tex0.width * 2 == rsx.surface_clip_w
+        && tex0.height * 2 == rsx.surface_clip_h
+    {
+        return true;
+    }
+    if !matches!(
+        mode,
+        crate::raster::CELL_GCM_PRIMITIVE_TRIANGLES
+            | crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_STRIP
+            | crate::raster::CELL_GCM_PRIMITIVE_TRIANGLE_FAN
+            | crate::raster::CELL_GCM_PRIMITIVE_QUADS
+    ) {
+        return false;
+    }
+
+    let Some(decoded_vp) = ensure_decoded_vp(rsx) else {
+        return false;
+    };
+    let Some(spv_arc) = decoded_vp.spirv() else {
+        return false;
+    };
+    let vp_hash = decoded_vp.prog_hash();
+    let inputs_mask = decoded_vp.inputs_mask() | (1 << 0) | (1 << 3) | (1 << 8);
+    let const_len = decoded_vp.max_const_plus1();
+    let spv_clone = std::sync::Arc::clone(spv_arc);
+
+    let base = if rsx.index_array_loc == 0 {
+        RSX_VRAM_BASE
+    } else if rsx.io_base != 0 {
+        rsx.io_base
+    } else {
+        RSX_VRAM_BASE
+    };
+    let Some(idx_base) = base.checked_add(rsx.index_array_offset) else {
+        return false;
+    };
+    let total_indices: usize = runs.iter().map(|&(_, c)| c.min(4096) as usize).sum();
+    if total_indices < 3 {
+        return true;
+    }
+
+    let is_u16 = rsx.index_array_type == 1;
+    let vtx_base_idx = rsx.vertex_base_index;
+    let mut prepared = [PreparedAttr {
+        slot_idx: 0,
+        base_addr: 0,
+        stride: 0,
+        vtype: 0,
+        n: 0,
+        byte_len: 0,
+    }; 16];
+    let n_attrs = prepare_attrs(rsx, &mut prepared);
+    let attrs = &prepared[..n_attrs];
+    if !attrs.iter().any(|a| a.slot_idx == 0) {
+        return true;
+    }
+
+    let data_rollback = rsx.gpu_data.len();
+    let mut raw_indices = Vec::with_capacity(total_indices);
+    let mut min_vtx = u32::MAX;
+    let mut max_vtx = 0u32;
+
+    let mut copy_ok = true;
+    let mut attr_descs = [crate::GpuAttrDesc::default(); 16];
+
+    mem.with_batch_read_lock(|| {
+        let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
+        for &(first, count) in runs {
+            let n = count.min(4096);
+            for i in 0..n {
+                let idx_i = first.wrapping_add(i);
+                let v_idx = if is_u16 {
+                    let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(2)) else {
+                        break;
+                    };
+                    if (a & 0xFFFF) <= 0xFFFE
+                        && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0
+                    {
+                        u32::from(u16::from_be(unsafe {
+                            mem_base.add(a as usize).cast::<u16>().read_unaligned()
+                        }))
+                    } else {
+                        match mem.read_u16(a) {
+                            Ok(v) => u32::from(v),
+                            Err(_) => break,
+                        }
+                    }
+                } else {
+                    let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(4)) else {
+                        break;
+                    };
+                    if (a & 0xFFFF) <= 0xFFFC
+                        && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0
+                    {
+                        u32::from_be(unsafe {
+                            mem_base.add(a as usize).cast::<u32>().read_unaligned()
+                        })
+                    } else {
+                        match mem.read_u32(a) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    }
+                };
+                let full_idx = v_idx.wrapping_add(vtx_base_idx);
+                if full_idx < min_vtx {
+                    min_vtx = full_idx;
+                }
+                if full_idx > max_vtx {
+                    max_vtx = full_idx;
+                }
+                raw_indices.push(full_idx);
+            }
+        }
+
+        if raw_indices.len() < 3 || max_vtx.saturating_sub(min_vtx) > 65536 {
+            copy_ok = false;
+            return;
+        }
+
+        copy_ok = unsafe {
+            copy_gpu_attrs_coalesced(
+                attrs,
+                inputs_mask,
+                min_vtx,
+                max_vtx,
+                mem_base,
+                pages_ptr,
+                &mut rsx.gpu_data,
+                &mut attr_descs,
+            )
+        };
+    });
+
+    if !copy_ok {
+        rsx.gpu_data.truncate(data_rollback);
+        return false;
+    }
+
+    emit_gpu_vp_draw_cmd(
+        rsx,
+        mem,
+        mode,
+        &raw_indices,
+        min_vtx,
+        attr_descs,
+        vp_hash,
+        const_len,
+        spv_clone,
+        data_rollback,
+    )
 }
 
 fn clear_surface_color(rsx: &mut RsxEngine, mem: &MemoryBus) {
@@ -876,6 +1440,12 @@ fn clear_surface_color(rsx: &mut RsxEngine, mem: &MemoryBus) {
             ];
             rsx.hw_vertices.clear();
             rsx.hw_draws.clear();
+            rsx.gpu_consts.clear();
+            rsx.gpu_data.clear();
+            rsx.gpu_indices.clear();
+            rsx.gpu_uniforms.clear();
+            rsx.gpu_consts_dirty = true;
+            rsx.gpu_last_const_len = 0;
         }
         return;
     }

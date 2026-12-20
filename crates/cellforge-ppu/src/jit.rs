@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Memory::{
 
 use crate::PpuThreadState;
 
-const JIT_ARENA_SIZE: usize = 64 * 1024 * 1024; // 64 MiB RWX code cache
+const JIT_ARENA_SIZE: usize = 128 * 1024 * 1024; // 128 MiB RWX code cache
 const MAX_BLOCK_INSNS: usize = 64;
 
 const OFF_GPR: i32 = offset_of!(PpuThreadState, gpr) as i32;
@@ -68,6 +68,14 @@ impl L1Entry {
     };
 }
 
+/// Patchable static branch site waiting for `target_pc` to be compiled.
+#[derive(Clone, Copy)]
+struct ChainSite {
+    cmp_imm_off: usize,
+    jae_rel_off: usize,
+    slow_jmp_off: usize,
+}
+
 pub struct PpuJit {
     arena: *mut u8,
     used: usize,
@@ -75,6 +83,8 @@ pub struct PpuJit {
     dispatcher_off: usize,
     exit_off: usize,
     blocks: HashMap<u32, CompiledBlock>,
+    /// Unresolved static branch/fallthrough sites waiting for `target_pc` compilation.
+    pending_chains: HashMap<u32, Vec<ChainSite>>,
     /// Flat direct-mapped L1 lookup cache (`(pc >> 2) & 0xFFFF`), 16 bytes per entry.
     l1: Box<[L1Entry]>,
     stats_enabled: bool,
@@ -145,6 +155,7 @@ impl PpuJit {
             dispatcher_off: 0,
             exit_off: 0,
             blocks: HashMap::with_capacity(4096),
+            pending_chains: HashMap::with_capacity(2048),
             l1: vec![L1Entry::EMPTY; Self::L1_SIZE].into_boxed_slice(),
             stats_enabled: std::env::var_os("CELLFORGE_JIT_STATS").is_some(),
             jit_steps: 0,
@@ -158,42 +169,50 @@ impl PpuJit {
     pub fn clear(&mut self) {
         self.used = 0;
         self.blocks.clear();
+        self.pending_chains.clear();
         self.l1.fill(L1Entry::EMPTY);
         self.emit_trampoline();
     }
 
     /// Emits `enter_jit`, `dispatcher`, and `exit_to_rust` at offset 0 of `self.arena`.
-    /// All compiled blocks tail-jump directly to `dispatcher` without returning to Rust!
+    /// All compiled blocks tail-jump directly to chained targets or `dispatcher` without returning to Rust!
+    /// Hot PowerPC registers pinned across the entire JIT session:
+    /// `R13 = gpr[1] (SP)`, `R14 = gpr[2] (TOC)`, `RBP = gpr[3] (arg0/ret)`, `R15d = CR`.
     fn emit_trampoline(&mut self) {
         if self.arena.is_null() {
             return;
         }
         let mut e = X64Emitter::new();
-        // Prologue: push rbx, rsi, rdi, r12 (32B pushed -> Win64 [rsp+40] is at +72, [rsp+48] at +80)
+        // Prologue: push rbx, rsi, rdi, rbp, r12, r13, r14, r15 (64B pushed -> Win64 [rsp+40] at +104, [rsp+48] at +112)
         e.push_rbx();
         e.push_rsi();
         e.push_rdi();
+        e.push_rbp();
         e.push_r12();
-        e.mov_r64_r64(RBX, RCX);   // rbx = state
-        e.load_rsp_u64(RSI, 72);   // rsi = l1_ptr
-        e.load_rsp_u64(RDI, 80);   // rdi = rem_steps
-        e.mov_r64_r64(R12, RDI);   // r12 = initial_budget
+        e.push_r13();
+        e.push_r14();
+        e.push_r15();
+        e.mov_r64_r64(RBX, RCX);    // rbx = state
+        e.load_rsp_u64(RSI, 104);   // rsi = l1_ptr
+        e.load_rsp_u64(RDI, 112);   // rdi = rem_steps
+        e.mov_r64_r64(R12, RDI);    // r12 = initial_budget
+        // Load pinned PowerPC registers from state memory
+        e.load_state_u64_mem(R13, gpr_off(1));
+        e.load_state_u64_mem(R14, gpr_off(2));
+        e.load_state_u64_mem(RBP, gpr_off(3));
+        e.load_state_u32_mem(R15, OFF_CR);
 
         // dispatcher:
         let dispatcher_off = e.code.len();
-        e.load_state_u64(RAX, OFF_PC);
+        e.load_state_u64_mem(RAX, OFF_PC);
         // Check (pc >> 32) == 0
-        e.mov_r64_r64(RCX, RAX);
-        e.shr_r64_imm8(RCX, 32);
-        e.test_r64_r64(RCX, RCX);
+        e.mov_r32_r32(RCX, RAX);
+        e.cmp_r64_r64(RAX, RCX);
         let j1 = e.jcc_rel32(CC_NE);
         // Check (pc & 3) == 0
-        e.mov_r32_r32(RCX, RAX);
-        e.and_r32_imm32(RCX, 3);
-        e.cmp_r32_imm32(RCX, 0);
+        e.test_r32_imm32(RCX, 3);
         let j2 = e.jcc_rel32(CC_NE);
         // rcx = ((eax >> 2) & 0xFFFF) * 16
-        e.mov_r32_r32(RCX, RAX);
         e.shr_r32_imm8(RCX, 2);
         e.and_r32_imm32(RCX, Self::L1_MASK as u32);
         e.shl_r64_imm8(RCX, 4);
@@ -215,6 +234,11 @@ impl PpuJit {
         for p in [j1, j2, j3, j4, j5] {
             e.patch_rel32(p, exit_off);
         }
+        // Flush pinned PowerPC registers back to state memory
+        e.store_state_u64_mem(gpr_off(1), R13);
+        e.store_state_u64_mem(gpr_off(2), R14);
+        e.store_state_u64_mem(gpr_off(3), RBP);
+        e.store_state_u32_mem(OFF_CR, R15);
         // rax = r12 - rdi (total steps executed)
         e.mov_r64_r64(RAX, R12);
         e.sub_r64_r64(RAX, RDI);
@@ -222,7 +246,11 @@ impl PpuJit {
         e.mov_r64_r64(RCX, RAX);
         e.shl_r64_imm8(RCX, 4);
         e.add_m64_r64(OFF_TB, RCX);
+        e.pop_r15();
+        e.pop_r14();
+        e.pop_r13();
         e.pop_r12();
+        e.pop_rbp();
         e.pop_rdi();
         e.pop_rsi();
         e.pop_rbx();
@@ -274,7 +302,8 @@ impl PpuJit {
         let mut total_ran = 0u64;
 
         while total_ran < max_steps {
-            let rem = max_steps - total_ran;
+            // Clamp budget strictly below `i32::MAX` so unpatched `cmp rdi, i32::MAX; jae` sites never fire!
+            let rem = (max_steps - total_ran).min(0x7FFF_FFFE);
             // Enter native x86-64 arena dispatcher — chains hundreds/thousands of blocks without returning!
             let s = enter_fn(
                 state,
@@ -343,6 +372,8 @@ impl PpuJit {
                 };
                 return blk;
             }
+            // Self-modifying code at `pc32`: clear arena so no direct chains point to stale code
+            self.clear();
         }
         let blk = self.compile_block(pc32, mem).unwrap_or(CompiledBlock {
             entry: ptr::null(),
@@ -396,6 +427,7 @@ impl PpuJit {
         }
 
         // Zero-prologue block! RBX=state, RDX=mem_base, R8=pages, R9=active_res, RSI=l1, RDI=rem_steps, R12=init_budget
+        // Pinned PowerPC regs: R13=gpr[1], R14=gpr[2], RBP=gpr[3], R15d=CR
         let mut e = X64Emitter::new();
         let loop_top = 0usize;
         let loop_ctx = if is_self_loop { Some((start_pc, loop_top)) } else { None };
@@ -408,6 +440,8 @@ impl PpuJit {
         let mut exit_jumps: Vec<usize> = Vec::new();
         // (rel32_patch_offset, target_arena_offset) for direct block chaining (zero indirect branch!)
         let mut direct_jumps: Vec<(usize, usize)> = Vec::new();
+        // Unresolved chain sites emitted by this block: (target_pc, cmp_imm_off, jae_rel_off, slow_jmp_off)
+        let mut new_pending: Vec<(u32, usize, usize, usize)> = Vec::new();
         let arena_base = self.arena as usize;
 
         let mut pc = start_pc;
@@ -423,6 +457,7 @@ impl PpuJit {
                 &mut dispatch_jumps,
                 &mut exit_jumps,
                 &mut direct_jumps,
+                &mut new_pending,
                 &self.blocks,
                 arena_base,
             ) {
@@ -447,16 +482,16 @@ impl PpuJit {
 
         if !terminated_by_branch {
             e.sub_r64_imm32(RDI, insn_count as i32);
-            if let Some(tb) = self.blocks.get(&pc).filter(|b| !b.entry.is_null()) {
-                let target_off = (tb.entry as usize) - arena_base;
-                e.cmp_r64_imm32(RDI, tb.max_steps as i32);
-                direct_jumps.push((e.jcc_rel32(CC_AE), target_off));
-                e.mov_m64_imm64(OFF_PC, u64::from(pc));
-                exit_jumps.push(e.jmp_rel32_placeholder());
-            } else {
-                e.mov_m64_imm64(OFF_PC, u64::from(pc));
-                dispatch_jumps.push(e.jmp_rel32_placeholder());
-            }
+            emit_chain_exit(
+                &mut e,
+                u64::from(pc),
+                &self.blocks,
+                arena_base,
+                &mut direct_jumps,
+                &mut dispatch_jumps,
+                &mut exit_jumps,
+                &mut new_pending,
+            );
         }
 
         // Emit cold bailout stubs -> jump straight to `exit_off` so Rust interpreter handles the faulting op
@@ -494,12 +529,60 @@ impl PpuJit {
             let dst = self.arena.add(aligned);
             ptr::copy_nonoverlapping(e.code.as_ptr(), dst, e.code.len());
             self.used = aligned + e.code.len();
+
+            // Register unresolved chain sites from this block (handling self-targets immediately too!)
+            for (t32, cmp_off, jae_off, slow_off) in new_pending {
+                let site = ChainSite {
+                    cmp_imm_off: aligned + cmp_off,
+                    jae_rel_off: aligned + jae_off,
+                    slow_jmp_off: aligned + slow_off,
+                };
+                if t32 == start_pc {
+                    Self::patch_chain_site(self.arena, site, insn_count, aligned, self.exit_off);
+                } else {
+                    self.pending_chains.entry(t32).or_default().push(site);
+                }
+            }
+            // Backpatch any previously compiled blocks that jump to `start_pc`!
+            if let Some(sites) = self.pending_chains.remove(&start_pc) {
+                for site in sites {
+                    Self::patch_chain_site(self.arena, site, insn_count, aligned, self.exit_off);
+                }
+            }
+
             Some(CompiledBlock {
                 entry: dst,
                 first_word: first_word.to_be(),
                 max_steps: insn_count,
             })
         }
+    }
+
+    #[inline]
+    unsafe fn patch_chain_site(
+        arena: *mut u8,
+        site: ChainSite,
+        target_max_steps: u32,
+        target_entry_off: usize,
+        exit_off: usize,
+    ) {
+        ptr::copy_nonoverlapping(
+            (target_max_steps as i32).to_le_bytes().as_ptr(),
+            arena.add(site.cmp_imm_off),
+            4,
+        );
+        let jae_rel = (target_entry_off as isize) - ((site.jae_rel_off + 4) as isize);
+        ptr::copy_nonoverlapping(
+            (jae_rel as i32).to_le_bytes().as_ptr(),
+            arena.add(site.jae_rel_off),
+            4,
+        );
+        let exit_rel = (exit_off as isize) - ((site.slow_jmp_off + 4) as isize);
+        ptr::copy_nonoverlapping(
+            (exit_rel as i32).to_le_bytes().as_ptr(),
+            arena.add(site.slow_jmp_off),
+            4,
+        );
     }
 }
 
@@ -553,6 +636,7 @@ const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RBX: u8 = 3;
+const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R8: u8 = 8;
@@ -560,6 +644,9 @@ const R9: u8 = 9;
 const R10: u8 = 10;
 const R11: u8 = 11;
 const R12: u8 = 12;
+const R13: u8 = 13;
+const R14: u8 = 14;
+const R15: u8 = 15;
 
 struct X64Emitter {
     code: Vec<u8>,
@@ -633,6 +720,14 @@ impl X64Emitter {
         self.emit(0x5F);
     }
 
+    fn push_rbp(&mut self) {
+        self.emit(0x55);
+    }
+
+    fn pop_rbp(&mut self) {
+        self.emit(0x5D);
+    }
+
     fn push_r12(&mut self) {
         self.emit(0x41);
         self.emit(0x54);
@@ -641,6 +736,36 @@ impl X64Emitter {
     fn pop_r12(&mut self) {
         self.emit(0x41);
         self.emit(0x5C);
+    }
+
+    fn push_r13(&mut self) {
+        self.emit(0x41);
+        self.emit(0x55);
+    }
+
+    fn pop_r13(&mut self) {
+        self.emit(0x41);
+        self.emit(0x5D);
+    }
+
+    fn push_r14(&mut self) {
+        self.emit(0x41);
+        self.emit(0x56);
+    }
+
+    fn pop_r14(&mut self) {
+        self.emit(0x41);
+        self.emit(0x5E);
+    }
+
+    fn push_r15(&mut self) {
+        self.emit(0x41);
+        self.emit(0x57);
+    }
+
+    fn pop_r15(&mut self) {
+        self.emit(0x41);
+        self.emit(0x5F);
     }
 
     fn sub_r64_imm32(&mut self, dst: u8, imm: i32) {
@@ -655,6 +780,31 @@ impl X64Emitter {
         self.emit(0x81);
         self.modrm(3, 7, dst);
         self.emit_u32(imm as u32);
+    }
+
+    /// Emits `cmp r64, imm32` and returns the offset of the 4-byte immediate for backpatching.
+    fn cmp_r64_imm32_placeholder(&mut self, dst: u8, imm: i32) -> usize {
+        self.rex(true, 0, 0, dst);
+        self.emit(0x81);
+        self.modrm(3, 7, dst);
+        let off = self.code.len();
+        self.emit_u32(imm as u32);
+        off
+    }
+
+    /// `test r32, imm32` (`F7 /0 id`)
+    fn test_r32_imm32(&mut self, dst: u8, imm: u32) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0xF7);
+        self.modrm(3, 0, dst);
+        self.emit_u32(imm);
+    }
+
+    /// `cmp ax, imm16` (`66 3D iw`)
+    fn cmp_ax_imm16(&mut self, imm: u16) {
+        self.emit(0x66);
+        self.emit(0x3D);
+        self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
     /// `cmp dword [rsi + rcx], eax`
@@ -790,36 +940,86 @@ impl X64Emitter {
         self.emit_u32(imm);
     }
 
-    /// `dst = *(u64*)(rbx + disp)`
-    fn load_state_u64(&mut self, dst: u8, disp: i32) {
+    /// `dst = *(u64*)(rbx + disp)` (raw memory access, bypasses pinned register map)
+    fn load_state_u64_mem(&mut self, dst: u8, disp: i32) {
         self.rex(true, dst, 0, RBX);
         self.emit(0x8B);
         self.modrm(2, dst, RBX);
         self.emit_u32(disp as u32);
     }
 
-    /// `*(u64*)(rbx + disp) = src`
-    fn store_state_u64(&mut self, disp: i32, src: u8) {
+    /// `*(u64*)(rbx + disp) = src` (raw memory access, bypasses pinned register map)
+    fn store_state_u64_mem(&mut self, disp: i32, src: u8) {
         self.rex(true, src, 0, RBX);
         self.emit(0x89);
         self.modrm(2, src, RBX);
         self.emit_u32(disp as u32);
     }
 
-    /// `dst = *(u32*)(rbx + disp)`
-    fn load_state_u32(&mut self, dst: u8, disp: i32) {
+    /// `dst = *(u32*)(rbx + disp)` (raw memory access, bypasses pinned register map)
+    fn load_state_u32_mem(&mut self, dst: u8, disp: i32) {
         self.rex(false, dst, 0, RBX);
         self.emit(0x8B);
         self.modrm(2, dst, RBX);
         self.emit_u32(disp as u32);
     }
 
-    /// `*(u32*)(rbx + disp) = src`
-    fn store_state_u32(&mut self, disp: i32, src: u8) {
+    /// `*(u32*)(rbx + disp) = src` (raw memory access, bypasses pinned register map)
+    fn store_state_u32_mem(&mut self, disp: i32, src: u8) {
         self.rex(false, src, 0, RBX);
         self.emit(0x89);
         self.modrm(2, src, RBX);
         self.emit_u32(disp as u32);
+    }
+
+    /// `dst = state[disp]` (serves pinned `r1 -> R13`, `r2 -> R14`, `r3 -> RBP` directly from host regs!)
+    fn load_state_u64(&mut self, dst: u8, disp: i32) {
+        if disp == OFF_GPR + 8 {
+            self.mov_r64_r64(dst, R13);
+        } else if disp == OFF_GPR + 16 {
+            self.mov_r64_r64(dst, R14);
+        } else if disp == OFF_GPR + 24 {
+            self.mov_r64_r64(dst, RBP);
+        } else {
+            self.load_state_u64_mem(dst, disp);
+        }
+    }
+
+    /// `state[disp] = src` (writes pinned `r1 -> R13`, `r2 -> R14`, `r3 -> RBP` directly in host regs!)
+    fn store_state_u64(&mut self, disp: i32, src: u8) {
+        if disp == OFF_GPR + 8 {
+            self.mov_r64_r64(R13, src);
+        } else if disp == OFF_GPR + 16 {
+            self.mov_r64_r64(R14, src);
+        } else if disp == OFF_GPR + 24 {
+            self.mov_r64_r64(RBP, src);
+        } else {
+            self.store_state_u64_mem(disp, src);
+        }
+    }
+
+    /// `dst = state_u32[disp]` (serves pinned `r1/r2/r3` and `CR -> R15d` directly from host regs!)
+    fn load_state_u32(&mut self, dst: u8, disp: i32) {
+        if disp == OFF_CR {
+            self.mov_r32_r32(dst, R15);
+        } else if disp == OFF_GPR + 8 {
+            self.mov_r32_r32(dst, R13);
+        } else if disp == OFF_GPR + 16 {
+            self.mov_r32_r32(dst, R14);
+        } else if disp == OFF_GPR + 24 {
+            self.mov_r32_r32(dst, RBP);
+        } else {
+            self.load_state_u32_mem(dst, disp);
+        }
+    }
+
+    /// `state_u32[disp] = src` (writes pinned `CR -> R15d` directly in host regs!)
+    fn store_state_u32(&mut self, disp: i32, src: u8) {
+        if disp == OFF_CR {
+            self.mov_r32_r32(R15, src);
+        } else {
+            self.store_state_u32_mem(disp, src);
+        }
     }
 
     fn mov_m64_imm64(&mut self, disp: i32, imm: u64) {
@@ -1309,24 +1509,20 @@ fn emit_ea_checks_rax(
     step_idx: u32,
     bails: &mut Vec<(usize, u32)>,
 ) {
-    // Check (ea >> 32) == 0
-    e.mov_r64_r64(R10, RAX);
-    e.shr_r64_imm8(R10, 32);
-    e.test_r64_r64(R10, R10);
+    // Check (ea >> 32) == 0: `mov r10d, eax` zero-extends into `r10`, then `cmp rax, r10`
+    e.mov_r32_r32(R10, RAX);
+    e.cmp_r64_r64(RAX, R10);
     let b1 = e.jcc_rel32(CC_NE);
     bails.push((b1, step_idx));
 
-    // Check cross-page for len > 1
+    // Check cross-page for len > 1 in a single instruction: `cmp ax, (0x10000 - len)`
     if len > 1 {
-        e.mov_r32_r32(R10, RAX);
-        e.and_r32_imm32(R10, 0xFFFF);
-        e.cmp_r32_imm32(R10, 0x10000 - len);
+        e.cmp_ax_imm16((0x10000 - len) as u16);
         let b2 = e.jcc_rel32(CC_A);
         bails.push((b2, step_idx));
     }
 
-    // Check page committed: pages[ea >> 16] != 0
-    e.mov_r32_r32(R10, RAX);
+    // Check page committed: `r10d` already holds `eax` -> `shr r10d, 16; cmp byte [r8 + r10], 0`
     e.shr_r32_imm8(R10, 16);
     e.cmp_page_zero();
     let b3 = e.jcc_rel32(CC_E);
@@ -1337,6 +1533,42 @@ fn emit_ea_checks_rax(
         e.cmp_active_res_zero();
         let b4 = e.jcc_rel32(CC_NE);
         bails.push((b4, step_idx));
+    }
+}
+
+/// Emits a direct chained block exit (or patchable chain site if `target_pc` isn't compiled yet).
+/// Assumes `RDI` has already been decremented by this block's step count.
+#[allow(clippy::too_many_arguments)]
+fn emit_chain_exit(
+    e: &mut X64Emitter,
+    target_pc: u64,
+    blocks: &HashMap<u32, CompiledBlock>,
+    arena_base: usize,
+    direct_jumps: &mut Vec<(usize, usize)>,
+    dispatch_jumps: &mut Vec<usize>,
+    exit_jumps: &mut Vec<usize>,
+    new_pending: &mut Vec<(u32, usize, usize, usize)>,
+) {
+    if (target_pc >> 32) == 0 {
+        let t32 = target_pc as u32;
+        if let Some(tb) = blocks.get(&t32).filter(|b| !b.entry.is_null()) {
+            let target_off = (tb.entry as usize) - arena_base;
+            e.cmp_r64_imm32(RDI, tb.max_steps as i32);
+            direct_jumps.push((e.jcc_rel32(CC_AE), target_off));
+            e.mov_m64_imm64(OFF_PC, target_pc);
+            exit_jumps.push(e.jmp_rel32_placeholder());
+            return;
+        }
+        // Emit patchable chain site: `cmp rdi, i32::MAX; jae 0; mov [rbx+OFF_PC], target; jmp dispatcher`
+        let cmp_imm_off = e.cmp_r64_imm32_placeholder(RDI, i32::MAX);
+        let jae_rel_off = e.jcc_rel32(CC_AE);
+        e.mov_m64_imm64(OFF_PC, target_pc);
+        let slow_jmp_off = e.jmp_rel32_placeholder();
+        dispatch_jumps.push(slow_jmp_off);
+        new_pending.push((t32, cmp_imm_off, jae_rel_off, slow_jmp_off));
+    } else {
+        e.mov_m64_imm64(OFF_PC, target_pc);
+        dispatch_jumps.push(e.jmp_rel32_placeholder());
     }
 }
 
@@ -1396,6 +1628,7 @@ fn lower_insn(
     dispatch_jumps: &mut Vec<usize>,
     exit_jumps: &mut Vec<usize>,
     direct_jumps: &mut Vec<(usize, usize)>,
+    new_pending: &mut Vec<(u32, usize, usize, usize)>,
     blocks: &HashMap<u32, CompiledBlock>,
     arena_base: usize,
 ) -> LowerResult {
@@ -1526,9 +1759,7 @@ fn lower_insn(
                     } else {
                         let expected = (bo & 0b01000) != 0;
                         let shift = (31 - (bi & 31)) as u8;
-                        e.load_state_u32(R10, OFF_CR);
-                        e.and_r32_imm32(R10, 1u32 << shift);
-                        e.cmp_r32_imm32(R10, 0);
+                        e.test_r32_imm32(R15, 1u32 << shift);
                         Some(e.jcc_rel32(if expected { CC_E } else { CC_NE }))
                     };
                     // Taken: if `rem_steps >= iter_steps` -> jump straight to `loop_top`!
@@ -1540,8 +1771,16 @@ fn lower_insn(
                     if let Some(patch_nt) = j_not_taken {
                         let nt_lbl = e.code.len();
                         e.patch_rel32(patch_nt, nt_lbl);
-                        e.mov_m64_imm64(OFF_PC, next_pc);
-                        dispatch_jumps.push(e.jmp_rel32_placeholder());
+                        emit_chain_exit(
+                            e,
+                            next_pc,
+                            blocks,
+                            arena_base,
+                            direct_jumps,
+                            dispatch_jumps,
+                            exit_jumps,
+                            new_pending,
+                        );
                     }
                     return LowerResult::EndBlock;
                 }
@@ -1549,31 +1788,61 @@ fn lower_insn(
             if lk {
                 e.mov_m64_imm64(OFF_LR, next_pc);
             }
-            e.mov_r64_imm64(RAX, next_pc);
-            e.mov_r64_imm64(RCX, target);
-            if !ignore_ctr {
-                e.load_state_u64(R10, OFF_CTR);
-                e.add_r64_imm32(R10, -1);
-                e.store_state_u64(OFF_CTR, R10);
-                e.test_r64_r64(R10, R10);
-                let want_zero = (bo & 0b00010) != 0;
-                e.cmov_r64_r64(if want_zero { CC_E } else { CC_NE }, RAX, RCX);
-            } else if ignore_cr {
-                e.mov_r64_r64(RAX, RCX);
-            } else {
-                let expected = (bo & 0b01000) != 0;
-                let shift = (31 - (bi & 31)) as u8;
-                e.load_state_u32(R10, OFF_CR);
-                e.and_r32_imm32(R10, 1u32 << shift);
-                e.cmp_r32_imm32(R10, 0);
-                e.cmov_r64_r64(if expected { CC_NE } else { CC_E }, RAX, RCX);
-            }
-            e.store_state_u64(OFF_PC, RAX);
             e.sub_r64_imm32(RDI, (step_idx + 1) as i32);
-            dispatch_jumps.push(e.jmp_rel32_placeholder());
+            if ignore_ctr && ignore_cr {
+                // Unconditional `bc` -> direct chain to `target`
+                emit_chain_exit(
+                    e,
+                    target,
+                    blocks,
+                    arena_base,
+                    direct_jumps,
+                    dispatch_jumps,
+                    exit_jumps,
+                    new_pending,
+                );
+            } else {
+                let j_taken = if !ignore_ctr {
+                    e.load_state_u64(R10, OFF_CTR);
+                    e.add_r64_imm32(R10, -1);
+                    e.store_state_u64(OFF_CTR, R10);
+                    e.test_r64_r64(R10, R10);
+                    let want_zero = (bo & 0b00010) != 0;
+                    e.jcc_rel32(if want_zero { CC_E } else { CC_NE })
+                } else {
+                    let expected = (bo & 0b01000) != 0;
+                    let shift = (31 - (bi & 31)) as u8;
+                    e.test_r32_imm32(R15, 1u32 << shift);
+                    e.jcc_rel32(if expected { CC_NE } else { CC_E })
+                };
+                // Not-taken path: direct chain to `next_pc`!
+                emit_chain_exit(
+                    e,
+                    next_pc,
+                    blocks,
+                    arena_base,
+                    direct_jumps,
+                    dispatch_jumps,
+                    exit_jumps,
+                    new_pending,
+                );
+                // Taken path: direct chain to `target`!
+                let taken_lbl = e.code.len();
+                e.patch_rel32(j_taken, taken_lbl);
+                emit_chain_exit(
+                    e,
+                    target,
+                    blocks,
+                    arena_base,
+                    direct_jumps,
+                    dispatch_jumps,
+                    exit_jumps,
+                    new_pending,
+                );
+            }
             LowerResult::EndBlock
         }
-        // b / bl / ba / bla (ends block -> direct block chain if target already compiled!)
+        // b / bl / ba / bla (ends block -> direct block chain with backpatching!)
         18 => {
             let li = sign_extend(u64::from(bits(insn, 6, 29)) << 2, 26);
             let aa = bits(insn, 30, 30) != 0;
@@ -1583,19 +1852,16 @@ fn lower_insn(
                 e.mov_m64_imm64(OFF_LR, next_pc);
             }
             e.sub_r64_imm32(RDI, (step_idx + 1) as i32);
-            if (target >> 32) == 0 {
-                let t32 = target as u32;
-                if let Some(tb) = blocks.get(&t32).filter(|b| !b.entry.is_null()) {
-                    let target_off = (tb.entry as usize) - arena_base;
-                    e.cmp_r64_imm32(RDI, tb.max_steps as i32);
-                    direct_jumps.push((e.jcc_rel32(CC_AE), target_off));
-                    e.mov_m64_imm64(OFF_PC, target);
-                    exit_jumps.push(e.jmp_rel32_placeholder());
-                    return LowerResult::EndBlock;
-                }
-            }
-            e.mov_m64_imm64(OFF_PC, target);
-            dispatch_jumps.push(e.jmp_rel32_placeholder());
+            emit_chain_exit(
+                e,
+                target,
+                blocks,
+                arena_base,
+                direct_jumps,
+                dispatch_jumps,
+                exit_jumps,
+                new_pending,
+            );
             LowerResult::EndBlock
         }
         // op 19: bclr / bcctr / CR logical ops

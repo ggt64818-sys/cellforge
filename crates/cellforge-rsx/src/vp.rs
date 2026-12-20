@@ -140,18 +140,44 @@ pub(crate) struct DecodedVpInsn {
 }
 
 /// Pre-decoded NV40 Vertex Program starting at a specific `start_pc`, with optional
-/// native x86-64 SSE2 JIT compilation.
+/// native x86-64 SSE2 JIT and Vulkan SPIR-V compilation.
 #[derive(Clone)]
 pub struct DecodedVp {
     insns: Vec<DecodedVpInsn>,
     max_reg_plus1: usize,
+    prog_hash: u64,
+    max_const_plus1: usize,
+    inputs_mask: u16,
     jit: Option<crate::vp_jit::VpJitFn>,
+    spirv: Option<std::sync::Arc<Vec<u32>>>,
 }
 
 impl DecodedVp {
+    #[inline]
+    pub fn prog_hash(&self) -> u64 {
+        self.prog_hash
+    }
+
+    #[inline]
+    pub fn max_const_plus1(&self) -> usize {
+        self.max_const_plus1
+    }
+
+    #[inline]
+    pub fn inputs_mask(&self) -> u16 {
+        self.inputs_mask
+    }
+
+    #[inline]
+    pub fn spirv(&self) -> Option<&std::sync::Arc<Vec<u32>>> {
+        self.spirv.as_ref()
+    }
+
     pub fn decode(program: &[[u32; 4]; VP_MAX_INSNS], start_pc: usize) -> Self {
         let mut insns = Vec::with_capacity(32);
         let mut max_reg_plus1 = 0usize;
+        let mut max_const_plus1 = 0usize;
+        let mut inputs_mask: u16 = (1 << 0) | (1 << 3) | (1 << 8);
         let mut pc = start_pc % VP_MAX_INSNS;
         let mut prog_hash = 0xcbf2_9ce4_8422_2325u64;
         for _ in 0..256 {
@@ -195,8 +221,20 @@ impl DecodedVp {
             let sca_tmp = if sca_tmp_raw < 32 { sca_tmp_raw } else { 0xFF };
 
             for s in [s0, s1, s2] {
-                if s.kind == SRC_TEMP {
-                    max_reg_plus1 = max_reg_plus1.max(s.idx as usize + 1);
+                match s.kind {
+                    SRC_TEMP => {
+                        max_reg_plus1 = max_reg_plus1.max(s.idx as usize + 1);
+                    }
+                    SRC_INPUT => {
+                        inputs_mask |= 1u16 << (s.idx & 15);
+                    }
+                    SRC_CONST_DIRECT => {
+                        max_const_plus1 = max_const_plus1.max((s.idx as usize + 1).min(VP_MAX_CONSTS));
+                    }
+                    SRC_CONST_INDEXED => {
+                        max_const_plus1 = VP_MAX_CONSTS;
+                    }
+                    _ => {}
                 }
             }
             if vec_tmp < 32 {
@@ -247,10 +285,20 @@ impl DecodedVp {
         } else {
             crate::vp_jit::try_compile_vp(prog_hash, &insns)
         };
+        let spirv = crate::vp_spirv::get_or_compile_vp_spirv(
+            prog_hash,
+            &insns,
+            max_reg_plus1.min(32),
+            inputs_mask,
+        );
         Self {
             insns,
             max_reg_plus1: max_reg_plus1.min(32),
+            prog_hash,
+            max_const_plus1: max_const_plus1.min(VP_MAX_CONSTS),
+            inputs_mask,
             jit,
+            spirv,
         }
     }
 

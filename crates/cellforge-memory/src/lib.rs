@@ -232,12 +232,22 @@ impl MemoryBus {
         self.check_range(addr, len)?;
         if !data.is_empty() {
             // SAFETY: `_guard` prevents concurrent `unmap_region` decommit, `check_range`
-            // verified every covered page is committed, and atomic byte stores avoid data-race UB.
-            let dst = unsafe {
-                slice::from_raw_parts(self.base.add(addr as usize).cast::<AtomicU8>(), data.len())
-            };
-            for (dst_b, &src_b) in dst.iter().zip(data.iter()) {
-                dst_b.store(src_b, Ordering::Relaxed);
+            // verified every covered page is committed, and atomic stores avoid data-race UB.
+            let mut i = 0usize;
+            let n = data.len();
+            let base_ptr = unsafe { self.base.add(addr as usize) };
+            while i < n && ((base_ptr as usize + i) & 7) != 0 {
+                unsafe { (*base_ptr.add(i).cast::<AtomicU8>()).store(data[i], Ordering::Relaxed) };
+                i += 1;
+            }
+            while i + 8 <= n {
+                let v = u64::from_ne_bytes(data[i..i + 8].try_into().unwrap());
+                unsafe { (*base_ptr.add(i).cast::<AtomicU64>()).store(v, Ordering::Relaxed) };
+                i += 8;
+            }
+            while i < n {
+                unsafe { (*base_ptr.add(i).cast::<AtomicU8>()).store(data[i], Ordering::Relaxed) };
+                i += 1;
             }
             self.reservations.invalidate_range(addr, len);
         }

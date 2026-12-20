@@ -243,13 +243,19 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
                 args[0]
             };
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
-            let has_other_ready = kernel
-                .threads
-                .threads
-                .iter()
-                .any(|(&other_tid, t)| other_tid != tid && t.status == ThreadStatus::Ready);
-            if has_other_ready && usec > 0 {
-                let wait_steps = usec.saturating_mul(50).clamp(5_000, 2_000_000);
+            let has_other_active = kernel.threads.threads.iter().any(|(&other_tid, t)| {
+                other_tid != tid
+                    && matches!(
+                        t.status,
+                        ThreadStatus::Ready | ThreadStatus::Blocked(WaitReason::LwCondTimed { .. })
+                    )
+            });
+            if has_other_active {
+                let wait_steps = if usec > 0 {
+                    usec.saturating_mul(200).clamp(50_000, 2_000_000)
+                } else {
+                    20_000
+                };
                 kernel.threads.block_current(WaitReason::LwCondTimed {
                     addr: 0xFFFF_FFFD,
                     wake_step: kernel.current_step.saturating_add(wait_steps),

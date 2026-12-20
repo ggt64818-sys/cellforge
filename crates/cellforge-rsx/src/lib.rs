@@ -5,9 +5,11 @@ pub mod spirv;
 pub mod texture;
 pub mod vp;
 pub mod vp_jit;
+pub mod vp_spirv;
 pub mod vulkan;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use cellforge_memory::{MemoryBus, MemoryError};
 use thiserror::Error;
@@ -62,17 +64,61 @@ pub struct HwTexKey {
     pub wrap_t: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HwBlendMode {
     Opaque,
     Alpha,
     Additive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuTopology {
+    Triangles,
+    TriangleStrip,
+}
+
+/// 16-byte `std430` vertex attribute stream descriptor read by GPU NV40 VP SPIR-V shaders.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuAttrDesc {
+    pub byte_offset: u32,
+    pub stride: u32,
+    pub vtype: u32,
+    pub size: u32,
+}
+
+/// 320-byte `std430` per-draw uniform read by GPU NV40 VP SPIR-V shaders from `set 2, binding 2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GpuDrawUniform {
+    pub attrs: [GpuAttrDesc; 16],
+    pub viewport_scale: [f32; 4],
+    pub viewport_offset: [f32; 4],
+    pub screen_and_flags: [f32; 4],
+    pub const_base: u32,
+    pub min_vertex: u32,
+    pub vp_output_mask: u32,
+    pub _pad: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum HwDrawKind {
+    Cpu {
+        first_vertex: u32,
+        vertex_count: u32,
+    },
+    GpuVp {
+        vp_hash: u64,
+        draw_uniform_idx: u32,
+        first_index: u32,
+        index_count: u32,
+        topology: GpuTopology,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct HwDrawCmd {
-    pub first_vertex: u32,
-    pub vertex_count: u32,
+    pub kind: HwDrawKind,
     pub tex_key: Option<HwTexKey>,
     pub mask_tex_key: Option<HwTexKey>,
     pub blend: HwBlendMode,
@@ -88,6 +134,12 @@ pub struct HwFrame {
     pub vertices: Vec<HwVertex>,
     pub draws: Vec<HwDrawCmd>,
     pub new_textures: Vec<(HwTexKey, Vec<u8>)>,
+    /// GPU NV40 VP SSBO payloads for `HwDrawKind::GpuVp` draws in this frame.
+    pub gpu_consts: Vec<[f32; 4]>,
+    pub gpu_data: Vec<u32>,
+    pub gpu_indices: Vec<u32>,
+    pub gpu_uniforms: Vec<GpuDrawUniform>,
+    pub gpu_shaders: Vec<(u64, Arc<Vec<u32>>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +218,7 @@ pub struct RsxEngine {
     pub vtx_cache_vals: Box<[raster::RsxVertex; 256]>,
     pub vtx_cache_epoch: u32,
     pub pending_index_runs: Vec<(u32, u32)>,
+    pub pending_array_runs: Vec<(u32, u32)>,
     pub inline_words: Vec<u32>,
     pub fp_program_offset: u32,
     pub fp_program_loc: u8,
@@ -219,11 +272,22 @@ pub struct RsxEngine {
     pub prof_vp_ns: u64,
     // Hardware Vulkan RSX command recorder (active in windowed GPU mode)
     pub hw_vulkan: bool,
+    pub gpu_vp_disabled: bool,
     pub hw_clear_color: [f32; 4],
     pub hw_vertices: Vec<HwVertex>,
     pub hw_draws: Vec<HwDrawCmd>,
     pub hw_uploaded_textures: HashSet<HwTexKey>,
     pub hw_pending_textures: Vec<(HwTexKey, Vec<u8>)>,
+    // Per-frame GPU NV40 VP SSBO staging buffers
+    pub gpu_consts: Vec<[f32; 4]>,
+    pub gpu_data: Vec<u32>,
+    pub gpu_indices: Vec<u32>,
+    pub gpu_uniforms: Vec<GpuDrawUniform>,
+    pub gpu_uploaded_shaders: HashSet<u64>,
+    pub gpu_pending_shaders: Vec<(u64, Arc<Vec<u32>>)>,
+    pub gpu_consts_dirty: bool,
+    pub gpu_last_const_base: u32,
+    pub gpu_last_const_len: usize,
 }
 
 impl Default for RsxEngine {
@@ -284,6 +348,7 @@ impl RsxEngine {
             vtx_cache_vals: Box::new([raster::RsxVertex::default(); 256]),
             vtx_cache_epoch: 1,
             pending_index_runs: Vec::new(),
+            pending_array_runs: Vec::new(),
             inline_words: Vec::new(),
             fp_program_offset: 0,
             fp_program_loc: 0,
@@ -334,11 +399,21 @@ impl RsxEngine {
             prof_blit_ns: 0,
             prof_vp_ns: 0,
             hw_vulkan: false,
+            gpu_vp_disabled: std::env::var_os("CELLFORGE_NO_GPU_VP").is_some(),
             hw_clear_color: [0.0, 0.0, 0.0, 1.0],
             hw_vertices: Vec::new(),
             hw_draws: Vec::new(),
             hw_uploaded_textures: HashSet::new(),
             hw_pending_textures: Vec::new(),
+            gpu_consts: Vec::new(),
+            gpu_data: Vec::new(),
+            gpu_indices: Vec::new(),
+            gpu_uniforms: Vec::new(),
+            gpu_uploaded_shaders: HashSet::new(),
+            gpu_pending_shaders: Vec::new(),
+            gpu_consts_dirty: true,
+            gpu_last_const_base: 0,
+            gpu_last_const_len: 0,
         }
     }
 
@@ -400,10 +475,17 @@ impl RsxEngine {
                 width: buf.width,
                 height: buf.height,
                 clear_color: self.hw_clear_color,
-                vertices: std::mem::take(&mut self.hw_vertices),
-                draws: std::mem::take(&mut self.hw_draws),
+                vertices: std::mem::replace(&mut self.hw_vertices, Vec::with_capacity(4096)),
+                draws: std::mem::replace(&mut self.hw_draws, Vec::with_capacity(512)),
                 new_textures: std::mem::take(&mut self.hw_pending_textures),
+                gpu_consts: std::mem::replace(&mut self.gpu_consts, Vec::with_capacity(8192)),
+                gpu_data: std::mem::replace(&mut self.gpu_data, Vec::with_capacity(262_144)),
+                gpu_indices: std::mem::replace(&mut self.gpu_indices, Vec::with_capacity(131_072)),
+                gpu_uniforms: std::mem::replace(&mut self.gpu_uniforms, Vec::with_capacity(512)),
+                gpu_shaders: std::mem::take(&mut self.gpu_pending_shaders),
             };
+            self.gpu_consts_dirty = true;
+            self.gpu_last_const_len = 0;
             (Vec::new(), Some(hw))
         } else if self.hw_vulkan && !self.hw_uploaded_textures.is_empty() {
             // Hardware Vulkan is active, and this flip landed on a FIFO wrap with 0 new draws:
@@ -414,6 +496,12 @@ impl RsxEngine {
             // Clear any unused hw buffers when falling back to software scanout (e.g. boot screen)
             self.hw_vertices.clear();
             self.hw_draws.clear();
+            self.gpu_consts.clear();
+            self.gpu_data.clear();
+            self.gpu_indices.clear();
+            self.gpu_uniforms.clear();
+            self.gpu_consts_dirty = true;
+            self.gpu_last_const_len = 0;
             let mut rgba = vec![0u8; (buf.width as usize) * (buf.height as usize) * 4];
             let w_usize = buf.width as usize;
             let pitch_usize = buf.pitch as usize;

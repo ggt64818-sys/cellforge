@@ -201,11 +201,14 @@ impl Lv2Kernel {
     }
 
     pub fn tick_timers(&mut self, step: u64) {
-        self.current_step = step;
+        if step > self.current_step {
+            self.current_step = step;
+        }
+        let now = self.current_step;
         let mut to_wake: Vec<(u64, u32)> = Vec::new();
         for (&tid, t) in &self.threads.threads {
             if let ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step }) = t.status {
-                if step >= wake_step {
+                if now >= wake_step {
                     to_wake.push((tid, addr));
                 }
             }
@@ -223,7 +226,8 @@ impl Lv2Kernel {
         }
     }
 
-    /// If all live threads are blocked on timed LwConds, wake the earliest one to avoid false deadlock.
+    /// If all live threads are blocked on timed LwConds, fast-forward `current_step` to the
+    /// earliest `wake_step` and wake every thread due at that instant (prevents spin-sleep starvation!).
     pub fn wake_earliest_timed_waiter(&mut self) -> bool {
         let earliest = self
             .threads
@@ -236,7 +240,10 @@ impl Lv2Kernel {
                 _ => None,
             })
             .min_by_key(|&(w, _, _)| w);
-        if let Some((_, tid, addr)) = earliest {
+        if let Some((wake_step, tid, addr)) = earliest {
+            if wake_step > self.current_step {
+                self.current_step = wake_step;
+            }
             if addr < 0xFFFF_FFFC {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT

@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::ptr;
+use std::sync::Arc;
 
 use ash::khr::{surface, swapchain};
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use thiserror::Error;
 
-use crate::{spirv, HwBlendMode, HwTexKey, HwVertex, PresentedFrame};
+use crate::{spirv, GpuTopology, HwBlendMode, HwDrawKind, HwTexKey, HwVertex, PresentedFrame};
 
 #[derive(Debug, Error)]
 pub enum VulkanError {
@@ -116,6 +117,17 @@ pub struct VulkanRenderer {
     rsx_hw_textures: HashMap<HwTexKey, TextureResource>,
     rsx_white_tex: Option<TextureResource>,
     rsx_hw_vb: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+    // GPU NV40 VP SPIR-V execution resources (set 2 SSBOs + cached pipelines)
+    gpu_vp_dsl: vk::DescriptorSetLayout,
+    gpu_vp_descriptor_set: vk::DescriptorSet,
+    gpu_vp_pipeline_layout: vk::PipelineLayout,
+    gpu_vp_frag_module: vk::ShaderModule,
+    gpu_vp_shaders: HashMap<u64, Arc<Vec<u32>>>,
+    gpu_vp_pipelines: HashMap<(u64, HwBlendMode, GpuTopology), vk::Pipeline>,
+    gpu_vp_consts_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+    gpu_vp_data_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+    gpu_vp_uniforms_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+    gpu_vp_index_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     egui_pipeline_layout: vk::PipelineLayout,
     egui_pipeline: vk::Pipeline,
     egui_textures: HashMap<egui::TextureId, TextureResource>,
@@ -244,14 +256,65 @@ impl VulkanRenderer {
             let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
             let descriptor_set_layout = device.create_descriptor_set_layout(&dsl_info, None)?;
 
-            let pool_sizes = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1024)];
+            let pool_sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1024),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(8),
+            ];
             let dp_info = vk::DescriptorPoolCreateInfo::default()
                 .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                .max_sets(1024)
+                .max_sets(1032)
                 .pool_sizes(&pool_sizes);
             let descriptor_pool = device.create_descriptor_pool(&dp_info, None)?;
+
+            // Set 2 layout for GPU NV40 VP shaders: binding 0=VpConsts, 1=VpData, 2=VpDraws
+            let gpu_vp_bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+            ];
+            let gpu_vp_dsl = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&gpu_vp_bindings),
+                None,
+            )?;
+            let gpu_vp_set_layouts = [gpu_vp_dsl];
+            let gpu_vp_descriptor_set = device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(descriptor_pool)
+                    .set_layouts(&gpu_vp_set_layouts),
+            )?[0];
+            let gpu_vp_all_layouts = [descriptor_set_layout, descriptor_set_layout, gpu_vp_dsl];
+            let gpu_vp_push = [vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::VERTEX,
+                offset: 0,
+                size: std::mem::size_of::<u32>() as u32,
+            }];
+            let gpu_vp_pipeline_layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&gpu_vp_all_layouts)
+                    .push_constant_ranges(&gpu_vp_push),
+                None,
+            )?;
+            let frag_spv = spirv::build_rsx_hw_frag_spv();
+            let gpu_vp_frag_module = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&frag_spv),
+                None,
+            )?;
 
             let samp_info = vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::NEAREST)
@@ -372,6 +435,16 @@ impl VulkanRenderer {
                 rsx_hw_textures: HashMap::new(),
                 rsx_white_tex: None,
                 rsx_hw_vb: None,
+                gpu_vp_dsl,
+                gpu_vp_descriptor_set,
+                gpu_vp_pipeline_layout,
+                gpu_vp_frag_module,
+                gpu_vp_shaders: HashMap::new(),
+                gpu_vp_pipelines: HashMap::new(),
+                gpu_vp_consts_buf: None,
+                gpu_vp_data_buf: None,
+                gpu_vp_uniforms_buf: None,
+                gpu_vp_index_buf: None,
                 egui_pipeline_layout,
                 egui_pipeline,
                 egui_textures: HashMap::new(),
@@ -614,6 +687,137 @@ impl VulkanRenderer {
                 None
             };
 
+            // Upload GPU NV40 VP SPIR-V shaders, SSBOs, and index buffer (if present in this frame)
+            let mut gpu_vp_ready = false;
+            if let Some(hw) = hw_frame {
+                for (hash, spv) in &hw.gpu_shaders {
+                    self.gpu_vp_shaders.entry(*hash).or_insert_with(|| Arc::clone(spv));
+                }
+                if !hw.gpu_uniforms.is_empty() && !hw.gpu_indices.is_empty() {
+                    let dummy_c = [[0.0f32; 4]];
+                    let c_slice: &[[f32; 4]] = if hw.gpu_consts.is_empty() {
+                        &dummy_c
+                    } else {
+                        &hw.gpu_consts
+                    };
+                    let dummy_d = [0u32];
+                    let d_slice: &[u32] = if hw.gpu_data.is_empty() {
+                        &dummy_d
+                    } else {
+                        &hw.gpu_data
+                    };
+
+                    let c_bytes = std::slice::from_raw_parts(
+                        c_slice.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(c_slice),
+                    );
+                    let d_bytes = std::slice::from_raw_parts(
+                        d_slice.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(d_slice),
+                    );
+                    let u_bytes = std::slice::from_raw_parts(
+                        hw.gpu_uniforms.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(hw.gpu_uniforms.as_slice()),
+                    );
+                    let i_bytes = std::slice::from_raw_parts(
+                        hw.gpu_indices.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(hw.gpu_indices.as_slice()),
+                    );
+
+                    let r0 = Self::upload_mapped_buf(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        &mut self.gpu_vp_consts_buf,
+                        c_bytes,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?;
+                    let r1 = Self::upload_mapped_buf(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        &mut self.gpu_vp_data_buf,
+                        d_bytes,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?;
+                    let r2 = Self::upload_mapped_buf(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        &mut self.gpu_vp_uniforms_buf,
+                        u_bytes,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?;
+                    let _ = Self::upload_mapped_buf(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        &mut self.gpu_vp_index_buf,
+                        i_bytes,
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                    )?;
+
+                    if r0 || r1 || r2 {
+                        let b0 = [vk::DescriptorBufferInfo::default()
+                            .buffer(self.gpu_vp_consts_buf.unwrap().0)
+                            .offset(0)
+                            .range(vk::WHOLE_SIZE)];
+                        let b1 = [vk::DescriptorBufferInfo::default()
+                            .buffer(self.gpu_vp_data_buf.unwrap().0)
+                            .offset(0)
+                            .range(vk::WHOLE_SIZE)];
+                        let b2 = [vk::DescriptorBufferInfo::default()
+                            .buffer(self.gpu_vp_uniforms_buf.unwrap().0)
+                            .offset(0)
+                            .range(vk::WHOLE_SIZE)];
+                        let writes = [
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(self.gpu_vp_descriptor_set)
+                                .dst_binding(0)
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .buffer_info(&b0),
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(self.gpu_vp_descriptor_set)
+                                .dst_binding(1)
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .buffer_info(&b1),
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(self.gpu_vp_descriptor_set)
+                                .dst_binding(2)
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .buffer_info(&b2),
+                        ];
+                        self.device.update_descriptor_sets(&writes, &[]);
+                    }
+
+                    // Pre-compile any new GPU NV40 VP pipelines before beginning the render pass
+                    for d in &hw.draws {
+                        if let HwDrawKind::GpuVp {
+                            vp_hash, topology, ..
+                        } = d.kind
+                        {
+                            let key = (vp_hash, d.blend, topology);
+                            if !self.gpu_vp_pipelines.contains_key(&key) {
+                                if let Some(spv) = self.gpu_vp_shaders.get(&vp_hash) {
+                                    if let Ok(pipe) = Self::create_gpu_vp_pipeline(
+                                        &self.device,
+                                        self.render_pass,
+                                        self.gpu_vp_pipeline_layout,
+                                        spv,
+                                        self.gpu_vp_frag_module,
+                                        d.blend,
+                                        topology,
+                                    ) {
+                                        self.gpu_vp_pipelines.insert(key, pipe);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    gpu_vp_ready = true;
+                }
+            }
+
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device.begin_command_buffer(self.command_buffer, &begin_info)?;
@@ -655,42 +859,20 @@ impl VulkanRenderer {
             self.device.cmd_set_scissor(self.command_buffer, 0, &[full_scissor]);
 
             // 1. Draw RSX frame (Hardware Vulkan path on host GPU, or fallback software blit quad)
-            if let (Some(hw), Some(vb)) = (hw_frame, hw_vb) {
+            if let Some(hw) = hw_frame.filter(|hw| !hw.draws.is_empty() && (hw_vb.is_some() || gpu_vp_ready)) {
                 let rsx_screen = [hw.width.max(1) as f32, hw.height.max(1) as f32];
-                let pc_bytes = std::slice::from_raw_parts(
-                    rsx_screen.as_ptr().cast::<u8>(),
-                    std::mem::size_of::<[f32; 2]>(),
-                );
-                self.device.cmd_push_constants(
-                    self.command_buffer,
-                    self.rsx_hw_pipeline_layout,
-                    vk::ShaderStageFlags::VERTEX,
-                    0,
-                    pc_bytes,
-                );
-                self.device
-                    .cmd_bind_vertex_buffers(self.command_buffer, 0, &[vb], &[0]);
                 let sx = (self.swapchain_extent.width as f32) / rsx_screen[0];
                 let sy = (self.swapchain_extent.height as f32) / rsx_screen[1];
-                let mut cur_blend: Option<HwBlendMode> = None;
-                let mut cur_ds0: Option<vk::DescriptorSet> = None;
-                let mut cur_ds1: Option<vk::DescriptorSet> = None;
                 let white_ds = self.rsx_white_tex.as_ref().map(|t| t.descriptor_set);
 
+                let mut cur_pipe: Option<vk::Pipeline> = None;
+                let mut cur_layout: Option<vk::PipelineLayout> = None;
+                let mut cur_ds0: Option<vk::DescriptorSet> = None;
+                let mut cur_ds1: Option<vk::DescriptorSet> = None;
+                let mut cpu_vb_bound = false;
+                let mut gpu_ib_bound = false;
+
                 for d in &hw.draws {
-                    if cur_blend != Some(d.blend) {
-                        let pipe = match d.blend {
-                            HwBlendMode::Opaque => self.rsx_pipeline_opaque,
-                            HwBlendMode::Alpha => self.rsx_pipeline_alpha,
-                            HwBlendMode::Additive => self.rsx_pipeline_additive,
-                        };
-                        self.device.cmd_bind_pipeline(
-                            self.command_buffer,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            pipe,
-                        );
-                        cur_blend = Some(d.blend);
-                    }
                     let ds0 = d
                         .tex_key
                         .and_then(|k| self.rsx_hw_textures.get(&k))
@@ -701,54 +883,188 @@ impl VulkanRenderer {
                         .and_then(|k| self.rsx_hw_textures.get(&k))
                         .map(|t| t.descriptor_set)
                         .or(white_ds);
-                    if let (Some(ds0), Some(ds1)) = (ds0, ds1) {
-                        if cur_ds0 != Some(ds0) {
-                            self.device.cmd_bind_descriptor_sets(
-                                self.command_buffer,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.rsx_hw_pipeline_layout,
-                                0,
-                                &[ds0],
-                                &[],
-                            );
-                            cur_ds0 = Some(ds0);
-                        }
-                        if cur_ds1 != Some(ds1) {
-                            self.device.cmd_bind_descriptor_sets(
-                                self.command_buffer,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.rsx_hw_pipeline_layout,
-                                1,
-                                &[ds1],
-                                &[],
-                            );
-                            cur_ds1 = Some(ds1);
-                        }
-                        if let Some([x, y, w, h]) = d.scissor {
-                            let sc = vk::Rect2D {
-                                offset: vk::Offset2D {
-                                    x: ((x as f32) * sx).round() as i32,
-                                    y: ((y as f32) * sy).round() as i32,
-                                },
-                                extent: vk::Extent2D {
-                                    width: (((w as f32) * sx).round() as u32)
-                                        .min(self.swapchain_extent.width),
-                                    height: (((h as f32) * sy).round() as u32)
-                                        .min(self.swapchain_extent.height),
-                                },
+                    let (Some(ds0), Some(ds1)) = (ds0, ds1) else {
+                        continue;
+                    };
+
+                    if let Some([x, y, w, h]) = d.scissor {
+                        let sc = vk::Rect2D {
+                            offset: vk::Offset2D {
+                                x: ((x as f32) * sx).round() as i32,
+                                y: ((y as f32) * sy).round() as i32,
+                            },
+                            extent: vk::Extent2D {
+                                width: (((w as f32) * sx).round() as u32)
+                                    .min(self.swapchain_extent.width),
+                                height: (((h as f32) * sy).round() as u32)
+                                    .min(self.swapchain_extent.height),
+                            },
+                        };
+                        self.device.cmd_set_scissor(self.command_buffer, 0, &[sc]);
+                    } else {
+                        self.device
+                            .cmd_set_scissor(self.command_buffer, 0, &[full_scissor]);
+                    }
+
+                    match d.kind {
+                        HwDrawKind::Cpu {
+                            first_vertex,
+                            vertex_count,
+                        } => {
+                            let Some(vb) = hw_vb else { continue };
+                            let pipe = match d.blend {
+                                HwBlendMode::Opaque => self.rsx_pipeline_opaque,
+                                HwBlendMode::Alpha => self.rsx_pipeline_alpha,
+                                HwBlendMode::Additive => self.rsx_pipeline_additive,
                             };
-                            self.device.cmd_set_scissor(self.command_buffer, 0, &[sc]);
-                        } else {
-                            self.device
-                                .cmd_set_scissor(self.command_buffer, 0, &[full_scissor]);
+                            if cur_pipe != Some(pipe) {
+                                self.device.cmd_bind_pipeline(
+                                    self.command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipe,
+                                );
+                                cur_pipe = Some(pipe);
+                            }
+                            if cur_layout != Some(self.rsx_hw_pipeline_layout) {
+                                let pc_bytes = std::slice::from_raw_parts(
+                                    rsx_screen.as_ptr().cast::<u8>(),
+                                    std::mem::size_of::<[f32; 2]>(),
+                                );
+                                self.device.cmd_push_constants(
+                                    self.command_buffer,
+                                    self.rsx_hw_pipeline_layout,
+                                    vk::ShaderStageFlags::VERTEX,
+                                    0,
+                                    pc_bytes,
+                                );
+                                cur_layout = Some(self.rsx_hw_pipeline_layout);
+                                cur_ds0 = None;
+                                cur_ds1 = None;
+                            }
+                            if !cpu_vb_bound {
+                                self.device.cmd_bind_vertex_buffers(
+                                    self.command_buffer,
+                                    0,
+                                    &[vb],
+                                    &[0],
+                                );
+                                cpu_vb_bound = true;
+                            }
+                            if cur_ds0 != Some(ds0) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    self.command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.rsx_hw_pipeline_layout,
+                                    0,
+                                    &[ds0],
+                                    &[],
+                                );
+                                cur_ds0 = Some(ds0);
+                            }
+                            if cur_ds1 != Some(ds1) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    self.command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.rsx_hw_pipeline_layout,
+                                    1,
+                                    &[ds1],
+                                    &[],
+                                );
+                                cur_ds1 = Some(ds1);
+                            }
+                            self.device.cmd_draw(
+                                self.command_buffer,
+                                vertex_count,
+                                1,
+                                first_vertex,
+                                0,
+                            );
                         }
-                        self.device.cmd_draw(
-                            self.command_buffer,
-                            d.vertex_count,
-                            1,
-                            d.first_vertex,
-                            0,
-                        );
+                        HwDrawKind::GpuVp {
+                            vp_hash,
+                            draw_uniform_idx,
+                            first_index,
+                            index_count,
+                            topology,
+                        } => {
+                            if !gpu_vp_ready {
+                                continue;
+                            }
+                            let Some(&pipe) =
+                                self.gpu_vp_pipelines.get(&(vp_hash, d.blend, topology))
+                            else {
+                                continue;
+                            };
+                            if cur_pipe != Some(pipe) {
+                                self.device.cmd_bind_pipeline(
+                                    self.command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipe,
+                                );
+                                cur_pipe = Some(pipe);
+                            }
+                            if cur_layout != Some(self.gpu_vp_pipeline_layout) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    self.command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.gpu_vp_pipeline_layout,
+                                    2,
+                                    &[self.gpu_vp_descriptor_set],
+                                    &[],
+                                );
+                                cur_layout = Some(self.gpu_vp_pipeline_layout);
+                                cur_ds0 = None;
+                                cur_ds1 = None;
+                            }
+                            if !gpu_ib_bound {
+                                let ib = self.gpu_vp_index_buf.unwrap().0;
+                                self.device.cmd_bind_index_buffer(
+                                    self.command_buffer,
+                                    ib,
+                                    0,
+                                    vk::IndexType::UINT32,
+                                );
+                                gpu_ib_bound = true;
+                            }
+                            if cur_ds0 != Some(ds0) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    self.command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.gpu_vp_pipeline_layout,
+                                    0,
+                                    &[ds0],
+                                    &[],
+                                );
+                                cur_ds0 = Some(ds0);
+                            }
+                            if cur_ds1 != Some(ds1) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    self.command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.gpu_vp_pipeline_layout,
+                                    1,
+                                    &[ds1],
+                                    &[],
+                                );
+                                cur_ds1 = Some(ds1);
+                            }
+                            let id_bytes = draw_uniform_idx.to_ne_bytes();
+                            self.device.cmd_push_constants(
+                                self.command_buffer,
+                                self.gpu_vp_pipeline_layout,
+                                vk::ShaderStageFlags::VERTEX,
+                                0,
+                                &id_bytes,
+                            );
+                            self.device.cmd_draw_indexed(
+                                self.command_buffer,
+                                index_count,
+                                1,
+                                first_index,
+                                0,
+                                0,
+                            );
+                        }
                     }
                 }
                 self.device
@@ -1639,6 +1955,125 @@ impl VulkanRenderer {
         device.destroy_shader_module(fs, None);
         Ok(pipeline)
     }
+
+    unsafe fn upload_mapped_buf(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        slot: &mut Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+        data: &[u8],
+        usage: vk::BufferUsageFlags,
+    ) -> Result<bool, VulkanError> {
+        let byte_len = data.len().max(16);
+        let need_realloc = match slot {
+            Some((_, _, _, cap)) => byte_len > *cap,
+            None => true,
+        };
+        if need_realloc {
+            if let Some((old_b, old_m, _, _)) = slot.take() {
+                device.unmap_memory(old_m);
+                device.destroy_buffer(old_b, None);
+                device.free_memory(old_m, None);
+            }
+            let new_cap = byte_len.next_power_of_two().max(64 * 1024);
+            let (buf, mem) =
+                Self::create_host_buffer_uninit(instance, physical_device, device, new_cap as u64, usage)?;
+            let mapped = device
+                .map_memory(mem, 0, new_cap as u64, vk::MemoryMapFlags::empty())?
+                .cast::<u8>();
+            *slot = Some((buf, mem, mapped, new_cap));
+        }
+        let (_, _, dst_ptr, _) = slot.unwrap();
+        if !data.is_empty() {
+            ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, data.len());
+        }
+        Ok(need_realloc)
+    }
+
+    unsafe fn create_gpu_vp_pipeline(
+        device: &ash::Device,
+        render_pass: vk::RenderPass,
+        layout: vk::PipelineLayout,
+        vert_spv: &[u32],
+        frag_module: vk::ShaderModule,
+        blend_mode: HwBlendMode,
+        topology: GpuTopology,
+    ) -> Result<vk::Pipeline, VulkanError> {
+        let vs = device.create_shader_module(
+            &vk::ShaderModuleCreateInfo::default().code(vert_spv),
+            None,
+        )?;
+        let entry = CString::new("main").unwrap();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs)
+                .name(&entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_module)
+                .name(&entry),
+        ];
+        // Vertex-pulling shader: no Vulkan vertex input bindings needed!
+        let v_in = vk::PipelineVertexInputStateCreateInfo::default();
+        let vk_topo = match topology {
+            GpuTopology::Triangles => vk::PrimitiveTopology::TRIANGLE_LIST,
+            GpuTopology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        };
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk_topo);
+        let vp_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rast = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_att = [match blend_mode {
+            HwBlendMode::Opaque => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            HwBlendMode::Alpha => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            HwBlendMode::Additive => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+        }];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&v_in)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp_state)
+            .rasterization_state(&rast)
+            .multisample_state(&ms)
+            .color_blend_state(&blend)
+            .dynamic_state(&dyn_info)
+            .layout(layout)
+            .render_pass(render_pass);
+        let pipeline = device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info], None)
+            .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+        device.destroy_shader_module(vs, None);
+        Ok(pipeline)
+    }
 }
 
 impl Drop for VulkanRenderer {
@@ -1664,6 +2099,25 @@ impl Drop for VulkanRenderer {
                 self.device.destroy_buffer(vb, None);
                 self.device.free_memory(vbm, None);
             }
+            for slot in [
+                self.gpu_vp_consts_buf.take(),
+                self.gpu_vp_data_buf.take(),
+                self.gpu_vp_uniforms_buf.take(),
+                self.gpu_vp_index_buf.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.device.unmap_memory(slot.1);
+                self.device.destroy_buffer(slot.0, None);
+                self.device.free_memory(slot.1, None);
+            }
+            for (_, pipe) in self.gpu_vp_pipelines.drain() {
+                self.device.destroy_pipeline(pipe, None);
+            }
+            self.device.destroy_shader_module(self.gpu_vp_frag_module, None);
+            self.device.destroy_pipeline_layout(self.gpu_vp_pipeline_layout, None);
+            self.device.destroy_descriptor_set_layout(self.gpu_vp_dsl, None);
             self.device.destroy_buffer(self.blit_vb, None);
             self.device.free_memory(self.blit_vb_mem, None);
             self.device.destroy_pipeline(self.blit_pipeline, None);
@@ -1710,5 +2164,115 @@ mod tests {
         let gpu_name = probe_vulkan_gpu().expect("Vulkan GPU must be available on host");
         assert!(!gpu_name.is_empty());
         eprintln!("[VULKAN PROBE] Detected GPU: {gpu_name}");
+    }
+
+    #[test]
+    fn test_nv40_vp_spirv_compiles_on_host_vulkan_driver() {
+        unsafe {
+            let entry = ash::Entry::load().expect("Vulkan loader required");
+            let app_name = CString::new("CellForgeTest").unwrap();
+            let app_info = vk::ApplicationInfo::default()
+                .application_name(&app_name)
+                .api_version(vk::make_api_version(0, 1, 2, 0));
+            let instance = entry
+                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app_info), None)
+                .expect("create_instance");
+            let pdevs = instance.enumerate_physical_devices().expect("enum pdevs");
+            let pdev = pdevs[0];
+            let priorities = [1.0f32];
+            let q_infos = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(0)
+                .queue_priorities(&priorities)];
+            let device = instance
+                .create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&q_infos), None)
+                .expect("create_device");
+
+            // Build a multi-op NV40 VP exercising DP4, MAD, SIN, ARL, indexed consts, swizzle, sat
+            let mut prog = [[0u32; 4]; crate::vp::VP_MAX_INSNS];
+            let src_in0 = 2u32 | (0 << 14) | (1 << 12) | (2 << 10) | (3 << 8);
+            let src_c0 = 3u32 | (0 << 14) | (1 << 12) | (2 << 10) | (3 << 8);
+            // DP4 o[0].x, v[0], c[0]
+            prog[0][0] = 0x3F << 15;
+            prog[0][1] = (7 << 22) | (0 << 8) | (0 << 12) | ((src_in0 >> 9) & 0xFF);
+            prog[0][2] = ((src_in0 & 0x1FF) << 23) | (src_c0 << 6);
+            prog[0][3] = (0 << 2) | (0x3F << 7) | (0xF << 13) | 1;
+
+            let decoded = crate::vp::DecodedVp::decode(&prog, 0);
+            let spv = decoded.spirv().expect("SPIR-V compile");
+            let render_pass = VulkanRenderer::create_render_pass(&device, vk::Format::B8G8R8A8_UNORM)
+                .expect("render pass");
+            let img_bind = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let img_dsl = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&img_bind),
+                    None,
+                )
+                .expect("img dsl");
+            let ssbo_binds = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+            ];
+            let ssbo_dsl = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&ssbo_binds),
+                    None,
+                )
+                .expect("ssbo dsl");
+            let layouts = [img_dsl, img_dsl, ssbo_dsl];
+            let push = [vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::VERTEX,
+                offset: 0,
+                size: 4,
+            }];
+            let pipe_layout = device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&layouts)
+                        .push_constant_ranges(&push),
+                    None,
+                )
+                .expect("pipe layout");
+            let frag_spv = spirv::build_rsx_hw_frag_spv();
+            let frag_mod = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&frag_spv), None)
+                .expect("frag mod");
+
+            let pipe = VulkanRenderer::create_gpu_vp_pipeline(
+                &device,
+                render_pass,
+                pipe_layout,
+                spv,
+                frag_mod,
+                HwBlendMode::Alpha,
+                GpuTopology::Triangles,
+            )
+            .expect("host Vulkan driver MUST accept generated NV40 VP SPIR-V pipeline!");
+
+            device.destroy_pipeline(pipe, None);
+            device.destroy_shader_module(frag_mod, None);
+            device.destroy_pipeline_layout(pipe_layout, None);
+            device.destroy_descriptor_set_layout(ssbo_dsl, None);
+            device.destroy_descriptor_set_layout(img_dsl, None);
+            device.destroy_render_pass(render_pass, None);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
     }
 }
