@@ -78,6 +78,10 @@ pub struct Lv2Kernel {
     pub next_tls_addr: u32,
     pub(crate) spurs_jobchain_attrs: HashMap<u32, (u32, String)>,
     pub(crate) spurs_jobchains: HashMap<u32, (u32, String, bool)>,
+    pub bench_prof: bool,
+    pub prof_spu_ns: u64,
+    pub prof_spu_jobs: u64,
+    pub prof_gcm_ns: u64,
 }
 
 impl Default for Lv2Kernel {
@@ -122,6 +126,10 @@ impl Lv2Kernel {
             next_tls_addr: 0x2F00_0000,
             spurs_jobchain_attrs: HashMap::new(),
             spurs_jobchains: HashMap::new(),
+            bench_prof: std::env::var_os("CELLFORGE_BENCH").is_some(),
+            prof_spu_ns: 0,
+            prof_spu_jobs: 0,
+            prof_gcm_ns: 0,
         }
     }
 

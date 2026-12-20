@@ -4,6 +4,7 @@ pub mod raster;
 pub mod spirv;
 pub mod texture;
 pub mod vp;
+pub mod vp_jit;
 pub mod vulkan;
 
 use std::collections::{HashMap, HashSet};
@@ -160,6 +161,10 @@ pub struct RsxEngine {
     pub vp_const_comp: usize,
     pub vp_cache: Box<[Option<std::sync::Arc<vp::DecodedVp>>]>,
     pub vp_cache_dirty: bool,
+    pub vtx_cache_keys: Box<[u32; 256]>,
+    pub vtx_cache_gen: Box<[u32; 256]>,
+    pub vtx_cache_vals: Box<[raster::RsxVertex; 256]>,
+    pub vtx_cache_epoch: u32,
     pub inline_words: Vec<u32>,
     pub fp_program_offset: u32,
     pub fp_program_loc: u8,
@@ -203,6 +208,8 @@ pub struct RsxEngine {
     pub method_counts: HashMap<u32, u64>,
     pub last_frame_methods: HashMap<u32, u64>,
     pub unhandled_methods: HashMap<u32, u64>,
+    pub collect_method_stats: bool,
+    pub cached_fp_t4: Option<(u8, u32, u32, bool)>,
     pub last_flip_time: Option<std::time::Instant>,
     pub last_flip_draws: u64,
     pub last_flip_fps: f32,
@@ -271,6 +278,10 @@ impl RsxEngine {
             vp_const_comp: 0,
             vp_cache: vec![None; vp::VP_MAX_INSNS].into_boxed_slice(),
             vp_cache_dirty: false,
+            vtx_cache_keys: Box::new([u32::MAX; 256]),
+            vtx_cache_gen: Box::new([0; 256]),
+            vtx_cache_vals: Box::new([raster::RsxVertex::default(); 256]),
+            vtx_cache_epoch: 1,
             inline_words: Vec::new(),
             fp_program_offset: 0,
             fp_program_loc: 0,
@@ -312,6 +323,8 @@ impl RsxEngine {
             method_counts: HashMap::new(),
             last_frame_methods: HashMap::new(),
             unhandled_methods: HashMap::new(),
+            collect_method_stats: std::env::var_os("CELLFORGE_RSX_STATS").is_some(),
+            cached_fp_t4: None,
             last_flip_time: None,
             last_flip_draws: 0,
             last_flip_fps: 0.0,
@@ -483,9 +496,12 @@ impl RsxEngine {
                 );
             }
         }
-        self.prof_raster_ns = 0;
-        self.prof_blit_ns = 0;
-        self.prof_vp_ns = 0;
+        static BENCH_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*BENCH_MODE.get_or_init(|| std::env::var_os("CELLFORGE_BENCH").is_some()) {
+            self.prof_raster_ns = 0;
+            self.prof_blit_ns = 0;
+            self.prof_vp_ns = 0;
+        }
         static SAVE_PPM: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
         if let Some((target_flip, path)) = SAVE_PPM.get_or_init(|| {
             let val = std::env::var("CELLFORGE_SAVE_PPM").ok()?;

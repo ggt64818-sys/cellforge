@@ -178,9 +178,9 @@ fn main() -> ExitCode {
                             let dt = bench_t0.elapsed().as_secs_f64();
                             let ds = session.steps - bench_steps;
                             let mips = (ds as f64) / (dt * 1e6).max(1e-9);
-                            let (ppu_s, rsx_s, sys_s) = session.take_bench_prof();
+                            let (ppu_s, rsx_s, sys_s, spu_s, gcm_s, spu_jobs, vp_s, rec_s, dma_s) = session.take_bench_prof();
                             eprintln!(
-                                "[BENCH f={flips}] dt={dt:.3}s ds={ds} mips={mips:.1} draws={} (ppu={ppu_s:.3}s rsx={rsx_s:.3}s sys={sys_s:.3}s)",
+                                "[BENCH f={flips}] dt={dt:.3}s ds={ds} mips={mips:.1} draws={} (ppu={ppu_s:.3}s rsx={rsx_s:.3}s sys={sys_s:.3}s | spu={spu_s:.3}s/{spu_jobs}j gcm={gcm_s:.3}s [vp={vp_s:.3}s rec={rec_s:.3}s dma={dma_s:.3}s])",
                                 session.rsx_stats().draw_calls
                             );
                             bench_t0 = std::time::Instant::now();

@@ -109,69 +109,89 @@ pub fn process_fifo(
     max_cmds: usize,
 ) -> u32 {
     let mut executed = 0usize;
-    let mut call_stack: Vec<u32> = Vec::new();
+    let mut call_stack: [u32; 16] = [0; 16];
+    let mut call_sp = 0usize;
 
-    while get != put && executed < max_cmds {
-        let Ok(cmd) = mem.read_u32(get) else {
-            break;
-        };
-        get = get.wrapping_add(4);
-        executed += 1;
-
-        let base = if rsx.io_base != 0 {
-            rsx.io_base
+    #[inline(always)]
+    unsafe fn read_fifo_u32(
+        addr: u32,
+        mem: &MemoryBus,
+        mem_base: *const u8,
+        pages_ptr: *const u8,
+    ) -> Option<u32> {
+        if (addr & 0xFFFF) <= 0xFFFC && *pages_ptr.add((addr >> 16) as usize) != 0 {
+            Some(u32::from_be(mem_base.add(addr as usize).cast::<u32>().read_unaligned()))
         } else {
-            RSX_VRAM_BASE
-        };
-        if (cmd & CELL_GCM_METHOD_FLAG_JUMP) != 0 {
-            let target = cmd & 0x1FFF_FFFC;
-            get = base.wrapping_add(target);
-            continue;
+            mem.read_u32(addr).ok()
         }
-        if (cmd & CELL_GCM_METHOD_FLAG_CALL) != 0 {
-            if call_stack.len() < 16 {
-                call_stack.push(get);
-                let target = cmd & 0xFFFF_FFFC;
-                get = base.wrapping_add(target);
-            }
-            continue;
-        }
-        if (cmd & CELL_GCM_METHOD_FLAG_RETURN) != 0 {
-            if let Some(ret) = call_stack.pop() {
-                get = ret;
-            } else {
+    }
+
+    mem.with_batch_read_lock(|| {
+        let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
+        while get != put && executed < max_cmds {
+            let Some(cmd) = (unsafe { read_fifo_u32(get, mem, mem_base, pages_ptr) }) else {
                 break;
-            }
-            continue;
-        }
-
-        let non_inc = (cmd & CELL_GCM_METHOD_FLAG_NON_INCREMENT) != 0;
-        let count = ((cmd >> 18) & 0x7FF) as usize;
-        let mut method = cmd & 0x0003_FFFC;
-
-        for _ in 0..count {
-            if get == put || executed >= max_cmds {
-                rsx.stats.fifo_commands += executed as u64;
-                return get;
-            }
-            let Ok(arg) = mem.read_u32(get) else {
-                rsx.stats.fifo_commands += executed as u64;
-                return get;
             };
             get = get.wrapping_add(4);
             executed += 1;
-            execute_method(rsx, mem, method, arg);
-            if !non_inc {
-                method = method.wrapping_add(4);
+
+            let base = if rsx.io_base != 0 {
+                rsx.io_base
+            } else {
+                RSX_VRAM_BASE
+            };
+            if (cmd & CELL_GCM_METHOD_FLAG_JUMP) != 0 {
+                let target = cmd & 0x1FFF_FFFC;
+                get = base.wrapping_add(target);
+                continue;
+            }
+            if (cmd & CELL_GCM_METHOD_FLAG_CALL) != 0 {
+                if call_sp < 16 {
+                    call_stack[call_sp] = get;
+                    call_sp += 1;
+                    let target = cmd & 0xFFFF_FFFC;
+                    get = base.wrapping_add(target);
+                }
+                continue;
+            }
+            if (cmd & CELL_GCM_METHOD_FLAG_RETURN) != 0 {
+                if call_sp > 0 {
+                    call_sp -= 1;
+                    get = call_stack[call_sp];
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            let non_inc = (cmd & CELL_GCM_METHOD_FLAG_NON_INCREMENT) != 0;
+            let count = ((cmd >> 18) & 0x7FF) as usize;
+            let mut method = cmd & 0x0003_FFFC;
+
+            for _ in 0..count {
+                if get == put || executed >= max_cmds {
+                    return;
+                }
+                let Some(arg) = (unsafe { read_fifo_u32(get, mem, mem_base, pages_ptr) }) else {
+                    return;
+                };
+                get = get.wrapping_add(4);
+                executed += 1;
+                execute_method(rsx, mem, method, arg);
+                if !non_inc {
+                    method = method.wrapping_add(4);
+                }
             }
         }
-    }
+    });
     rsx.stats.fifo_commands += executed as u64;
     get
 }
 
 fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
-    *rsx.method_counts.entry(method).or_insert(0) += 1;
+    if rsx.collect_method_stats {
+        *rsx.method_counts.entry(method).or_insert(0) += 1;
+    }
     match method {
         NV406E_SET_REFERENCE => {
             let _ = mem.write_u32(RSX_CTRL_ADDR + 8, arg);
@@ -383,6 +403,11 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                 rsx.begin_mode = arg;
                 rsx.immediate_verts.clear();
                 rsx.inline_words.clear();
+                rsx.vtx_cache_epoch = rsx.vtx_cache_epoch.wrapping_add(1);
+                if rsx.vtx_cache_epoch == 0 {
+                    rsx.vtx_cache_gen.fill(0);
+                    rsx.vtx_cache_epoch = 1;
+                }
             }
         }
         m if (NV4097_SET_VERTEX_DATA4F_M..NV4097_SET_VERTEX_DATA4F_M + 0x100).contains(&m) => {
@@ -502,7 +527,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             }
         }
         _ => {
-            *rsx.unhandled_methods.entry(method).or_insert(0) += 1;
+            if rsx.collect_method_stats {
+                *rsx.unhandled_methods.entry(method).or_insert(0) += 1;
+            }
         }
     }
 }
@@ -655,6 +682,11 @@ fn fp_uses_t4_mask(rsx: &mut RsxEngine, mem: &MemoryBus) -> bool {
     }
     let loc = rsx.fp_program_loc;
     let ctrl = rsx.fp_control;
+    if let Some((cloc, coff, cctrl, uses)) = rsx.cached_fp_t4 {
+        if cloc == loc && coff == off && cctrl == ctrl {
+            return uses;
+        }
+    }
     let base = if loc == 1 && rsx.io_base != 0 {
         rsx.io_base
     } else {
@@ -663,7 +695,9 @@ fn fp_uses_t4_mask(rsx: &mut RsxEngine, mem: &MemoryBus) -> bool {
     let key = (loc, off, ctrl);
     let cur_w0 = mem.read_u32(base.wrapping_add(off)).ok();
     if let Some(p) = rsx.fp_cache.get(&key).filter(|p| Some(p.first_word) == cur_w0) {
-        return p.early_alpha_from_t4_zw;
+        let uses = p.early_alpha_from_t4_zw;
+        rsx.cached_fp_t4 = Some((loc, off, ctrl, uses));
+        return uses;
     }
     if let Some(p) = crate::fp::decode_fp(mem, base, off, ctrl) {
         let uses = p.early_alpha_from_t4_zw;
@@ -671,8 +705,10 @@ fn fp_uses_t4_mask(rsx: &mut RsxEngine, mem: &MemoryBus) -> bool {
             rsx.fp_cache.clear();
         }
         rsx.fp_cache.insert(key, p);
+        rsx.cached_fp_t4 = Some((loc, off, ctrl, uses));
         uses
     } else {
+        rsx.cached_fp_t4 = Some((loc, off, ctrl, false));
         false
     }
 }
@@ -824,16 +860,18 @@ fn record_hw_draw(
 }
 
 fn clear_surface_color(rsx: &mut RsxEngine, mem: &MemoryBus) {
-    if rsx.hw_vulkan && rsx.surface_clip_w >= 640 && rsx.surface_clip_h >= 480 {
-        let [a, r, g, b] = rsx.clear_color_argb.to_be_bytes();
-        rsx.hw_clear_color = [
-            f32::from(r) / 255.0,
-            f32::from(g) / 255.0,
-            f32::from(b) / 255.0,
-            f32::from(a) / 255.0,
-        ];
-        rsx.hw_vertices.clear();
-        rsx.hw_draws.clear();
+    if rsx.hw_vulkan {
+        if rsx.surface_clip_w >= 640 && rsx.surface_clip_h >= 480 {
+            let [a, r, g, b] = rsx.clear_color_argb.to_be_bytes();
+            rsx.hw_clear_color = [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            ];
+            rsx.hw_vertices.clear();
+            rsx.hw_draws.clear();
+        }
         return;
     }
     let w = rsx.surface_clip_w.min(1920);
@@ -1469,12 +1507,11 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
     let n = count.min(4096);
     rsx.immediate_verts.reserve(n as usize);
     let f16_table = f16_lut();
-    // 256-entry direct-mapped post-transform vertex cache to avoid re-running VP on shared indices
-    let mut cache_keys = [u32::MAX; 256];
-    let mut cache_vals = [crate::raster::RsxVertex::default(); 256];
+    let epoch = rsx.vtx_cache_epoch;
+    let is_u16 = rsx.index_array_type == 1;
+    let vtx_base_idx = rsx.vertex_base_index;
     mem.with_batch_read_lock(|| {
         let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
-        let is_u16 = rsx.index_array_type == 1;
         for i in 0..n {
             let idx_i = first.wrapping_add(i);
             let v_idx = if is_u16 {
@@ -1506,10 +1543,10 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
                     }
                 }
             };
-            let full_idx = v_idx.wrapping_add(rsx.vertex_base_index);
+            let full_idx = v_idx.wrapping_add(vtx_base_idx);
             let slot = (full_idx as usize) & 255;
-            if full_idx != u32::MAX && cache_keys[slot] == full_idx {
-                rsx.immediate_verts.push(cache_vals[slot]);
+            if rsx.vtx_cache_gen[slot] == epoch && rsx.vtx_cache_keys[slot] == full_idx {
+                rsx.immediate_verts.push(rsx.vtx_cache_vals[slot]);
                 continue;
             }
             if let Some(v) = unsafe {
@@ -1524,10 +1561,9 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
                     attrs,
                 )
             } {
-                if full_idx != u32::MAX {
-                    cache_keys[slot] = full_idx;
-                    cache_vals[slot] = v;
-                }
+                rsx.vtx_cache_gen[slot] = epoch;
+                rsx.vtx_cache_keys[slot] = full_idx;
+                rsx.vtx_cache_vals[slot] = v;
                 rsx.immediate_verts.push(v);
             }
         }

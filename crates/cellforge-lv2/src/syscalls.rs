@@ -2122,6 +2122,8 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
 }
 
 pub(crate) fn poll_spurs_jobchains(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    let t0 = if kernel.bench_prof { Some(std::time::Instant::now()) } else { None };
+    let mut jobs_ran = 0u64;
     for (&jc, (pc, name, running)) in kernel.spurs_jobchains.iter_mut() {
         if !*running || *pc == 0 {
             continue;
@@ -2159,12 +2161,17 @@ pub(crate) fn poll_spurs_jobchains(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
                 let job_ea = cmd as u32;
                 if mem.is_mapped(job_ea, 0x80) {
                     run_spurs_spu_job(mem, job_ea, jc, flip);
+                    jobs_ran += 1;
                 }
                 *pc = pc.wrapping_add(8);
             } else {
                 *pc = pc.wrapping_add(8);
             }
         }
+    }
+    if let Some(t) = t0 {
+        kernel.prof_spu_ns += t.elapsed().as_nanos() as u64;
+        kernel.prof_spu_jobs += jobs_ran;
     }
 }
 
@@ -2467,6 +2474,7 @@ const GCM_CTX_ADDR: u32 = 0x2F90_0000;
 const GCM_CTRL_ADDR: u32 = 0x2F92_0000;
 
 pub(crate) fn drain_gcm_fifo(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    let t0 = if kernel.bench_prof { Some(std::time::Instant::now()) } else { None };
     let io_base = kernel.gcm_io_address;
     if io_base == 0 || !mem.is_mapped(GCM_CTRL_ADDR, 12) {
         return;
@@ -2486,6 +2494,9 @@ pub(crate) fn drain_gcm_fifo(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
     let new_get_addr = kernel.rsx.process_fifo(mem, get_addr, put_addr, 250_000);
     let new_get_off = new_get_addr.wrapping_sub(io_base);
     let _ = mem.write_u32(GCM_CTRL_ADDR + 4, new_get_off);
+    if let Some(t) = t0 {
+        kernel.prof_gcm_ns += t.elapsed().as_nanos() as u64;
+    }
 }
 
 fn hle_gcm_init(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {

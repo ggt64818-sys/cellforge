@@ -183,16 +183,28 @@ impl EmulatorSession {
         self.kernel.rsx.hw_vulkan = enable;
     }
 
-    /// Returns `(ppu_s, rsx_s, sys_s)` accumulated since last call when `CELLFORGE_BENCH` is set.
-    pub fn take_bench_prof(&mut self) -> (f64, f64, f64) {
+    /// Returns `(ppu_s, rsx_s, sys_s, spu_s, gcm_s, spu_jobs, vp_s, rec_s, dma_s)` accumulated since last call.
+    pub fn take_bench_prof(&mut self) -> (f64, f64, f64, f64, f64, u64, f64, f64, f64) {
         let res = (
             self.prof_ppu_ns as f64 * 1e-9,
             self.prof_rsx_ns as f64 * 1e-9,
             self.prof_sys_ns as f64 * 1e-9,
+            self.kernel.prof_spu_ns as f64 * 1e-9,
+            self.kernel.prof_gcm_ns as f64 * 1e-9,
+            self.kernel.prof_spu_jobs,
+            self.kernel.rsx.prof_vp_ns as f64 * 1e-9,
+            self.kernel.rsx.prof_raster_ns as f64 * 1e-9,
+            self.kernel.rsx.prof_blit_ns as f64 * 1e-9,
         );
         self.prof_ppu_ns = 0;
         self.prof_rsx_ns = 0;
         self.prof_sys_ns = 0;
+        self.kernel.prof_spu_ns = 0;
+        self.kernel.prof_gcm_ns = 0;
+        self.kernel.prof_spu_jobs = 0;
+        self.kernel.rsx.prof_vp_ns = 0;
+        self.kernel.rsx.prof_raster_ns = 0;
+        self.kernel.rsx.prof_blit_ns = 0;
         res
     }
 

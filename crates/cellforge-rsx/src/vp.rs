@@ -15,27 +15,27 @@ pub struct VpOutput {
     pub tex1: [f32; 4],
 }
 
-const SRC_ZERO: u8 = 0;
-const SRC_TEMP: u8 = 1;
-const SRC_INPUT: u8 = 2;
-const SRC_CONST_DIRECT: u8 = 3;
-const SRC_CONST_INDEXED: u8 = 4;
+pub(crate) const SRC_ZERO: u8 = 0;
+pub(crate) const SRC_TEMP: u8 = 1;
+pub(crate) const SRC_INPUT: u8 = 2;
+pub(crate) const SRC_CONST_DIRECT: u8 = 3;
+pub(crate) const SRC_CONST_INDEXED: u8 = 4;
 
-const SRC_FLAG_ABS: u8 = 1;
-const SRC_FLAG_NEG: u8 = 2;
-const SRC_FLAG_ID_SWZ: u8 = 4;
+pub(crate) const SRC_FLAG_ABS: u8 = 1;
+pub(crate) const SRC_FLAG_NEG: u8 = 2;
+pub(crate) const SRC_FLAG_ID_SWZ: u8 = 4;
 
-const INSN_FLAG_SAT: u8 = 1;
-const INSN_FLAG_COND_TEST: u8 = 2;
-const INSN_FLAG_COND_UPDATE: u8 = 4;
+pub(crate) const INSN_FLAG_SAT: u8 = 1;
+pub(crate) const INSN_FLAG_COND_TEST: u8 = 2;
+pub(crate) const INSN_FLAG_COND_UPDATE: u8 = 4;
 const INSN_FLAG_FAST_VEC: u8 = 8;
 
 #[derive(Clone, Copy)]
-struct DecodedSrc {
-    kind: u8,
-    flags: u8,
-    idx: u16,
-    swz: [u8; 4],
+pub(crate) struct DecodedSrc {
+    pub(crate) kind: u8,
+    pub(crate) flags: u8,
+    pub(crate) idx: u16,
+    pub(crate) swz: [u8; 4],
 }
 
 impl DecodedSrc {
@@ -122,29 +122,30 @@ impl DecodedSrc {
 }
 
 #[derive(Clone, Copy)]
-struct DecodedVpInsn {
-    vec_op: u8,
-    sca_op: u8,
-    addr_swz: u8,
-    flags: u8,
-    dst_out: u8,
-    vec_tmp: u8,
-    sca_tmp: u8,
-    vec_mask: u8,
-    sca_mask: u8,
-    cond_op: u8,
-    cond_swz: u8,
-    s0: DecodedSrc,
-    s1: DecodedSrc,
-    s2: DecodedSrc,
+pub(crate) struct DecodedVpInsn {
+    pub(crate) vec_op: u8,
+    pub(crate) sca_op: u8,
+    pub(crate) addr_swz: u8,
+    pub(crate) flags: u8,
+    pub(crate) dst_out: u8,
+    pub(crate) vec_tmp: u8,
+    pub(crate) sca_tmp: u8,
+    pub(crate) vec_mask: u8,
+    pub(crate) sca_mask: u8,
+    pub(crate) cond_op: u8,
+    pub(crate) cond_swz: u8,
+    pub(crate) s0: DecodedSrc,
+    pub(crate) s1: DecodedSrc,
+    pub(crate) s2: DecodedSrc,
 }
 
-/// Pre-decoded NV40 Vertex Program starting at a specific `start_pc`.
-/// Eliminates per-vertex 128-bit VLIW bitfield decoding, `OnceLock` checks, and unused register zeroing.
+/// Pre-decoded NV40 Vertex Program starting at a specific `start_pc`, with optional
+/// native x86-64 SSE2 JIT compilation.
 #[derive(Clone)]
 pub struct DecodedVp {
     insns: Vec<DecodedVpInsn>,
     max_reg_plus1: usize,
+    jit: Option<crate::vp_jit::VpJitFn>,
 }
 
 impl DecodedVp {
@@ -152,8 +153,13 @@ impl DecodedVp {
         let mut insns = Vec::with_capacity(32);
         let mut max_reg_plus1 = 0usize;
         let mut pc = start_pc % VP_MAX_INSNS;
+        let mut prog_hash = 0xcbf2_9ce4_8422_2325u64;
         for _ in 0..256 {
             let [d0, d1, d2, d3] = program[pc];
+            for w in [d0, d1, d2, d3] {
+                prog_hash ^= u64::from(w);
+                prog_hash = prog_hash.wrapping_mul(0x0100_0000_01b3);
+            }
             let vec_op = ((d1 >> 22) & 0x1F) as u8;
             let sca_op = ((d1 >> 27) & 0x1F) as u8;
             let input_src = ((d1 >> 8) & 0xF) as usize;
@@ -236,9 +242,15 @@ impl DecodedVp {
             }
             pc = (pc + 1) % VP_MAX_INSNS;
         }
+        let jit = if std::env::var_os("CELLFORGE_NO_VP_JIT").is_some() {
+            None
+        } else {
+            crate::vp_jit::try_compile_vp(prog_hash, &insns)
+        };
         Self {
             insns,
             max_reg_plus1: max_reg_plus1.min(32),
+            jit,
         }
     }
 
@@ -248,6 +260,33 @@ impl DecodedVp {
         inputs: &[[f32; 4]; 16],
         consts: &[[f32; 4]; VP_MAX_CONSTS],
     ) -> VpOutput {
+        if let Some(jit_fn) = self.jit {
+            let mut regs = std::mem::MaybeUninit::<[[f32; 4]; 32]>::uninit();
+            let regs_ptr = regs.as_mut_ptr().cast::<[f32; 4]>();
+            let mut outputs = std::mem::MaybeUninit::<[[f32; 4]; 16]>::uninit();
+            let out_ptr = outputs.as_mut_ptr().cast::<[f32; 4]>();
+            unsafe {
+                for i in 0..self.max_reg_plus1 {
+                    regs_ptr.add(i).write([0.0; 4]);
+                }
+                out_ptr.add(0).write(inputs[0]);
+                out_ptr.add(1).write(inputs[3]);
+                out_ptr.add(7).write(inputs[8]);
+                out_ptr.add(8).write([0.0; 4]);
+                jit_fn(inputs.as_ptr(), consts.as_ptr(), out_ptr, regs_ptr);
+                let o0 = out_ptr.add(0).read();
+                let o1 = out_ptr.add(1).read();
+                let o7 = out_ptr.add(7).read();
+                let o8 = out_ptr.add(8).read();
+                return VpOutput {
+                    pos: o0,
+                    color: o1,
+                    uv: [o7[0], o7[1]],
+                    uv2: [o7[2], o7[3]],
+                    tex1: o8,
+                };
+            }
+        }
         let mut regs = [[0.0f32; 4]; 32];
         let _ = self.max_reg_plus1;
         let mut outputs = [[0.0f32; 4]; 16];
@@ -874,12 +913,78 @@ mod tests {
 
         let expected = execute_vp(&program, 91, &inputs, &consts);
         let decoded = DecodedVp::decode(&program, 91);
+        assert!(decoded.jit.is_some(), "real Rayman Legends VP should JIT-compile to SSE2");
         let actual = decoded.execute(&inputs, &consts);
 
-        assert_eq!(actual.pos, expected.pos);
-        assert_eq!(actual.color, expected.color);
-        assert_eq!(actual.uv, expected.uv);
-        assert_eq!(actual.uv2, expected.uv2);
-        assert_eq!(actual.tex1, expected.tex1);
+        for i in 0..4 {
+            assert!((actual.pos[i] - expected.pos[i]).abs() < 1e-5, "pos[{i}] mismatch");
+            assert!((actual.color[i] - expected.color[i]).abs() < 1e-5, "color[{i}] mismatch");
+            assert!((actual.tex1[i] - expected.tex1[i]).abs() < 1e-5, "tex1[{i}] mismatch");
+        }
+        for i in 0..2 {
+            assert!((actual.uv[i] - expected.uv[i]).abs() < 1e-5, "uv[{i}] mismatch");
+            assert!((actual.uv2[i] - expected.uv2[i]).abs() < 1e-5, "uv2[{i}] mismatch");
+        }
+    }
+
+    #[test]
+    fn test_vp_jit_matches_interpreter_with_sin_cos_and_partial_masks() {
+        let mut program = [[0u32; 4]; VP_MAX_INSNS];
+        // Real 21-instruction Rayman Legends sprite rotation VP (start=0, uses MUL, ADD, MAD, SIN, COS, partial masks)
+        let shader: [[u32; 4]; 21] = [
+            [0x0000_1C6C, 0x0101_3000, 0x01AA_80CA, 0xA061_1FFC],
+            [0x0000_1C6C, 0x00C0_0A55, 0x0106_C080, 0x0021_1FFC],
+            [0x0000_1C6C, 0x0100_0900, 0x0084_0097, 0x4041_9FFC],
+            [0x0000_9C6C, 0x00C1_3A7F, 0x8186_C09F, 0xE040_9FFC],
+            [0x401F_9C6C, 0x8081_030D, 0x8106_C0C0, 0x0031_E004],
+            [0x001F_9C6C, 0x7800_000D, 0x8106_C08A, 0xA028_007C],
+            [0x0000_1C6C, 0x8080_0A00, 0x0080_008A, 0xA0B1_00FC],
+            [0x0000_1C6C, 0x7880_0A2A, 0x8115_404A, 0xA0A8_80FC],
+            [0x0000_1C6C, 0x0080_0000, 0x0295_4043, 0x6040_5FFC],
+            [0x0000_1C6C, 0x0080_002A, 0x8095_4143, 0x6040_9FFC],
+            [0x0000_1C6C, 0x0100_0000, 0x0080_016A, 0xA020_9FFC],
+            [0x0000_1C6C, 0x0100_0000, 0x0095_4155, 0x4021_1FFC],
+            [0x0000_1C6C, 0x00C0_002A, 0x8106_C080, 0x0020_5FFC],
+            [0x0000_1C6C, 0x00C0_0000, 0x0106_C08A, 0xA021_1FFC],
+            [0x0000_9C6C, 0x0080_1055, 0x0087_00C3, 0x6041_DFFC],
+            [0x0000_1C6C, 0x0100_0000, 0x0087_00C3, 0x00A1_DFFC],
+            [0x0000_1C6C, 0x0100_2055, 0x0107_00C3, 0x0021_DFFC],
+            [0x0000_1C6C, 0x00C0_3009, 0x8186_C082, 0x4021_BFFC],
+            [0x401F_9C6C, 0x0040_0808, 0x8106_C083, 0x6041_FF9C],
+            [0x0000_1C6C, 0x0081_107F, 0x8080_00C3, 0x6040_5FFC],
+            [0x401F_9C6C, 0x0040_000D, 0x8086_C083, 0x6041_FF81],
+        ];
+        for (i, w) in shader.iter().enumerate() {
+            program[i] = *w;
+        }
+        let mut inputs = [[0.0f32; 4]; 16];
+        inputs[0] = [1.5, -2.25, 0.5, 1.0];
+        inputs[3] = [0.8, 0.6, 0.4, 1.0];
+        inputs[8] = [0.25, 0.75, 0.1, 0.9];
+        inputs[9] = [0.3, 0.7, 1.1, 0.5];
+        inputs[10] = [0.5, -0.5, 0.25, 1.25];
+
+        let mut consts = [[0.0f32; 4]; VP_MAX_CONSTS];
+        consts[0] = [1.2, 0.1, 0.0, 0.0];
+        consts[1] = [-0.1, 1.3, 0.0, 0.0];
+        consts[2] = [0.0, 0.0, 1.0, 0.0];
+        consts[3] = [0.5, -0.5, 0.0, 1.0];
+        consts[16] = [1.0, 0.5, 0.25, 1.0];
+        consts[17] = [1.0, 1.0, 1.0, 1.0];
+        consts[19] = [0.2, 0.4, 0.6, 0.8];
+
+        let expected = execute_vp(&program, 0, &inputs, &consts);
+        let decoded = DecodedVp::decode(&program, 0);
+        assert!(decoded.jit.is_some(), "SIN/COS Rayman Legends VP should JIT-compile to SSE2");
+        let actual = decoded.execute(&inputs, &consts);
+
+        for i in 0..4 {
+            assert!((actual.pos[i] - expected.pos[i]).abs() < 1e-4, "pos[{i}] mismatch: {} vs {}", actual.pos[i], expected.pos[i]);
+            assert!((actual.color[i] - expected.color[i]).abs() < 1e-4, "color[{i}] mismatch");
+        }
+        for i in 0..2 {
+            assert!((actual.uv[i] - expected.uv[i]).abs() < 1e-4, "uv[{i}] mismatch");
+            assert!((actual.uv2[i] - expected.uv2[i]).abs() < 1e-4, "uv2[{i}] mismatch");
+        }
     }
 }
