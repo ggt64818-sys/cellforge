@@ -227,16 +227,53 @@ pub fn exec_op63(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
                 };
                 state.fpr[frt] = f64::from_bits(u64::from(v as u32));
             }
+            // mtfsb1
+            38 => {
+                let bt = bits(insn, 6, 10);
+                state.fpscr |= 1u32 << (31 - bt);
+            }
             // fneg
             40 => state.fpr[frt] = -b,
+            // mcrfs
+            64 => {
+                let bf = bits(insn, 6, 8) as u8;
+                let bfa = bits(insn, 11, 13);
+                let shift = (7 - bfa) * 4;
+                let nib = ((state.fpscr >> shift) & 0xF) as u8;
+                state.set_cr_field(bf, nib);
+            }
+            // mtfsb0
+            70 => {
+                let bt = bits(insn, 6, 10);
+                state.fpscr &= !(1u32 << (31 - bt));
+            }
             // fmr
             72 => state.fpr[frt] = b,
+            // mtfsfi
+            134 => {
+                let bf = bits(insn, 6, 8);
+                let imm = bits(insn, 16, 19);
+                let shift = (7 - bf) * 4;
+                state.fpscr = (state.fpscr & !(0xFu32 << shift)) | ((imm & 0xF) << shift);
+            }
             // fnabs
             136 => state.fpr[frt] = -b.abs(),
             // fabs
             264 => state.fpr[frt] = b.abs(),
             // mffs
             583 => state.fpr[frt] = f64::from_bits(u64::from(state.fpscr)),
+            // mtfsf
+            711 => {
+                let flm = bits(insn, 7, 14);
+                let src = b.to_bits() as u32;
+                let mut mask = 0u32;
+                for i in 0..8u32 {
+                    if (flm & (1 << (7 - i))) != 0 {
+                        mask |= 0xFu32 << ((7 - i) * 4);
+                    }
+                }
+                state.fpscr = (state.fpscr & !mask) | (src & mask);
+            }
             // fctid / fctidz
             814 | 815 => {
                 let rounded = if xo10 == 814 { b.round_ties_even() } else { b.trunc() };
@@ -310,5 +347,34 @@ mod tests {
         assert_eq!(stored, 11.5f32);
         assert!(state.cr_bit(3), "CR0[SO/FU] must be set on NaN comparison");
         assert!(!state.cr_bit(0) && !state.cr_bit(1) && !state.cr_bit(2));
+    }
+
+    #[test]
+    fn test_fpscr_mtfsf_mtfsfi_mtfsb_and_mcrfs() {
+        let mut state = PpuThreadState::new(1);
+        state.fpscr = 0x1234_5678;
+        state.fpr[0] = f64::from_bits(0x0000_0000_ABCD_EF01);
+
+        // Exact Rayman Legends Level 1 opcode: 0xFDFA_058E (mtfsf flm=0xFD, f0)
+        assert_eq!(exec_op63(0xFDFA_058E, &mut state), StepOutcome::Continue);
+        // flm = 0xFD = 0b1111_1101 -> updates all nibbles except nibble 6 (bits 4..7)
+        assert_eq!(state.fpscr, 0xABCD_EF71);
+
+        // mtfsfi 7, 0x3 (set rounding mode nibble 7 to 3)
+        let mtfsfi = (63u32 << 26) | (7 << 23) | (3 << 12) | (134 << 1);
+        assert_eq!(exec_op63(mtfsfi, &mut state), StepOutcome::Continue);
+        assert_eq!(state.fpscr, 0xABCD_EF73);
+
+        // mtfsb0 31 (clear LSB) & mtfsb1 0 (set MSB)
+        let mtfsb0 = (63u32 << 26) | (31 << 21) | (70 << 1);
+        let mtfsb1 = (63u32 << 26) | (0 << 21) | (38 << 1);
+        assert_eq!(exec_op63(mtfsb0, &mut state), StepOutcome::Continue);
+        assert_eq!(exec_op63(mtfsb1, &mut state), StepOutcome::Continue);
+        assert_eq!(state.fpscr, 0xABCD_EF72);
+
+        // mcrfs cr2, fpscr[0] (copies 0xA into CR2)
+        let mcrfs = (63u32 << 26) | (2 << 23) | (0 << 18) | (64 << 1);
+        assert_eq!(exec_op63(mcrfs, &mut state), StepOutcome::Continue);
+        assert_eq!((state.cr >> 20) & 0xF, 0xA);
     }
 }
