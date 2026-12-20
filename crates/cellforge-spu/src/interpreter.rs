@@ -45,7 +45,7 @@ impl SpuInterpreter {
                 SpuStepOutcome::Continue => {
                     if stop_on_audio_pair && state.audio_dma_puts >= 2 {
                         post_put_steps += 1;
-                        if post_put_steps >= 512 {
+                        if post_put_steps >= 4096 {
                             return Ok((ran, SpuStepOutcome::Continue));
                         }
                     }

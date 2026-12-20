@@ -2572,7 +2572,7 @@ fn spawn_spurs_async_worker(
                     c.pending_signals -= 1;
                 }
                 spu.audio_dma_puts = 0;
-                let mut remaining = 2_000_000usize;
+                let mut remaining = 8_000_000usize;
                 while remaining > 0 {
                     match SpuInterpreter.run_batch(&mut spu, &mem, remaining, true) {
                         Ok((ran, SpuStepOutcome::Continue)) => {

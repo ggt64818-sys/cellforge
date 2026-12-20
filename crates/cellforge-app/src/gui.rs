@@ -111,6 +111,8 @@ struct AppWindow {
     launcher_error: Option<String>,
     xinput: XInputPoller,
     xbox_connected: u32,
+    fps_limit_60: bool,
+    next_frame_deadline: Instant,
 }
 
 impl AppWindow {
@@ -146,6 +148,8 @@ impl AppWindow {
             launcher_error: None,
             xinput: XInputPoller::new(),
             xbox_connected: 0,
+            fps_limit_60: true,
+            next_frame_deadline: Instant::now(),
         }
     }
 
@@ -160,6 +164,7 @@ impl AppWindow {
                 self.active_title = title.to_owned();
                 self.latest_frame = None;
                 self.paused = false;
+                self.next_frame_deadline = Instant::now();
                 self.launcher_error = None;
             }
             Err(err) => {
@@ -179,6 +184,7 @@ impl AppWindow {
                 self.active_title = "Built-in 2D PS3 Demo".to_owned();
                 self.latest_frame = None;
                 self.paused = false;
+                self.next_frame_deadline = Instant::now();
                 self.launcher_error = None;
             }
             Err(err) => {
@@ -415,6 +421,7 @@ impl ApplicationHandler for AppWindow {
                 let has_session = self.session.is_some();
                 let show_dbg = self.show_debugger;
                 let paused = self.paused;
+                let mut fps_limit_60 = self.fps_limit_60;
                 let fps = self.fps_smooth;
                 let game_fps = self.game_fps;
                 let xbox_connected = self.xbox_connected;
@@ -558,6 +565,7 @@ impl ApplicationHandler for AppWindow {
                                 }
                             }
                             ui.separator();
+                            ui.checkbox(&mut fps_limit_60, "60 FPS Limit");
                             if ui.button("Stop / Back to Launcher").clicked() {
                                 action_stop = true;
                             }
@@ -565,6 +573,7 @@ impl ApplicationHandler for AppWindow {
                         });
                 });
 
+                self.fps_limit_60 = fps_limit_60;
                 if let Some((path, title)) = action_boot_path {
                     self.boot_path(&path, &title);
                 } else if action_boot_demo {
@@ -586,6 +595,35 @@ impl ApplicationHandler for AppWindow {
                         &full_output.textures_delta,
                         screen_size,
                     );
+                }
+
+                // Accurate 60.0 FPS frame pacer while keeping WASAPI audio continuously fed
+                if self.fps_limit_60 && !self.paused {
+                    if let Some(sess) = &mut self.session {
+                        const FRAME_PERIOD: std::time::Duration =
+                            std::time::Duration::from_micros(16_667);
+                        let now = Instant::now();
+                        if now > self.next_frame_deadline + std::time::Duration::from_millis(50) {
+                            self.next_frame_deadline = now + FRAME_PERIOD;
+                        } else {
+                            self.next_frame_deadline += FRAME_PERIOD;
+                        }
+                        loop {
+                            if sess.pump_audio() {
+                                let _ = sess.step_slice(8_192);
+                            }
+                            let cur = Instant::now();
+                            if cur >= self.next_frame_deadline {
+                                break;
+                            }
+                            let rem = self.next_frame_deadline - cur;
+                            if rem > std::time::Duration::from_millis(2) {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            } else {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    }
                 }
             }
             _ => {}

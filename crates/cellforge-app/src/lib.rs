@@ -295,10 +295,10 @@ impl EmulatorSession {
     /// between consecutive `cellAudio` ticks to service the notify event and signal SPURS MultiStream.
     /// When live WASAPI output is active, maintains an 8-block (~42.7 ms) jitter buffer so 60 Hz
     /// VSync presentation never starves the host audio callback.
-    pub fn pump_audio(&mut self) {
+    pub fn pump_audio(&mut self) -> bool {
         if !self.kernel.audio.has_running_port() {
             self.last_audio_mix = std::time::Instant::now();
-            return;
+            return false;
         }
         const BLOCK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(5_333);
         const MAX_LAG: std::time::Duration = std::time::Duration::from_micros(5_333 * 6);
@@ -311,7 +311,7 @@ impl EmulatorSession {
             let high_water = cellforge_audio::AUDIO_BLOCK_SAMPLES * 12;
             if queued >= high_water {
                 self.last_audio_mix = now;
-                return;
+                return false;
             }
             if queued < target_frames {
                 std::time::Duration::from_micros(4_200)
@@ -323,7 +323,7 @@ impl EmulatorSession {
         };
 
         if elapsed < interval {
-            return;
+            return false;
         }
         if elapsed > MAX_LAG || interval != BLOCK_INTERVAL {
             self.last_audio_mix = now;
@@ -331,6 +331,7 @@ impl EmulatorSession {
             self.last_audio_mix += BLOCK_INTERVAL;
         }
         let _ = self.mix_audio_block();
+        true
     }
 
     pub fn current_ppu_state(&self) -> Option<&PpuThreadState> {
