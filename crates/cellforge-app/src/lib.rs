@@ -54,7 +54,7 @@ pub struct RunResult {
 }
 
 pub struct EmulatorSession {
-    mem: MemoryBus,
+    mem: std::sync::Arc<MemoryBus>,
     kernel: Lv2Kernel,
     ppu: PpuInterpreter,
     jit: Option<PpuJit>,
@@ -73,11 +73,12 @@ pub struct EmulatorSession {
 
 impl EmulatorSession {
     pub fn new(elf_bytes: &[u8], cfg: &RunConfig) -> Result<Self, LoaderError> {
-        let mem = MemoryBus::new()?;
+        let mem = std::sync::Arc::new(MemoryBus::new()?);
         let image = load_elf64(elf_bytes, &mem)?;
         mem.map_region(STACK_BASE, STACK_SIZE)?;
 
         let mut kernel = Lv2Kernel::new();
+        kernel.set_async_spurs_mem(std::sync::Arc::clone(&mem));
         for (prefix, host_root) in &cfg.mounts {
             kernel.vfs.mount(prefix, host_root.clone());
         }

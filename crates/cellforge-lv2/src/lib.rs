@@ -87,13 +87,38 @@ pub struct Lv2Kernel {
     pub prof_gcm_ns: u64,
     pub audio_notify_eq_id: Option<u32>,
     pub audio_notify_pending: u32,
+    pub(crate) spurs_async_mem: Option<std::sync::Arc<MemoryBus>>,
+}
+
+pub struct SpursWorkerControl {
+    pub pending_signals: u64,
+    pub shutdown: bool,
+}
+
+pub struct SpursAsyncWorker {
+    pub ctrl: std::sync::Arc<(std::sync::Mutex<SpursWorkerControl>, std::sync::Condvar)>,
+    pub handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SpursAsyncWorker {
+    fn drop(&mut self) {
+        {
+            let mut c = self.ctrl.0.lock().unwrap();
+            c.shutdown = true;
+            self.ctrl.1.notify_one();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 pub struct SpursTask {
     pub taskset: u32,
     pub task_id: u32,
     pub elf_ea: u32,
-    pub spu: Box<SpuThreadState>,
+    pub spu: Option<Box<SpuThreadState>>,
+    pub async_worker: Option<SpursAsyncWorker>,
     pub signaled: bool,
     pub waiting_signal: bool,
     pub exited: bool,
@@ -152,7 +177,14 @@ impl Lv2Kernel {
             prof_gcm_ns: 0,
             audio_notify_eq_id: None,
             audio_notify_pending: 0,
+            spurs_async_mem: None,
         }
+    }
+
+    /// Enables asynchronous dedicated-OS-thread execution for SPURS tasks (e.g. Sony MultiStream
+    /// SPU audio) so SPU decoding runs in parallel on its own CPU core with zero PPU/Vulkan stall.
+    pub fn set_async_spurs_mem(&mut self, mem: std::sync::Arc<MemoryBus>) {
+        self.spurs_async_mem = Some(mem);
     }
 
     /// Allocates an isolated PowerPC64 TLS block for a PPU thread and returns its `r13` pointer.

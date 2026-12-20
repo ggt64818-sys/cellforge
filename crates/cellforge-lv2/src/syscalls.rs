@@ -2125,7 +2125,12 @@ fn dispatch_hle(
             if id_out != 0 && mem.is_mapped(id_out, 4) {
                 let _ = mem.write_u32(id_out, task_id);
             }
-            if let Some(task) = load_spurs_task(mem, taskset, task_id, elf_ea, ts_args, arg_ptr) {
+            if let Some(mut task) = load_spurs_task(mem, taskset, task_id, elf_ea, ts_args, arg_ptr) {
+                if let Some(arc_mem) = kernel.spurs_async_mem.as_ref().cloned() {
+                    if let Some(spu_box) = task.spu.take() {
+                        task.async_worker = Some(spawn_spurs_async_worker(spu_box, arc_mem, task_id));
+                    }
+                }
                 kernel.spurs_tasks.insert((taskset, task_id), task);
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
@@ -2135,11 +2140,21 @@ fn dispatch_hle(
             // _cellSpursSendSignal(taskset, idTask)
             let taskset = args[0] as u32;
             let task_id = args[1] as u32;
+            let mut dispatched_async = false;
             if let Some(task) = kernel.spurs_tasks.get_mut(&(taskset, task_id)) {
-                task.signaled = true;
-                task.waiting_signal = false;
+                if let Some(worker) = &task.async_worker {
+                    let mut ctrl = worker.ctrl.0.lock().unwrap();
+                    ctrl.pending_signals = (ctrl.pending_signals + 1).min(4);
+                    worker.ctrl.1.notify_one();
+                    dispatched_async = true;
+                } else {
+                    task.signaled = true;
+                    task.waiting_signal = false;
+                }
             }
-            step_spurs_audio_block(kernel, mem);
+            if !dispatched_async {
+                step_spurs_audio_block(kernel, mem);
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
@@ -2496,13 +2511,121 @@ fn load_spurs_task(
         taskset,
         task_id,
         elf_ea,
-        spu,
+        spu: Some(spu),
+        async_worker: None,
         signaled: false,
         waiting_signal: true,
         exited: false,
         steps_total: 0,
         logged_fault: false,
     })
+}
+
+fn spawn_spurs_async_worker(
+    mut spu: Box<SpuThreadState>,
+    mem: std::sync::Arc<MemoryBus>,
+    task_id: u32,
+) -> crate::SpursAsyncWorker {
+    let ctrl = std::sync::Arc::new((
+        std::sync::Mutex::new(crate::SpursWorkerControl {
+            pending_signals: 0,
+            shutdown: false,
+        }),
+        std::sync::Condvar::new(),
+    ));
+    let worker_ctrl = std::sync::Arc::clone(&ctrl);
+    let handle = std::thread::Builder::new()
+        .name(format!("cellforge-spu-{task_id}"))
+        .spawn(move || {
+            let mut steps_total = 0u64;
+            let mut exited = false;
+            let mut logged_fault = false;
+            loop {
+                {
+                    let mut c = worker_ctrl.0.lock().unwrap();
+                    while c.pending_signals == 0 && !c.shutdown {
+                        c = worker_ctrl.1.wait(c).unwrap();
+                    }
+                    if c.shutdown || exited {
+                        break;
+                    }
+                    c.pending_signals -= 1;
+                }
+                spu.audio_dma_puts = 0;
+                let mut remaining = 2_000_000usize;
+                while remaining > 0 {
+                    match SpuInterpreter.run_batch(&mut spu, &mem, remaining, true) {
+                        Ok((ran, SpuStepOutcome::Continue)) => {
+                            steps_total += ran;
+                            break;
+                        }
+                        Ok((ran, SpuStepOutcome::Stop(0x2000))) => {
+                            steps_total += ran;
+                            remaining = remaining.saturating_sub(ran as usize);
+                            let sc = spu.gpr[3][0];
+                            let ret_pc = spu.gpr[0][0] & 0x3FFFC;
+                            match sc {
+                                0 => {
+                                    exited = true;
+                                    break;
+                                }
+                                1 | 2 => {
+                                    spu.gpr[3] = [0; 4];
+                                    spu.pc = ret_pc;
+                                    break;
+                                }
+                                3 => {
+                                    spu.gpr[3] = [0; 4];
+                                    spu.pc = ret_pc;
+                                }
+                                _ => {
+                                    spu.gpr[3] = [0; 4];
+                                    spu.pc = ret_pc;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok((ran, SpuStepOutcome::Stop(code))) => {
+                            steps_total += ran;
+                            if !logged_fault {
+                                logged_fault = true;
+                                eprintln!(
+                                    "[SPURS-TASK] id={task_id} stop=0x{code:X} pc=0x{:04X} steps={steps_total}",
+                                    spu.pc
+                                );
+                            }
+                            exited = true;
+                            break;
+                        }
+                        Ok((ran, SpuStepOutcome::Unimplemented(insn))) => {
+                            steps_total += ran;
+                            if !logged_fault {
+                                logged_fault = true;
+                                eprintln!(
+                                    "[SPURS-TASK] id={task_id} UNIMPL insn=0x{insn:08X} pc=0x{:04X} steps={steps_total}",
+                                    spu.pc
+                                );
+                            }
+                            exited = true;
+                            break;
+                        }
+                        Err(err) => {
+                            if !logged_fault {
+                                logged_fault = true;
+                                eprintln!(
+                                    "[SPURS-TASK] id={task_id} mem_err={err} pc=0x{:04X} steps={steps_total}",
+                                    spu.pc
+                                );
+                            }
+                            exited = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+    crate::SpursAsyncWorker { ctrl, handle }
 }
 
 pub(crate) fn poll_spurs_tasks(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
@@ -2524,14 +2647,17 @@ fn step_spurs_tasks_inner(
         if task.exited || (task.waiting_signal && !task.signaled) {
             continue;
         }
+        let Some(spu) = task.spu.as_mut() else {
+            continue;
+        };
         if task.signaled && task.waiting_signal {
             task.signaled = false;
             task.waiting_signal = false;
         }
-        task.spu.audio_dma_puts = 0;
+        spu.audio_dma_puts = 0;
         let mut remaining = max_steps;
         while remaining > 0 {
-            match SpuInterpreter.run_batch(&mut task.spu, mem, remaining, stop_on_audio_pair) {
+            match SpuInterpreter.run_batch(spu, mem, remaining, stop_on_audio_pair) {
                 Ok((ran, SpuStepOutcome::Continue)) => {
                     task.steps_total += ran;
                     break;
@@ -2539,8 +2665,8 @@ fn step_spurs_tasks_inner(
                 Ok((ran, SpuStepOutcome::Stop(0x2000))) => {
                     task.steps_total += ran;
                     remaining = remaining.saturating_sub(ran as usize);
-                    let sc = task.spu.gpr[3][0];
-                    let ret_pc = task.spu.gpr[0][0] & 0x3FFFC;
+                    let sc = spu.gpr[3][0];
+                    let ret_pc = spu.gpr[0][0] & 0x3FFFC;
                     match sc {
                         0 => {
                             // CELL_SPURS_TASK_SYSCALL_EXIT
@@ -2549,14 +2675,14 @@ fn step_spurs_tasks_inner(
                         }
                         1 => {
                             // CELL_SPURS_TASK_SYSCALL_YIELD
-                            task.spu.gpr[3] = [0; 4];
-                            task.spu.pc = ret_pc;
+                            spu.gpr[3] = [0; 4];
+                            spu.pc = ret_pc;
                             break;
                         }
                         2 => {
                             // CELL_SPURS_TASK_SYSCALL_WAIT_SIGNAL
-                            task.spu.gpr[3] = [0; 4];
-                            task.spu.pc = ret_pc;
+                            spu.gpr[3] = [0; 4];
+                            spu.pc = ret_pc;
                             if task.signaled {
                                 task.signaled = false;
                             } else {
@@ -2567,19 +2693,19 @@ fn step_spurs_tasks_inner(
                         3 => {
                             // CELL_SPURS_TASK_SYSCALL_POLL
                             let v = u32::from(task.signaled);
-                            task.spu.gpr[3] = [v, 0, 0, 0];
-                            task.spu.pc = ret_pc;
+                            spu.gpr[3] = [v, 0, 0, 0];
+                            spu.pc = ret_pc;
                         }
                         other => {
                             if !task.logged_fault {
                                 task.logged_fault = true;
                                 eprintln!(
                                     "[SPURS-TASK] id={} unknown syscall={} r4={:08X?} ret=0x{ret_pc:04X} steps={}",
-                                    task.task_id, other, task.spu.gpr[4], task.steps_total
+                                    task.task_id, other, spu.gpr[4], task.steps_total
                                 );
                             }
-                            task.spu.gpr[3] = [0; 4];
-                            task.spu.pc = ret_pc;
+                            spu.gpr[3] = [0; 4];
+                            spu.pc = ret_pc;
                             break;
                         }
                     }
@@ -2590,7 +2716,7 @@ fn step_spurs_tasks_inner(
                         task.logged_fault = true;
                         eprintln!(
                             "[SPURS-TASK] id={} stop=0x{code:X} pc=0x{:04X} steps={}",
-                            task.task_id, task.spu.pc, task.steps_total
+                            task.task_id, spu.pc, task.steps_total
                         );
                     }
                     task.exited = true;
@@ -2602,7 +2728,7 @@ fn step_spurs_tasks_inner(
                         task.logged_fault = true;
                         eprintln!(
                             "[SPURS-TASK] id={} UNIMPL insn=0x{insn:08X} pc=0x{:04X} steps={}",
-                            task.task_id, task.spu.pc, task.steps_total
+                            task.task_id, spu.pc, task.steps_total
                         );
                     }
                     task.exited = true;
@@ -2613,7 +2739,7 @@ fn step_spurs_tasks_inner(
                         task.logged_fault = true;
                         eprintln!(
                             "[SPURS-TASK] id={} mem_err={err} pc=0x{:04X} lr=0x{:04X} lsa=0x{:X} eal=0x{:X} sz=0x{:X} r3={:08X?} r4={:08X?} steps={}",
-                            task.task_id, task.spu.pc, task.spu.gpr[0][0], task.spu.mfc_lsa, task.spu.mfc_eal, task.spu.mfc_size, task.spu.gpr[3], task.spu.gpr[4], task.steps_total
+                            task.task_id, spu.pc, spu.gpr[0][0], spu.mfc_lsa, spu.mfc_eal, spu.mfc_size, spu.gpr[3], spu.gpr[4], task.steps_total
                         );
                     }
                     task.exited = true;

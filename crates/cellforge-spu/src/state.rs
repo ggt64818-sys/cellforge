@@ -49,30 +49,45 @@ impl SpuThreadState {
         }
     }
 
+    #[inline(always)]
     pub fn ls_read_u32(&self, addr: u32) -> u32 {
         let a = (addr & SPU_LS_MASK & !3) as usize;
-        u32::from_be_bytes([self.ls[a], self.ls[a + 1], self.ls[a + 2], self.ls[a + 3]])
+        // SAFETY: `a` is 4-byte aligned and `a + 4 <= SPU_LS_SIZE` (262144).
+        unsafe { u32::from_be(self.ls.as_ptr().add(a).cast::<u32>().read_unaligned()) }
     }
 
+    #[inline(always)]
     pub fn ls_write_u32(&mut self, addr: u32, val: u32) {
         let a = (addr & SPU_LS_MASK & !3) as usize;
-        self.ls[a..a + 4].copy_from_slice(&val.to_be_bytes());
+        // SAFETY: `a` is 4-byte aligned and `a + 4 <= SPU_LS_SIZE` (262144).
+        unsafe { self.ls.as_mut_ptr().add(a).cast::<u32>().write_unaligned(val.to_be()) }
     }
 
+    #[inline(always)]
     pub fn ls_read_qword(&self, addr: u32) -> [u32; 4] {
         let a = (addr & SPU_LS_MASK & !0xF) as usize;
-        [
-            u32::from_be_bytes(self.ls[a..a + 4].try_into().unwrap()),
-            u32::from_be_bytes(self.ls[a + 4..a + 8].try_into().unwrap()),
-            u32::from_be_bytes(self.ls[a + 8..a + 12].try_into().unwrap()),
-            u32::from_be_bytes(self.ls[a + 12..a + 16].try_into().unwrap()),
-        ]
+        // SAFETY: `a` is 16-byte aligned and `a + 16 <= SPU_LS_SIZE` (262144).
+        unsafe {
+            let p = self.ls.as_ptr().add(a).cast::<u32>();
+            [
+                u32::from_be(p.read_unaligned()),
+                u32::from_be(p.add(1).read_unaligned()),
+                u32::from_be(p.add(2).read_unaligned()),
+                u32::from_be(p.add(3).read_unaligned()),
+            ]
+        }
     }
 
+    #[inline(always)]
     pub fn ls_write_qword(&mut self, addr: u32, val: [u32; 4]) {
         let a = (addr & SPU_LS_MASK & !0xF) as usize;
-        for (i, w) in val.iter().enumerate() {
-            self.ls[a + i * 4..a + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        // SAFETY: `a` is 16-byte aligned and `a + 16 <= SPU_LS_SIZE` (262144).
+        unsafe {
+            let p = self.ls.as_mut_ptr().add(a).cast::<u32>();
+            p.write_unaligned(val[0].to_be());
+            p.add(1).write_unaligned(val[1].to_be());
+            p.add(2).write_unaligned(val[2].to_be());
+            p.add(3).write_unaligned(val[3].to_be());
         }
     }
 }
