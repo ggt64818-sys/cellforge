@@ -24,6 +24,7 @@ const OFF_GPR: i32 = offset_of!(PpuThreadState, gpr) as i32;
 const OFF_FPR: i32 = offset_of!(PpuThreadState, fpr) as i32;
 const OFF_CR: i32 = offset_of!(PpuThreadState, cr) as i32;
 const OFF_XER: i32 = offset_of!(PpuThreadState, xer) as i32;
+const OFF_FPSCR: i32 = offset_of!(PpuThreadState, fpscr) as i32;
 const OFF_LR: i32 = offset_of!(PpuThreadState, lr) as i32;
 const OFF_CTR: i32 = offset_of!(PpuThreadState, ctr) as i32;
 const OFF_PC: i32 = offset_of!(PpuThreadState, pc) as i32;
@@ -919,6 +920,13 @@ impl X64Emitter {
         self.emit(0x0F);
         self.emit(op);
         self.modrm(3, dst, src);
+    }
+
+    fn ucomisd_xmm0_xmm1(&mut self) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x2E);
+        self.modrm(3, 0, 1);
     }
 }
 
@@ -1981,14 +1989,23 @@ fn lower_insn(
                     e.store_state_f64(fpr_off(frt), 0);
                     LowerResult::Continue
                 }
-                28 | 29 => {
+                28 | 29 | 30 | 31 => {
                     e.load_state_f64_as_f32(0, fpr_off(fra));
                     e.load_state_f64_as_f32(1, fpr_off(frc));
                     e.sse_ss_op(0x59, 0, 1);
                     e.load_state_f64_as_f32(1, fpr_off(frb));
-                    e.sse_ss_op(if xo == 29 { 0x58 } else { 0x5C }, 0, 1);
+                    e.sse_ss_op(if xo == 29 || xo == 31 { 0x58 } else { 0x5C }, 0, 1);
                     e.cvtss2sd_xmm0();
-                    e.store_state_f64(fpr_off(frt), 0);
+                    if xo == 30 || xo == 31 {
+                        // fnmsubs / fnmadds: negate result
+                        e.store_state_f64(fpr_off(frt), 0);
+                        e.load_state_u64(RAX, fpr_off(frt));
+                        e.mov_r64_imm64(RCX, 1u64 << 63);
+                        e.xor_r64_r64(RAX, RCX);
+                        e.store_state_u64(fpr_off(frt), RAX);
+                    } else {
+                        e.store_state_f64(fpr_off(frt), 0);
+                    }
                     LowerResult::Continue
                 }
                 _ => LowerResult::Unsupported,
@@ -2028,6 +2045,46 @@ fn lower_insn(
             let xo10 = bits(insn, 21, 30);
             let xo5 = bits(insn, 26, 30);
             match xo10 {
+                0 | 32 => {
+                    // fcmpu / fcmpo
+                    let bf = bits(insn, 6, 8);
+                    let shift = ((7 - bf) * 4) as u8;
+                    let cr_mask = !(0xFu32 << shift);
+                    e.load_state_f64(0, fpr_off(fra));
+                    e.load_state_f64(1, fpr_off(frb));
+                    e.ucomisd_xmm0_xmm1();
+                    e.mov_r32_imm32(R10, 0b0100); // GT
+                    e.mov_r32_imm32(R11, 0b0010); // EQ
+                    e.cmov_r32_r32(CC_E, R10, R11);
+                    e.mov_r32_imm32(R11, 0b1000); // LT
+                    e.cmov_r32_r32(CC_B, R10, R11);
+                    e.mov_r32_imm32(R11, 0b0001); // FU (NaN -> PF=1)
+                    e.cmov_r32_r32(0xA, R10, R11); // CC_P = 0xA
+                    // Update FPSCR[12..16]
+                    e.mov_r32_r32(RCX, R10);
+                    e.shl_r32_imm8(RCX, 12);
+                    e.load_state_u32(R11, OFF_FPSCR);
+                    e.and_r32_imm32(R11, !(0x1Fu32 << 12));
+                    e.or_r32_r32(R11, RCX);
+                    e.store_state_u32(OFF_FPSCR, R11);
+                    // Update CR field bf
+                    if shift != 0 {
+                        e.shl_r32_imm8(R10, shift);
+                    }
+                    e.load_state_u32(R11, OFF_CR);
+                    e.and_r32_imm32(R11, cr_mask);
+                    e.or_r32_r32(R11, R10);
+                    e.store_state_u32(OFF_CR, R11);
+                    return LowerResult::Continue;
+                }
+                12 => {
+                    // frsp
+                    e.load_state_f64(0, fpr_off(frb));
+                    e.cvtsd2ss_xmm0();
+                    e.cvtss2sd_xmm0();
+                    e.store_state_f64(fpr_off(frt), 0);
+                    return LowerResult::Continue;
+                }
                 72 => {
                     // fmr
                     e.load_state_u64(RAX, fpr_off(frb));
@@ -2039,6 +2096,14 @@ fn lower_insn(
                     e.load_state_u64(RAX, fpr_off(frb));
                     e.mov_r64_imm64(RCX, 1u64 << 63);
                     e.xor_r64_r64(RAX, RCX);
+                    e.store_state_u64(fpr_off(frt), RAX);
+                    return LowerResult::Continue;
+                }
+                136 => {
+                    // fnabs
+                    e.load_state_u64(RAX, fpr_off(frb));
+                    e.mov_r64_imm64(RCX, 1u64 << 63);
+                    e.or_r64_r64(RAX, RCX);
                     e.store_state_u64(fpr_off(frt), RAX);
                     return LowerResult::Continue;
                 }
@@ -2070,6 +2135,21 @@ fn lower_insn(
                     e.load_state_f64(1, fpr_off(frc));
                     e.sse_sd_op(0x59, 0, 1);
                     e.store_state_f64(fpr_off(frt), 0);
+                    LowerResult::Continue
+                }
+                28 | 29 | 30 | 31 => {
+                    e.load_state_f64(0, fpr_off(fra));
+                    e.load_state_f64(1, fpr_off(frc));
+                    e.sse_sd_op(0x59, 0, 1);
+                    e.load_state_f64(1, fpr_off(frb));
+                    e.sse_sd_op(if xo5 == 29 || xo5 == 31 { 0x58 } else { 0x5C }, 0, 1);
+                    e.store_state_f64(fpr_off(frt), 0);
+                    if xo5 == 30 || xo5 == 31 {
+                        e.load_state_u64(RAX, fpr_off(frt));
+                        e.mov_r64_imm64(RCX, 1u64 << 63);
+                        e.xor_r64_r64(RAX, RCX);
+                        e.store_state_u64(fpr_off(frt), RAX);
+                    }
                     LowerResult::Continue
                 }
                 _ => LowerResult::Unsupported,
@@ -2316,6 +2396,38 @@ mod tests {
                 s.gpr[25] = 24;
                 s.gpr[27] = 32;
                 s.fpr[1] = 3.25;
+            },
+            prog.len() as u64,
+        );
+    }
+
+    #[test]
+    fn test_jit_matches_interpreter_fcmpu_frsp_fnabs_and_fma() {
+        let prog = [
+            // fcmpu cr1, f1, f2 (1.5 < 2.5 -> LT)
+            (63 << 26) | (1 << 23) | (1 << 16) | (2 << 11) | (0 << 1),
+            // fcmpu cr2, f2, f2 (2.5 == 2.5 -> EQ)
+            (63 << 26) | (2 << 23) | (2 << 16) | (2 << 11) | (0 << 1),
+            // fcmpu cr3, f2, f1 (2.5 > 1.5 -> GT)
+            (63 << 26) | (3 << 23) | (2 << 16) | (1 << 11) | (0 << 1),
+            // fcmpu cr4, f3, f1 (NaN -> FU)
+            (63 << 26) | (4 << 23) | (3 << 16) | (1 << 11) | (0 << 1),
+            // frsp f4, f5
+            (63 << 26) | (4 << 21) | (5 << 11) | (12 << 1),
+            // fnabs f6, f1
+            (63 << 26) | (6 << 21) | (1 << 11) | (136 << 1),
+            // fmadd f7, f1, f2, f4 (f1*f4 + f2)
+            (63 << 26) | (7 << 21) | (1 << 16) | (2 << 11) | (4 << 6) | (29 << 1),
+            // fnmadds f8, f1, f2, f4 (-(f1*f4 + f2))
+            (59 << 26) | (8 << 21) | (1 << 16) | (2 << 11) | (4 << 6) | (31 << 1),
+        ];
+        run_diff(
+            &prog,
+            |s| {
+                s.fpr[1] = 1.5;
+                s.fpr[2] = 2.5;
+                s.fpr[3] = f64::NAN;
+                s.fpr[5] = 1.2345678901234567;
             },
             prog.len() as u64,
         );

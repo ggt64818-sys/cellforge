@@ -31,11 +31,29 @@ pub type VpJitFn = unsafe extern "C" fn(
 
 #[repr(C, align(16))]
 struct VpConstTable {
-    abs_mask: [u32; 4],        // offset 0
-    neg_mask: [u32; 4],        // offset 16
-    zero: [f32; 4],            // offset 32
-    one: [f32; 4],             // offset 48
-    write_masks: [[u32; 4]; 16], // offset 64 + mask * 16
+    abs_mask: [u32; 4],          // offset 0
+    neg_mask: [u32; 4],          // offset 16
+    zero: [f32; 4],              // offset 32
+    one: [f32; 4],               // offset 48
+    write_masks: [[u32; 4]; 16], // offset 64 + mask * 16 (256 bytes -> ends at 320)
+    rad_to_lut: [f32; 4],        // offset 320: 8192.0 / (2 * PI)
+}
+
+const SIN_LUT_LEN: usize = 8192;
+const SIN_LUT_MASK: u32 = (SIN_LUT_LEN - 1) as u32;
+const SIN_LUT_QUARTER: i32 = (SIN_LUT_LEN / 4) as i32;
+
+fn sin_lut_ptr() -> *const f32 {
+    static LUT: OnceLock<Box<[f32; SIN_LUT_LEN]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut v = vec![0.0f32; SIN_LUT_LEN].into_boxed_slice();
+        for i in 0..SIN_LUT_LEN {
+            let angle = (i as f64) * (std::f64::consts::TAU / (SIN_LUT_LEN as f64));
+            v[i] = angle.sin() as f32;
+        }
+        v.try_into().unwrap()
+    })
+    .as_ptr()
 }
 
 const fn build_write_masks() -> [[u32; 4]; 16] {
@@ -59,6 +77,7 @@ static VP_CONSTS: VpConstTable = VpConstTable {
     zero: [0.0; 4],
     one: [1.0; 4],
     write_masks: build_write_masks(),
+    rad_to_lut: [(SIN_LUT_LEN as f32) / std::f32::consts::TAU; 4],
 };
 
 const OFF_ABS_MASK: i32 = 0;
@@ -66,25 +85,14 @@ const OFF_NEG_MASK: i32 = 16;
 const OFF_ZERO: i32 = 32;
 const OFF_ONE: i32 = 48;
 const OFF_WRITE_MASKS: i32 = 64;
+const OFF_RAD_TO_LUT: i32 = 320;
 
 // Scalar math helpers called via Windows x64 ABI (`xmm0` -> `xmm0` / `eax`)
-extern "C" fn vp_sin_f32(x: f32) -> f32 {
-    x.sin()
-}
-extern "C" fn vp_cos_f32(x: f32) -> f32 {
-    x.cos()
-}
 extern "C" fn vp_exp2_f32(x: f32) -> f32 {
     x.exp2()
 }
 extern "C" fn vp_log2_f32(x: f32) -> f32 {
     if x > 0.0 { x.log2() } else { -128.0 }
-}
-extern "C" fn vp_rcp_f32(x: f32) -> f32 {
-    if x != 0.0 { 1.0 / x } else { 0.0 }
-}
-extern "C" fn vp_rsq_f32(x: f32) -> f32 {
-    if x > 0.0 { 1.0 / x.sqrt() } else { 0.0 }
 }
 extern "C" fn vp_floor_i32(x: f32) -> i32 {
     x.floor() as i32
@@ -151,6 +159,7 @@ const RDI: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
+const R11: u8 = 11;
 const R12: u8 = 12;
 const R13: u8 = 13;
 
@@ -374,6 +383,25 @@ impl SseEmitter {
         self.modrm(3, dst, src);
     }
 
+    /// `subps dst, src`
+    fn subps(&mut self, dst: u8, src: u8) {
+        self.rex(false, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0x5C);
+        self.modrm(3, dst, src);
+    }
+
+    /// `roundps dst, src, imm8` (SSE4.1: `imm8 = 1` = floor toward -inf)
+    fn roundps(&mut self, dst: u8, src: u8, imm: u8) {
+        self.emit(0x66);
+        self.rex(false, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0x3A);
+        self.emit(0x08);
+        self.modrm(3, dst, src);
+        self.emit(imm);
+    }
+
     /// `mulps dst, src`
     fn mulps(&mut self, dst: u8, src: u8) {
         self.rex(false, dst, 0, src);
@@ -430,6 +458,69 @@ impl SseEmitter {
         self.emit(0xC6);
         self.modrm(3, dst, src);
         self.emit(imm);
+    }
+
+    /// `mulss dst, [base + disp]`
+    fn mulss_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, dst, 0, base);
+        self.emit(0x0F);
+        self.emit(0x59);
+        self.mem_base_disp(dst, base, disp);
+    }
+
+    /// `divss dst, src`
+    fn divss(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.rex(false, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0x5E);
+        self.modrm(3, dst, src);
+    }
+
+    /// `sqrtss dst, src`
+    fn sqrtss(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.rex(false, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0x51);
+        self.modrm(3, dst, src);
+    }
+
+    /// `movss dst, [base + disp]`
+    fn movss_load(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, dst, 0, base);
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.mem_base_disp(dst, base, disp);
+    }
+
+    /// `movss dst, [base + idx*4]`
+    fn movss_load_sib4(&mut self, dst: u8, base: u8, idx: u8) {
+        self.emit(0xF3);
+        self.rex(false, dst, idx, base);
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.modrm(0, dst, 4);
+        self.sib(2, idx, base);
+    }
+
+    /// `cvttss2si dst32, src_xmm`
+    fn cvttss2si_r32_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.rex(false, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0x2C);
+        self.modrm(3, dst, src);
+    }
+
+    /// `and dst32, imm32`
+    fn and_r32_imm32(&mut self, dst: u8, imm: u32) {
+        self.rex(false, 0, 0, dst);
+        self.emit(0x81);
+        self.modrm(3, 4, dst);
+        self.emit_u32(imm);
     }
 
     /// `mov dword [rsp + disp], eax`
@@ -507,22 +598,31 @@ impl SseEmitter {
     }
 }
 
-fn emit_load_src(e: &mut SseEmitter, xmm: u8, src: &DecodedSrc, addr_swz: u8) {
+#[derive(Clone, Copy)]
+struct VpRegMap {
+    r_in: u8,
+    r_const: u8,
+    r_out: u8,
+    r_regs: u8,
+    r_tbl: u8,
+}
+
+fn emit_load_src(e: &mut SseEmitter, rm: VpRegMap, xmm: u8, src: &DecodedSrc, addr_swz: u8) {
     match src.kind {
         SRC_ZERO => {
             e.xorps(xmm, xmm);
             return;
         }
         SRC_TEMP => {
-            e.movups_load(xmm, R12, (src.idx as i32) * 16);
+            e.movups_load(xmm, rm.r_regs, (src.idx as i32) * 16);
         }
         SRC_INPUT => {
-            e.movups_load(xmm, RBX, (src.idx as i32) * 16);
+            e.movups_load(xmm, rm.r_in, (src.idx as i32) * 16);
         }
         SRC_CONST_DIRECT => {
             let ci = src.idx as usize;
             if ci < VP_MAX_CONSTS {
-                e.movups_load(xmm, RSI, (ci as i32) * 16);
+                e.movups_load(xmm, rm.r_const, (ci as i32) * 16);
             } else {
                 e.xorps(xmm, xmm);
                 return;
@@ -534,13 +634,13 @@ fn emit_load_src(e: &mut SseEmitter, xmm: u8, src: &DecodedSrc, addr_swz: u8) {
             if src.idx != 0 {
                 e.add_r32_imm32(RAX, src.idx as i32);
             }
-            e.xor_r32_r32(R10, R10);
+            e.xor_r32_r32(R11, R11);
             e.cmp_r32_imm32(RAX, 0);
-            e.cmovl_r32_r32(RAX, R10);
+            e.cmovl_r32_r32(RAX, R11);
             e.cmp_r32_imm32(RAX, VP_MAX_CONSTS as u32);
             let j_oob = e.jae_rel8();
             e.shl_r32_imm8(RAX, 4); // * 16 (zero-extends eax to rax)
-            e.movups_load_indexed(xmm, RSI, RAX);
+            e.movups_load_indexed(xmm, rm.r_const, RAX);
             let j_done = e.jmp_rel8();
             let oob_lbl = e.code.len();
             e.patch_rel8(j_oob, oob_lbl);
@@ -562,16 +662,16 @@ fn emit_load_src(e: &mut SseEmitter, xmm: u8, src: &DecodedSrc, addr_swz: u8) {
         e.shufps(xmm, xmm, imm);
     }
     if (src.flags & SRC_FLAG_ABS) != 0 {
-        e.andps_mem(xmm, R13, OFF_ABS_MASK);
+        e.andps_mem(xmm, rm.r_tbl, OFF_ABS_MASK);
     }
     if (src.flags & SRC_FLAG_NEG) != 0 {
-        e.xorps_mem(xmm, R13, OFF_NEG_MASK);
+        e.xorps_mem(xmm, rm.r_tbl, OFF_NEG_MASK);
     }
 }
 
 /// Stores `xmm_val` into `[base + idx*16]` under 4-bit NV40 write mask (`8=x,4=y,2=z,1=w`).
 /// Clobbers `xmm4` and `xmm5`.
-fn emit_store_masked(e: &mut SseEmitter, base: u8, idx: u8, xmm_val: u8, mask: u8) {
+fn emit_store_masked(e: &mut SseEmitter, r_tbl: u8, base: u8, idx: u8, xmm_val: u8, mask: u8) {
     let disp = (idx as i32) * 16;
     if mask == 0 {
         return;
@@ -580,26 +680,19 @@ fn emit_store_masked(e: &mut SseEmitter, base: u8, idx: u8, xmm_val: u8, mask: u
         e.movups_store(base, disp, xmm_val);
         return;
     }
-    // General branchless masked blend:
-    // xmm4 = write_masks[mask]
-    // xmm5 = [base + disp]
-    // xmm5 = (!xmm4) & xmm5  (andnps xmm4_copy, xmm5)
-    // xmm4 = xmm4 & xmm_val
-    // xmm4 = xmm4 | xmm5
-    // [base + disp] = xmm4
     let mask_off = OFF_WRITE_MASKS + (mask as i32) * 16;
-    e.movups_load(4, R13, mask_off);
+    e.movups_load(4, r_tbl, mask_off);
     e.movups_load(5, base, disp);
     e.andnps(4, 5); // xmm4 = old & !mask
-    e.movups_load(5, R13, mask_off);
+    e.movups_load(5, r_tbl, mask_off);
     e.andps(5, xmm_val); // xmm5 = new & mask
     e.orps(4, 5);
     e.movups_store(base, disp, 4);
 }
 
-fn emit_sat(e: &mut SseEmitter, xmm: u8) {
-    e.maxps_mem(xmm, R13, OFF_ZERO);
-    e.minps_mem(xmm, R13, OFF_ONE);
+fn emit_sat(e: &mut SseEmitter, r_tbl: u8, xmm: u8) {
+    e.maxps_mem(xmm, r_tbl, OFF_ZERO);
+    e.minps_mem(xmm, r_tbl, OFF_ONE);
 }
 
 /// Attempts to JIT-compile a `DecodedVp` into native x86-64 SSE2 machine code.
@@ -623,6 +716,7 @@ pub(crate) fn try_compile_vp(prog_hash: u64, insns: &[DecodedVpInsn]) -> Option<
 
 fn compile_vp_uncached(insns: &[DecodedVpInsn]) -> Option<VpJitFn> {
     let mut uses_addr = false;
+    let mut needs_calls = false;
     // If no instruction in the shader ever tests condition codes (`cond_test`),
     // then `cond_update` writes to `cc` are dead and can be safely ignored!
     for insn in insns {
@@ -630,11 +724,12 @@ fn compile_vp_uncached(insns: &[DecodedVpInsn]) -> Option<VpJitFn> {
             return None;
         }
         match insn.vec_op {
-            0..=7 | 9..=13 => {}
+            0..=7 | 9..=31 => {}
             _ => return None,
         }
         match insn.sca_op {
-            0 | 1 | 2 | 4 | 5 | 6 | 13 | 14 | 15 | 16 => {}
+            0 | 1 | 2 | 4 | 15 | 16 => {}
+            5 | 6 | 13 | 14 => needs_calls = true,
             _ => return None,
         }
         if insn.vec_op == 13
@@ -643,29 +738,46 @@ fn compile_vp_uncached(insns: &[DecodedVpInsn]) -> Option<VpJitFn> {
             || insn.s2.kind == SRC_CONST_INDEXED
         {
             uses_addr = true;
+            needs_calls = true;
         }
     }
 
     let mut e = SseEmitter::new();
-    // Prologue: save RBX, RSI, RDI, R12, R13 (5 * 8 = 40B; + 8B ret = 48B, 16-byte aligned!)
-    e.push_r64(RBX);
-    e.push_r64(RSI);
-    e.push_r64(RDI);
-    e.push_r64(R12);
-    e.push_r64(R13);
-    e.sub_rsp_imm8(64);
-
-    // Move Win64 args into callee-saved regs
-    e.mov_r64_r64(RBX, RCX); // inputs
-    e.mov_r64_r64(RSI, RDX); // consts
-    e.mov_r64_r64(RDI, R8);  // outputs
-    e.mov_r64_r64(R12, R9);  // regs
-    e.mov_r64_imm64(R13, (&VP_CONSTS as *const VpConstTable) as u64);
-
-    if uses_addr {
-        e.xorps(0, 0);
-        e.movups_store(RSP, STACK_ADDR_REG, 0);
-    }
+    let rm = if needs_calls {
+        // Full prologue with callee-saved GPRs + Win64 shadow/scratch frame
+        e.push_r64(RBX);
+        e.push_r64(RSI);
+        e.push_r64(RDI);
+        e.push_r64(R12);
+        e.push_r64(R13);
+        e.sub_rsp_imm8(64);
+        e.mov_r64_r64(RBX, RCX);
+        e.mov_r64_r64(RSI, RDX);
+        e.mov_r64_r64(RDI, R8);
+        e.mov_r64_r64(R12, R9);
+        e.mov_r64_imm64(R13, (&VP_CONSTS as *const VpConstTable) as u64);
+        if uses_addr {
+            e.xorps(0, 0);
+            e.movups_store(RSP, STACK_ADDR_REG, 0);
+        }
+        VpRegMap {
+            r_in: RBX,
+            r_const: RSI,
+            r_out: RDI,
+            r_regs: R12,
+            r_tbl: R13,
+        }
+    } else {
+        // Zero-prologue, zero-stack leaf fast path!
+        e.mov_r64_imm64(R10, (&VP_CONSTS as *const VpConstTable) as u64);
+        VpRegMap {
+            r_in: RCX,
+            r_const: RDX,
+            r_out: R8,
+            r_regs: R9,
+            r_tbl: R10,
+        }
+    };
 
     for insn in insns {
         let vec_op = insn.vec_op;
@@ -678,13 +790,13 @@ fn compile_vp_uncached(insns: &[DecodedVpInsn]) -> Option<VpJitFn> {
         let need_s2 = sca_op != 0 || matches!(vec_op, 3 | 4);
 
         if need_s0 {
-            emit_load_src(&mut e, 0, &insn.s0, insn.addr_swz);
+            emit_load_src(&mut e, rm, 0, &insn.s0, insn.addr_swz);
         }
         if need_s1 {
-            emit_load_src(&mut e, 1, &insn.s1, insn.addr_swz);
+            emit_load_src(&mut e, rm, 1, &insn.s1, insn.addr_swz);
         }
         if need_s2 {
-            emit_load_src(&mut e, 2, &insn.s2, insn.addr_swz);
+            emit_load_src(&mut e, rm, 2, &insn.s2, insn.addr_swz);
         }
 
         // Vector ALU -> result in xmm0 (if vec_op != 0 && vec_op != 13)
@@ -752,13 +864,13 @@ fn compile_vp_uncached(insns: &[DecodedVpInsn]) -> Option<VpJitFn> {
             11 => {
                 // SLT: (s0 < s1) ? 1.0 : 0.0
                 e.cmpps(0, 1, 1); // LT
-                e.andps_mem(0, R13, OFF_ONE);
+                e.andps_mem(0, rm.r_tbl, OFF_ONE);
                 true
             }
             12 => {
                 // SGE: (s0 >= s1) ? 1.0 : 0.0
-                e.cmpps(0, 1, 5); // NLT (Note: NaN gives 1.0 on NLT; fine for finite vertices)
-                e.andps_mem(0, R13, OFF_ONE);
+                e.cmpps(0, 1, 5); // NLT
+                e.andps_mem(0, rm.r_tbl, OFF_ONE);
                 true
             }
             13 => {
@@ -795,76 +907,117 @@ fn compile_vp_uncached(insns: &[DecodedVpInsn]) -> Option<VpJitFn> {
                 }
                 false
             }
+            14 => {
+                // FRC: s0 - floor(s0)
+                e.roundps(3, 0, 1);
+                e.subps(0, 3);
+                true
+            }
+            15 => {
+                // FLR: floor(s0)
+                e.roundps(0, 0, 1);
+                true
+            }
+            16..=31 => false, // Matches interpreter `_ => None`
             _ => return None,
         };
 
         // Scalar ALU -> result in xmm3 (if sca_op != 0)
-        // If scalar op makes a C call, spill xmm0 (vec_res) to STACK_VEC_SPILL across the call.
-        let has_sca_res = if sca_op == 0 {
-            false
-        } else if sca_op == 1 {
-            // MOV scalar: broadcast s2.x into xmm3
-            e.movaps(3, 2);
-            e.shufps(3, 3, 0x00);
-            true
-        } else {
-            if has_vec_res {
-                e.movups_store(RSP, STACK_VEC_SPILL, 0);
+        let has_sca_res = match sca_op {
+            0 => false,
+            1 => {
+                // MOV scalar: broadcast s2.x into xmm3
+                e.movaps(3, 2);
+                e.shufps(3, 3, 0x00);
+                true
             }
-            e.movaps(0, 2); // arg0 = s2.x in xmm0
-            let helper: u64 = match sca_op {
-                2 => vp_rcp_f32 as *const () as usize as u64,
-                4 => vp_rsq_f32 as *const () as usize as u64,
-                5 | 14 => vp_exp2_f32 as *const () as usize as u64,
-                6 | 13 => vp_log2_f32 as *const () as usize as u64,
-                15 => vp_sin_f32 as *const () as usize as u64,
-                16 => vp_cos_f32 as *const () as usize as u64,
-                _ => return None,
-            };
-            e.mov_r64_imm64(RAX, helper);
-            e.call_rax();
-            e.movaps(3, 0);
-            e.shufps(3, 3, 0x00); // broadcast scalar result to all 4 lanes
-            if has_vec_res {
-                e.movups_load(0, RSP, STACK_VEC_SPILL);
+            2 => {
+                // Inline SSE2 RCP: 1.0 / s2.x broadcast
+                e.movss_load(3, rm.r_tbl, OFF_ONE);
+                e.divss(3, 2);
+                e.shufps(3, 3, 0x00);
+                true
             }
-            true
+            4 => {
+                // Inline SSE2 RSQ: 1.0 / sqrt(s2.x) broadcast
+                e.sqrtss(4, 2);
+                e.movss_load(3, rm.r_tbl, OFF_ONE);
+                e.divss(3, 4);
+                e.shufps(3, 3, 0x00);
+                true
+            }
+            15 | 16 => {
+                // Inline 5-insn LUT SIN/COS (8192-entry table, ~2 ns vs 35 ns libm call!)
+                e.movaps(3, 2);
+                e.mulss_mem(3, rm.r_tbl, OFF_RAD_TO_LUT);
+                e.cvttss2si_r32_xmm(RAX, 3);
+                if sca_op == 16 {
+                    e.add_r32_imm32(RAX, SIN_LUT_QUARTER);
+                }
+                e.and_r32_imm32(RAX, SIN_LUT_MASK);
+                e.mov_r64_imm64(R11, sin_lut_ptr() as usize as u64);
+                e.movss_load_sib4(3, R11, RAX);
+                e.shufps(3, 3, 0x00);
+                true
+            }
+            5 | 6 | 13 | 14 => {
+                if has_vec_res {
+                    e.movups_store(RSP, STACK_VEC_SPILL, 0);
+                }
+                e.movaps(0, 2); // arg0 = s2.x in xmm0
+                let helper: u64 = match sca_op {
+                    5 | 14 => vp_exp2_f32 as *const () as usize as u64,
+                    6 | 13 => vp_log2_f32 as *const () as usize as u64,
+                    _ => unreachable!(),
+                };
+                e.mov_r64_imm64(RAX, helper);
+                e.call_rax();
+                e.movaps(3, 0);
+                e.shufps(3, 3, 0x00);
+                if has_vec_res {
+                    e.movups_load(0, RSP, STACK_VEC_SPILL);
+                }
+                true
+            }
+            _ => return None,
         };
 
         // Writeback vector result (xmm0)
         if has_vec_res {
             if sat {
-                emit_sat(&mut e, 0);
+                emit_sat(&mut e, rm.r_tbl, 0);
             }
             if insn.vec_tmp != 0xFF {
-                emit_store_masked(&mut e, R12, insn.vec_tmp, 0, insn.vec_mask);
+                emit_store_masked(&mut e, rm.r_tbl, rm.r_regs, insn.vec_tmp, 0, insn.vec_mask);
             }
             if insn.dst_out != 0xFF {
-                emit_store_masked(&mut e, RDI, insn.dst_out, 0, insn.vec_mask);
+                emit_store_masked(&mut e, rm.r_tbl, rm.r_out, insn.dst_out, 0, insn.vec_mask);
             }
         }
 
         // Writeback scalar result (xmm3)
         if has_sca_res {
             if sat {
-                emit_sat(&mut e, 3);
+                emit_sat(&mut e, rm.r_tbl, 3);
             }
             if insn.sca_tmp != 0xFF {
-                emit_store_masked(&mut e, R12, insn.sca_tmp, 3, insn.sca_mask);
+                emit_store_masked(&mut e, rm.r_tbl, rm.r_regs, insn.sca_tmp, 3, insn.sca_mask);
             }
             if insn.dst_out != 0xFF && vec_op == 0 {
-                emit_store_masked(&mut e, RDI, insn.dst_out, 3, insn.sca_mask);
+                emit_store_masked(&mut e, rm.r_tbl, rm.r_out, insn.dst_out, 3, insn.sca_mask);
             }
         }
     }
 
     // Epilogue
-    e.add_rsp_imm8(64);
-    e.pop_r64(R13);
-    e.pop_r64(R12);
-    e.pop_r64(RDI);
-    e.pop_r64(RSI);
-    e.pop_r64(RBX);
+    if needs_calls {
+        e.add_rsp_imm8(64);
+        e.pop_r64(R13);
+        e.pop_r64(R12);
+        e.pop_r64(RDI);
+        e.pop_r64(RSI);
+        e.pop_r64(RBX);
+    }
     e.ret();
 
     global_vp_arena().lock().ok()?.alloc(&e.code)

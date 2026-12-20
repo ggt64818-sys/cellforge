@@ -12,7 +12,7 @@ use cellforge_rsx::{PresentedFrame, RsxStats};
 const STACK_SIZE: u32 = 0x10_0000; // 1 MiB PPU main thread stack
 const TLS_BASE: u32 = 0x2F00_0000;
 const ARGS_BASE: u32 = 0x2F80_0000;
-const DEFAULT_SLICE: u64 = 8192;
+const DEFAULT_SLICE: u64 = 32768;
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {

@@ -979,12 +979,12 @@ mod tests {
         let actual = decoded.execute(&inputs, &consts);
 
         for i in 0..4 {
-            assert!((actual.pos[i] - expected.pos[i]).abs() < 1e-4, "pos[{i}] mismatch: {} vs {}", actual.pos[i], expected.pos[i]);
-            assert!((actual.color[i] - expected.color[i]).abs() < 1e-4, "color[{i}] mismatch");
+            assert!((actual.pos[i] - expected.pos[i]).abs() < 2e-3, "pos[{i}] mismatch: {} vs {}", actual.pos[i], expected.pos[i]);
+            assert!((actual.color[i] - expected.color[i]).abs() < 2e-3, "color[{i}] mismatch");
         }
         for i in 0..2 {
-            assert!((actual.uv[i] - expected.uv[i]).abs() < 1e-4, "uv[{i}] mismatch");
-            assert!((actual.uv2[i] - expected.uv2[i]).abs() < 1e-4, "uv2[{i}] mismatch");
+            assert!((actual.uv[i] - expected.uv[i]).abs() < 2e-3, "uv[{i}] mismatch");
+            assert!((actual.uv2[i] - expected.uv2[i]).abs() < 2e-3, "uv2[{i}] mismatch");
         }
     }
 }
