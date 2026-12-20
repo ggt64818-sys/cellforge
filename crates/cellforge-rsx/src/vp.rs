@@ -15,6 +15,467 @@ pub struct VpOutput {
     pub tex1: [f32; 4],
 }
 
+const SRC_ZERO: u8 = 0;
+const SRC_TEMP: u8 = 1;
+const SRC_INPUT: u8 = 2;
+const SRC_CONST_DIRECT: u8 = 3;
+const SRC_CONST_INDEXED: u8 = 4;
+
+const SRC_FLAG_ABS: u8 = 1;
+const SRC_FLAG_NEG: u8 = 2;
+const SRC_FLAG_ID_SWZ: u8 = 4;
+
+const INSN_FLAG_SAT: u8 = 1;
+const INSN_FLAG_COND_TEST: u8 = 2;
+const INSN_FLAG_COND_UPDATE: u8 = 4;
+const INSN_FLAG_FAST_VEC: u8 = 8;
+
+#[derive(Clone, Copy)]
+struct DecodedSrc {
+    kind: u8,
+    flags: u8,
+    idx: u16,
+    swz: [u8; 4],
+}
+
+impl DecodedSrc {
+    #[inline]
+    fn decode(src17: u32, abs_flag: bool, input_src: usize, base_const: usize, index_const: bool) -> Self {
+        let reg_type = (src17 & 3) as u8;
+        let (kind, idx) = match reg_type {
+            1 => (SRC_TEMP, (((src17 >> 2) & 0x3F) & 31) as u16),
+            2 => (SRC_INPUT, (input_src & 15) as u16),
+            3 => {
+                if index_const {
+                    (SRC_CONST_INDEXED, base_const as u16)
+                } else {
+                    (SRC_CONST_DIRECT, base_const as u16)
+                }
+            }
+            _ => (SRC_ZERO, 0),
+        };
+        let sx = ((src17 >> 14) & 3) as u8;
+        let sy = ((src17 >> 12) & 3) as u8;
+        let sz = ((src17 >> 10) & 3) as u8;
+        let sw = ((src17 >> 8) & 3) as u8;
+        let neg = ((src17 >> 16) & 1) != 0;
+        let mut flags = 0u8;
+        if abs_flag {
+            flags |= SRC_FLAG_ABS;
+        }
+        if neg {
+            flags |= SRC_FLAG_NEG;
+        }
+        if sx == 0 && sy == 1 && sz == 2 && sw == 3 {
+            flags |= SRC_FLAG_ID_SWZ;
+        }
+        Self {
+            kind,
+            flags,
+            idx,
+            swz: [sx, sy, sz, sw],
+        }
+    }
+
+    #[inline(always)]
+    fn fetch(
+        &self,
+        addr_val: i32,
+        regs: &[[f32; 4]; 32],
+        inputs: &[[f32; 4]; 16],
+        consts: &[[f32; 4]; VP_MAX_CONSTS],
+    ) -> [f32; 4] {
+        let raw = match self.kind {
+            SRC_TEMP => regs[self.idx as usize],
+            SRC_INPUT => inputs[self.idx as usize],
+            SRC_CONST_DIRECT => {
+                let ci = self.idx as usize;
+                if ci < VP_MAX_CONSTS { consts[ci] } else { [0.0; 4] }
+            }
+            SRC_CONST_INDEXED => {
+                let ci = (self.idx as i32).wrapping_add(addr_val).max(0) as usize;
+                if ci < VP_MAX_CONSTS { consts[ci] } else { [0.0; 4] }
+            }
+            _ => [0.0; 4],
+        };
+        if self.flags == SRC_FLAG_ID_SWZ {
+            return raw;
+        }
+        let mut out = if (self.flags & SRC_FLAG_ID_SWZ) != 0 {
+            raw
+        } else {
+            [
+                raw[self.swz[0] as usize],
+                raw[self.swz[1] as usize],
+                raw[self.swz[2] as usize],
+                raw[self.swz[3] as usize],
+            ]
+        };
+        if (self.flags & SRC_FLAG_ABS) != 0 {
+            out = [out[0].abs(), out[1].abs(), out[2].abs(), out[3].abs()];
+        }
+        if (self.flags & SRC_FLAG_NEG) != 0 {
+            out = [-out[0], -out[1], -out[2], -out[3]];
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DecodedVpInsn {
+    vec_op: u8,
+    sca_op: u8,
+    addr_swz: u8,
+    flags: u8,
+    dst_out: u8,
+    vec_tmp: u8,
+    sca_tmp: u8,
+    vec_mask: u8,
+    sca_mask: u8,
+    cond_op: u8,
+    cond_swz: u8,
+    s0: DecodedSrc,
+    s1: DecodedSrc,
+    s2: DecodedSrc,
+}
+
+/// Pre-decoded NV40 Vertex Program starting at a specific `start_pc`.
+/// Eliminates per-vertex 128-bit VLIW bitfield decoding, `OnceLock` checks, and unused register zeroing.
+#[derive(Clone)]
+pub struct DecodedVp {
+    insns: Vec<DecodedVpInsn>,
+    max_reg_plus1: usize,
+}
+
+impl DecodedVp {
+    pub fn decode(program: &[[u32; 4]; VP_MAX_INSNS], start_pc: usize) -> Self {
+        let mut insns = Vec::with_capacity(32);
+        let mut max_reg_plus1 = 0usize;
+        let mut pc = start_pc % VP_MAX_INSNS;
+        for _ in 0..256 {
+            let [d0, d1, d2, d3] = program[pc];
+            let vec_op = ((d1 >> 22) & 0x1F) as u8;
+            let sca_op = ((d1 >> 27) & 0x1F) as u8;
+            let input_src = ((d1 >> 8) & 0xF) as usize;
+            let base_const = ((d1 >> 12) & 0x3FF) as usize;
+
+            let index_const = (d3 & 2) != 0;
+            let addr_swz = (d0 & 3) as u8;
+            let cond_swz = ((d0 >> 2) & 0xFF) as u8;
+            let cond_op = ((d0 >> 10) & 7) as u8;
+            let cond_test = ((d0 >> 13) & 1) != 0;
+            let cond_update = ((d0 >> 14) & 1) != 0;
+            let sat = ((d0 >> 29) & 1) != 0;
+
+            let src0 = ((d1 & 0xFF) << 9) | ((d2 >> 23) & 0x1FF);
+            let src1 = (d2 >> 6) & 0x1FFFF;
+            let src2 = ((d2 & 0x3F) << 11) | ((d3 >> 21) & 0x7FF);
+            let abs0 = ((d0 >> 21) & 1) != 0;
+            let abs1 = ((d0 >> 22) & 1) != 0;
+            let abs2 = ((d0 >> 23) & 1) != 0;
+
+            let s0 = DecodedSrc::decode(src0, abs0, input_src, base_const, index_const);
+            let s1 = DecodedSrc::decode(src1, abs1, input_src, base_const, index_const);
+            let s2 = DecodedSrc::decode(src2, abs2, input_src, base_const, index_const);
+
+            let dst_out_raw = ((d3 >> 2) & 0x1F) as u8;
+            let vec_tmp_raw = ((d0 >> 15) & 0x3F) as u8;
+            let sca_tmp_raw = ((d3 >> 7) & 0x3F) as u8;
+            let vec_mask = ((d3 >> 13) & 0xF) as u8;
+            let sca_mask = ((d3 >> 17) & 0xF) as u8;
+
+            let dst_out = if dst_out_raw < 16 { dst_out_raw } else { 0xFF };
+            let vec_tmp = if vec_tmp_raw < 32 { vec_tmp_raw } else { 0xFF };
+            let sca_tmp = if sca_tmp_raw < 32 { sca_tmp_raw } else { 0xFF };
+
+            for s in [s0, s1, s2] {
+                if s.kind == SRC_TEMP {
+                    max_reg_plus1 = max_reg_plus1.max(s.idx as usize + 1);
+                }
+            }
+            if vec_tmp < 32 {
+                max_reg_plus1 = max_reg_plus1.max(vec_tmp as usize + 1);
+            }
+            if sca_tmp < 32 {
+                max_reg_plus1 = max_reg_plus1.max(sca_tmp as usize + 1);
+            }
+
+            let mut flags = 0u8;
+            if sat {
+                flags |= INSN_FLAG_SAT;
+            }
+            if cond_test {
+                flags |= INSN_FLAG_COND_TEST;
+            }
+            if cond_update {
+                flags |= INSN_FLAG_COND_UPDATE;
+            }
+            if !sat && !cond_test && !cond_update && vec_mask == 0xF {
+                flags |= INSN_FLAG_FAST_VEC;
+            }
+
+            insns.push(DecodedVpInsn {
+                vec_op,
+                sca_op,
+                addr_swz,
+                flags,
+                dst_out,
+                vec_tmp,
+                sca_tmp,
+                vec_mask,
+                sca_mask,
+                cond_op,
+                cond_swz,
+                s0,
+                s1,
+                s2,
+            });
+
+            if (d3 & 1) != 0 {
+                break;
+            }
+            pc = (pc + 1) % VP_MAX_INSNS;
+        }
+        Self {
+            insns,
+            max_reg_plus1: max_reg_plus1.min(32),
+        }
+    }
+
+    #[inline]
+    pub fn execute(
+        &self,
+        inputs: &[[f32; 4]; 16],
+        consts: &[[f32; 4]; VP_MAX_CONSTS],
+    ) -> VpOutput {
+        let mut regs = [[0.0f32; 4]; 32];
+        let _ = self.max_reg_plus1;
+        let mut outputs = [[0.0f32; 4]; 16];
+        outputs[0] = inputs[0];
+        outputs[1] = inputs[3];
+        outputs[7] = inputs[8];
+        let mut addr_reg = [0i32; 4];
+        let mut cc = [0i8; 4];
+
+        for insn in &self.insns {
+            let addr_val = addr_reg[insn.addr_swz as usize];
+            let vec_op = insn.vec_op;
+            let sca_op = insn.sca_op;
+
+            let s0 = if vec_op != 0 {
+                insn.s0.fetch(addr_val, &regs, inputs, consts)
+            } else {
+                [0.0; 4]
+            };
+            let s1 = if matches!(vec_op, 2 | 4..=12) {
+                insn.s1.fetch(addr_val, &regs, inputs, consts)
+            } else {
+                [0.0; 4]
+            };
+            let s2 = if sca_op != 0 || matches!(vec_op, 3 | 4) {
+                insn.s2.fetch(addr_val, &regs, inputs, consts)
+            } else {
+                [0.0; 4]
+            };
+
+            let vec_res: Option<[f32; 4]> = match vec_op {
+                0 => None,
+                1 => Some(s0),
+                2 => Some([s0[0] * s1[0], s0[1] * s1[1], s0[2] * s1[2], s0[3] * s1[3]]),
+                3 => Some([s0[0] + s2[0], s0[1] + s2[1], s0[2] + s2[2], s0[3] + s2[3]]),
+                4 => Some([
+                    s0[0].mul_add(s1[0], s2[0]),
+                    s0[1].mul_add(s1[1], s2[1]),
+                    s0[2].mul_add(s1[2], s2[2]),
+                    s0[3].mul_add(s1[3], s2[3]),
+                ]),
+                5 => {
+                    let d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2];
+                    Some([d; 4])
+                }
+                6 => {
+                    let d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2] + s1[3];
+                    Some([d; 4])
+                }
+                7 => {
+                    let d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2] + s0[3] * s1[3];
+                    Some([d; 4])
+                }
+                8 => Some([1.0, s0[1] * s1[1], s0[2], s1[3]]),
+                9 => Some([
+                    s0[0].min(s1[0]),
+                    s0[1].min(s1[1]),
+                    s0[2].min(s1[2]),
+                    s0[3].min(s1[3]),
+                ]),
+                10 => Some([
+                    s0[0].max(s1[0]),
+                    s0[1].max(s1[1]),
+                    s0[2].max(s1[2]),
+                    s0[3].max(s1[3]),
+                ]),
+                11 => Some([
+                    if s0[0] < s1[0] { 1.0 } else { 0.0 },
+                    if s0[1] < s1[1] { 1.0 } else { 0.0 },
+                    if s0[2] < s1[2] { 1.0 } else { 0.0 },
+                    if s0[3] < s1[3] { 1.0 } else { 0.0 },
+                ]),
+                12 => Some([
+                    if s0[0] >= s1[0] { 1.0 } else { 0.0 },
+                    if s0[1] >= s1[1] { 1.0 } else { 0.0 },
+                    if s0[2] >= s1[2] { 1.0 } else { 0.0 },
+                    if s0[3] >= s1[3] { 1.0 } else { 0.0 },
+                ]),
+                13 => {
+                    let mask = insn.vec_mask;
+                    if (mask & 8) != 0 {
+                        addr_reg[0] = s0[0].floor() as i32;
+                    }
+                    if (mask & 4) != 0 {
+                        addr_reg[1] = s0[1].floor() as i32;
+                    }
+                    if (mask & 2) != 0 {
+                        addr_reg[2] = s0[2].floor() as i32;
+                    }
+                    if (mask & 1) != 0 {
+                        addr_reg[3] = s0[3].floor() as i32;
+                    }
+                    None
+                }
+                14 => Some([
+                    s0[0].fract(),
+                    s0[1].fract(),
+                    s0[2].fract(),
+                    s0[3].fract(),
+                ]),
+                15 => Some([
+                    s0[0].floor(),
+                    s0[1].floor(),
+                    s0[2].floor(),
+                    s0[3].floor(),
+                ]),
+                _ => None,
+            };
+
+            let sca_res: Option<[f32; 4]> = if sca_op == 0 {
+                None
+            } else {
+                let sx = s2[0];
+                match sca_op {
+                    1 => Some([sx; 4]),
+                    2 => Some([if sx != 0.0 { 1.0 / sx } else { 0.0 }; 4]),
+                    3 => Some([(if sx != 0.0 { 1.0 / sx } else { 0.0 }).clamp(5.421e-20, 1.884e19); 4]),
+                    4 => Some([if sx > 0.0 { 1.0 / sx.sqrt() } else { 0.0 }; 4]),
+                    5 => Some([sx.exp2(); 4]),
+                    6 => Some([if sx > 0.0 { sx.log2() } else { -128.0 }; 4]),
+                    7 => {
+                        let x = s2[0].max(0.0);
+                        let y = s2[1].max(0.0);
+                        let w = s2[3].clamp(-128.0, 128.0);
+                        let spec = if x > 0.0 { y.powf(w) } else { 0.0 };
+                        Some([1.0, x, spec, 1.0])
+                    }
+                    13 => Some([if sx > 0.0 { sx.log2() } else { -128.0 }; 4]),
+                    14 => Some([sx.exp2(); 4]),
+                    15 => Some([sx.sin(); 4]),
+                    16 => Some([sx.cos(); 4]),
+                    _ => None,
+                }
+            };
+
+            if let Some(mut v) = vec_res {
+                if (insn.flags & INSN_FLAG_FAST_VEC) != 0 {
+                    if insn.vec_tmp != 0xFF {
+                        regs[insn.vec_tmp as usize] = v;
+                    }
+                    if insn.dst_out != 0xFF {
+                        outputs[insn.dst_out as usize] = v;
+                    }
+                } else {
+                    if (insn.flags & INSN_FLAG_SAT) != 0 {
+                        v = [
+                            v[0].clamp(0.0, 1.0),
+                            v[1].clamp(0.0, 1.0),
+                            v[2].clamp(0.0, 1.0),
+                            v[3].clamp(0.0, 1.0),
+                        ];
+                    }
+                    let cond_test = (insn.flags & INSN_FLAG_COND_TEST) != 0;
+                    if (insn.flags & INSN_FLAG_COND_UPDATE) != 0 {
+                        update_cc(&mut cc, v, u32::from(insn.vec_mask));
+                    }
+                    if insn.vec_tmp != 0xFF {
+                        apply_mask_cond(
+                            &mut regs[insn.vec_tmp as usize],
+                            v,
+                            u32::from(insn.vec_mask),
+                            cond_test,
+                            u32::from(insn.cond_op),
+                            u32::from(insn.cond_swz),
+                            cc,
+                        );
+                    }
+                    if insn.dst_out != 0xFF {
+                        apply_mask_cond(
+                            &mut outputs[insn.dst_out as usize],
+                            v,
+                            u32::from(insn.vec_mask),
+                            cond_test,
+                            u32::from(insn.cond_op),
+                            u32::from(insn.cond_swz),
+                            cc,
+                        );
+                    }
+                }
+            }
+            if let Some(mut v) = sca_res {
+                if (insn.flags & INSN_FLAG_SAT) != 0 {
+                    v = [
+                        v[0].clamp(0.0, 1.0),
+                        v[1].clamp(0.0, 1.0),
+                        v[2].clamp(0.0, 1.0),
+                        v[3].clamp(0.0, 1.0),
+                    ];
+                }
+                let cond_test = (insn.flags & INSN_FLAG_COND_TEST) != 0;
+                if (insn.flags & INSN_FLAG_COND_UPDATE) != 0 && vec_op == 0 {
+                    update_cc(&mut cc, v, u32::from(insn.sca_mask));
+                }
+                if insn.sca_tmp != 0xFF {
+                    apply_mask_cond(
+                        &mut regs[insn.sca_tmp as usize],
+                        v,
+                        u32::from(insn.sca_mask),
+                        cond_test,
+                        u32::from(insn.cond_op),
+                        u32::from(insn.cond_swz),
+                        cc,
+                    );
+                }
+                if insn.dst_out != 0xFF && vec_op == 0 {
+                    apply_mask_cond(
+                        &mut outputs[insn.dst_out as usize],
+                        v,
+                        u32::from(insn.sca_mask),
+                        cond_test,
+                        u32::from(insn.cond_op),
+                        u32::from(insn.cond_swz),
+                        cc,
+                    );
+                }
+            }
+        }
+
+        VpOutput {
+            pos: outputs[0],
+            color: outputs[1],
+            uv: [outputs[7][0], outputs[7][1]],
+            uv2: [outputs[7][2], outputs[7][3]],
+            tex1: outputs[8],
+        }
+    }
+}
+
 #[inline]
 fn swizzle_src(val: [f32; 4], src17: u32, abs_flag: bool) -> [f32; 4] {
     let sx = ((src17 >> 14) & 3) as usize;
@@ -374,5 +835,51 @@ pub fn execute_vp(
         uv: [outputs[7][0], outputs[7][1]],
         uv2: [outputs[7][2], outputs[7][3]],
         tex1: outputs[8],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decoded_vp_matches_interpreter_on_real_nv40_microcode() {
+        let mut program = [[0u32; 4]; VP_MAX_INSNS];
+        // Real 8-instruction NV40 vertex shader (MUL/MAD matrix transform + UV/color copy)
+        let shader: [[u32; 4]; 8] = [
+            [0x401F_9C6C, 0x0081_030D, 0x8106_C0C3, 0x6041_FF84],
+            [0x0000_1C6C, 0x0080_102A, 0x8107_00C3, 0x6041_DFFC],
+            [0x0000_1C6C, 0x0100_0000, 0x0107_00C3, 0x0021_DFFC],
+            [0x0000_1C6C, 0x0100_2055, 0x0107_00C3, 0x0021_DFFC],
+            [0x0000_1C6C, 0x0100_307F, 0x8104_C0C2, 0x4021_BFFC],
+            [0x401F_9C6C, 0x0040_0808, 0x8106_C083, 0x6041_FF9C],
+            [0x0000_1C6C, 0x0081_107F, 0x8080_00C3, 0x6040_5FFC],
+            [0x401F_9C6C, 0x0040_000D, 0x8086_C083, 0x6041_FF81],
+        ];
+        for (i, w) in shader.iter().enumerate() {
+            program[91 + i] = *w;
+        }
+        let mut inputs = [[0.0f32; 4]; 16];
+        inputs[0] = [1.5, -2.25, 0.5, 1.0];
+        inputs[3] = [0.8, 0.6, 0.4, 1.0];
+        inputs[8] = [0.25, 0.75, 0.1, 0.9];
+
+        let mut consts = [[0.0f32; 4]; VP_MAX_CONSTS];
+        consts[0] = [2.0, 0.0, 0.0, 0.0];
+        consts[1] = [0.0, 2.0, 0.0, 0.0];
+        consts[2] = [0.0, 0.0, 1.0, 0.0];
+        consts[3] = [0.5, -0.5, 0.0, 1.0];
+        consts[16] = [1.0, 0.5, 0.25, 1.0];
+        consts[17] = [1.0, 1.0, 1.0, 1.0];
+
+        let expected = execute_vp(&program, 91, &inputs, &consts);
+        let decoded = DecodedVp::decode(&program, 91);
+        let actual = decoded.execute(&inputs, &consts);
+
+        assert_eq!(actual.pos, expected.pos);
+        assert_eq!(actual.color, expected.color);
+        assert_eq!(actual.uv, expected.uv);
+        assert_eq!(actual.uv2, expected.uv2);
+        assert_eq!(actual.tex1, expected.tex1);
     }
 }

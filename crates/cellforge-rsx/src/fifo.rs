@@ -269,6 +269,7 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                 rsx.vp_load_word = 0;
                 rsx.vp_load_idx = (rsx.vp_load_idx + 1) % crate::vp::VP_MAX_INSNS;
                 rsx.vp_loaded = true;
+                rsx.vp_cache_dirty = true;
             }
         }
         NV4097_SET_TRANSFORM_CONSTANT_LOAD => {
@@ -875,7 +876,7 @@ fn clear_surface_color(rsx: &mut RsxEngine, mem: &MemoryBus) {
     }
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
+fn f16_to_f32_slow(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1) << 31;
     let exp = u32::from((bits >> 10) & 0x1F);
     let frac = u32::from(bits & 0x3FF);
@@ -896,6 +897,186 @@ fn f16_to_f32(bits: u16) -> f32 {
         return f32::from_bits(sign | (0xFF << 23) | (frac << 13));
     }
     f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (frac << 13))
+}
+
+#[inline(always)]
+fn f16_lut() -> &'static [f32; 65536] {
+    static LUT: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut v = vec![0.0f32; 65536].into_boxed_slice();
+        for i in 0..65536 {
+            v[i] = f16_to_f32_slow(i as u16);
+        }
+        v.try_into().unwrap()
+    })
+}
+
+#[inline(always)]
+fn f16_to_f32(bits: u16) -> f32 {
+    f16_lut()[bits as usize]
+}
+
+fn ensure_decoded_vp(rsx: &mut RsxEngine) -> Option<std::sync::Arc<crate::vp::DecodedVp>> {
+    if !rsx.vp_loaded {
+        return None;
+    }
+    if rsx.vp_cache_dirty {
+        rsx.vp_cache.fill(None);
+        rsx.vp_cache_dirty = false;
+    }
+    let pc = rsx.vp_start_pc;
+    if let Some(vp) = &rsx.vp_cache[pc] {
+        return Some(std::sync::Arc::clone(vp));
+    }
+    let decoded = std::sync::Arc::new(crate::vp::DecodedVp::decode(&rsx.vp_program, pc));
+    rsx.vp_cache[pc] = Some(std::sync::Arc::clone(&decoded));
+    Some(decoded)
+}
+
+#[derive(Clone, Copy)]
+struct PreparedAttr {
+    slot_idx: usize,
+    base_addr: u32,
+    stride: u32,
+    vtype: u8,
+    n: usize,
+    byte_len: u32,
+}
+
+fn prepare_attrs(rsx: &RsxEngine, out: &mut [PreparedAttr; 16]) -> usize {
+    let mut count = 0usize;
+    for i in 0..16 {
+        let slot = rsx.vertex_arrays[i];
+        if slot.size == 0 || slot.stride == 0 {
+            continue;
+        }
+        let base = if slot.location == 0 {
+            RSX_VRAM_BASE
+        } else if rsx.io_base != 0 {
+            rsx.io_base
+        } else {
+            RSX_VRAM_BASE
+        };
+        let Some(base_addr) = base
+            .checked_add(slot.offset)
+            .and_then(|x| x.checked_add(rsx.vertex_base_offset))
+        else {
+            continue;
+        };
+        let n = usize::from(slot.size.min(4));
+        let elem_bytes: u32 = match slot.vtype {
+            2 => 4,
+            1 | 3 | 5 => 2,
+            4 | 7 => 1,
+            _ => continue,
+        };
+        out[count] = PreparedAttr {
+            slot_idx: i,
+            base_addr,
+            stride: u32::from(slot.stride),
+            vtype: slot.vtype,
+            n,
+            byte_len: elem_bytes * (n as u32),
+        };
+        count += 1;
+    }
+    count
+}
+
+/// Fast raw-pointer vertex attribute reader; caller MUST hold `mem.with_batch_read_lock`.
+#[inline(always)]
+unsafe fn read_prepared_attr_raw(
+    attr: &PreparedAttr,
+    vert_idx: u32,
+    mem: &MemoryBus,
+    mem_base: *const u8,
+    pages_ptr: *const u8,
+    f16_table: &[f32; 65536],
+) -> Option<[f32; 4]> {
+    let addr = attr.base_addr.checked_add(vert_idx.checked_mul(attr.stride)?)?;
+    let mut out = [0.0f32, 0.0, 0.0, 1.0];
+    let page_off = addr & 0xFFFF;
+    if page_off <= 0x10000 - attr.byte_len && *pages_ptr.add((addr >> 16) as usize) != 0 {
+        let p = mem_base.add(addr as usize);
+        match attr.vtype {
+            2 => {
+                for i in 0..attr.n {
+                    let raw = u32::from_be(p.add(i * 4).cast::<u32>().read_unaligned());
+                    out[i] = f32::from_bits(raw);
+                }
+            }
+            3 => {
+                for i in 0..attr.n {
+                    let raw = u16::from_be(p.add(i * 2).cast::<u16>().read_unaligned());
+                    out[i] = f16_table[raw as usize];
+                }
+            }
+            4 => {
+                const INV255: f32 = 1.0 / 255.0;
+                for i in 0..attr.n {
+                    out[i] = f32::from(*p.add(i)) * INV255;
+                }
+            }
+            1 => {
+                const INV32767: f32 = 1.0 / 32767.0;
+                for i in 0..attr.n {
+                    let raw = u16::from_be(p.add(i * 2).cast::<u16>().read_unaligned()) as i16;
+                    out[i] = f32::from(raw) * INV32767;
+                }
+            }
+            5 => {
+                for i in 0..attr.n {
+                    let raw = u16::from_be(p.add(i * 2).cast::<u16>().read_unaligned()) as i16;
+                    out[i] = f32::from(raw);
+                }
+            }
+            7 => {
+                for i in 0..attr.n {
+                    out[i] = f32::from(*p.add(i));
+                }
+            }
+            _ => return None,
+        }
+        return Some(out);
+    }
+
+    // Fallback for attributes crossing a 64 KiB page boundary
+    match attr.vtype {
+        2 => {
+            for (i, dst) in out.iter_mut().take(attr.n).enumerate() {
+                *dst = f32::from_bits(mem.read_u32(addr.wrapping_add((i as u32) * 4)).ok()?);
+            }
+        }
+        3 => {
+            for (i, dst) in out.iter_mut().take(attr.n).enumerate() {
+                *dst = f16_table[mem.read_u16(addr.wrapping_add((i as u32) * 2)).ok()? as usize];
+            }
+        }
+        4 => {
+            for (i, dst) in out.iter_mut().take(attr.n).enumerate() {
+                *dst = f32::from(mem.read_u8(addr.wrapping_add(i as u32)).ok()?) / 255.0;
+            }
+        }
+        1 => {
+            for (i, dst) in out.iter_mut().take(attr.n).enumerate() {
+                let raw = mem.read_u16(addr.wrapping_add((i as u32) * 2)).ok()? as i16;
+                *dst = f32::from(raw) / 32767.0;
+            }
+        }
+        5 => {
+            for (i, dst) in out.iter_mut().take(attr.n).enumerate() {
+                let raw = mem.read_u16(addr.wrapping_add((i as u32) * 2)).ok()? as i16;
+                *dst = f32::from(raw);
+            }
+        }
+        7 => {
+            for (i, dst) in out.iter_mut().take(attr.n).enumerate() {
+                *dst = f32::from(mem.read_u8(addr.wrapping_add(i as u32)).ok()?);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 fn read_vertex_attr(
@@ -965,9 +1146,14 @@ fn read_vertex_attr(
     Some(out)
 }
 
-fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::RsxVertex {
-    if rsx.vp_loaded {
-        let out = crate::vp::execute_vp(&rsx.vp_program, rsx.vp_start_pc, inputs, &rsx.vp_consts);
+#[inline]
+fn transform_vertex_with_vp(
+    rsx: &RsxEngine,
+    vp: Option<&crate::vp::DecodedVp>,
+    inputs: &[[f32; 4]; 16],
+) -> crate::raster::RsxVertex {
+    if let Some(decoded) = vp {
+        let out = decoded.execute(inputs, &rsx.vp_consts);
         let inv_w = if out.pos[3].is_finite() && out.pos[3].abs() > 1e-6 {
             1.0 / out.pos[3]
         } else {
@@ -1012,6 +1198,39 @@ fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::
     let uv2 = [inputs[8][2], inputs[8][3]];
     let tex1 = inputs[9];
     crate::raster::RsxVertex { pos, color, uv, uv2, tex1 }
+}
+
+fn transform_vertex(rsx: &RsxEngine, inputs: &[[f32; 4]; 16]) -> crate::raster::RsxVertex {
+    if rsx.vp_loaded {
+        let out = crate::vp::execute_vp(&rsx.vp_program, rsx.vp_start_pc, inputs, &rsx.vp_consts);
+        let inv_w = if out.pos[3].is_finite() && out.pos[3].abs() > 1e-6 {
+            1.0 / out.pos[3]
+        } else {
+            1.0
+        };
+        let ndc_x = out.pos[0] * inv_w;
+        let ndc_y = out.pos[1] * inv_w;
+        let ndc_z = out.pos[2] * inv_w;
+        let pos = [
+            ndc_x * rsx.viewport_scale[0] + rsx.viewport_offset[0],
+            ndc_y * rsx.viewport_scale[1] + rsx.viewport_offset[1],
+            ndc_z * rsx.viewport_scale[2] + rsx.viewport_offset[2],
+            inv_w,
+        ];
+        let color = if out.color == [0.0; 4] && (rsx.vp_output_mask & 1) == 0 {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            out.color
+        };
+        return crate::raster::RsxVertex {
+            pos,
+            color,
+            uv: out.uv,
+            uv2: out.uv2,
+            tex1: out.tex1,
+        };
+    }
+    transform_vertex_with_vp(rsx, None, inputs)
 }
 
 #[allow(dead_code)]
@@ -1060,6 +1279,8 @@ fn draw_inline_array(rsx: &mut RsxEngine, mem: &MemoryBus, mode: u32, words: &[u
     if vert_count == 0 {
         return;
     }
+    let decoded_vp = ensure_decoded_vp(rsx);
+    let vp_ref = decoded_vp.as_deref();
     let mut verts = Vec::with_capacity(vert_count);
     for v_i in 0..vert_count {
         let mut inputs = [[0.0f32, 0.0, 0.0, 1.0]; 16];
@@ -1096,7 +1317,7 @@ fn draw_inline_array(rsx: &mut RsxEngine, mem: &MemoryBus, mode: u32, words: &[u
             inputs[slot_idx] = val;
             cursor += n_words;
         }
-        verts.push(transform_vertex(rsx, &inputs));
+        verts.push(transform_vertex_with_vp(rsx, vp_ref, &inputs));
     }
     rsx.stats.draw_calls += 1;
     rsx.stats.drawn_vertices += verts.len() as u64;
@@ -1149,20 +1370,24 @@ fn hw_should_skip_draw(rsx: &RsxEngine) -> bool {
             || rsx.surface_clip_h < 480)
 }
 
-#[inline]
-fn fetch_vertex_fast(
+#[inline(always)]
+unsafe fn fetch_vertex_prepared(
     rsx: &RsxEngine,
+    vp: Option<&crate::vp::DecodedVp>,
     mem: &MemoryBus,
+    mem_base: *const u8,
+    pages_ptr: *const u8,
+    f16_table: &[f32; 65536],
     vert_idx: u32,
-    active_slots: &[usize],
+    attrs: &[PreparedAttr],
 ) -> Option<crate::raster::RsxVertex> {
     let mut inputs = [[0.0f32, 0.0, 0.0, 1.0]; 16];
     inputs[3] = [1.0, 1.0, 1.0, 1.0];
     let mut has_pos = false;
-    for &slot_idx in active_slots {
-        if let Some(v) = read_vertex_attr(rsx, mem, slot_idx, vert_idx) {
-            inputs[slot_idx] = v;
-            if slot_idx == 0 {
+    for attr in attrs {
+        if let Some(v) = read_prepared_attr_raw(attr, vert_idx, mem, mem_base, pages_ptr, f16_table) {
+            inputs[attr.slot_idx] = v;
+            if attr.slot_idx == 0 {
                 has_pos = true;
             }
         }
@@ -1170,7 +1395,7 @@ fn fetch_vertex_fast(
     if !has_pos {
         return None;
     }
-    Some(transform_vertex(rsx, &inputs))
+    Some(transform_vertex_with_vp(rsx, vp, &inputs))
 }
 
 fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u32) {
@@ -1178,20 +1403,36 @@ fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u
     if mode == 0 || count == 0 || hw_should_skip_draw(rsx) {
         return;
     }
-    let mut active_slots = [0usize; 16];
-    let mut n_slots = 0usize;
-    for i in 0..16 {
-        if rsx.vertex_arrays[i].size > 0 {
-            active_slots[n_slots] = i;
-            n_slots += 1;
-        }
-    }
-    let slots = &active_slots[..n_slots];
+    let decoded_vp = ensure_decoded_vp(rsx);
+    let vp_ref = decoded_vp.as_deref();
+    let mut prepared = [PreparedAttr {
+        slot_idx: 0,
+        base_addr: 0,
+        stride: 0,
+        vtype: 0,
+        n: 0,
+        byte_len: 0,
+    }; 16];
+    let n_attrs = prepare_attrs(rsx, &mut prepared);
+    let attrs = &prepared[..n_attrs];
     let n = count.min(4096);
     rsx.immediate_verts.reserve(n as usize);
+    let f16_table = f16_lut();
     mem.with_batch_read_lock(|| {
+        let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
         for i in 0..n {
-            if let Some(v) = fetch_vertex_fast(rsx, mem, first.wrapping_add(i), slots) {
+            if let Some(v) = unsafe {
+                fetch_vertex_prepared(
+                    rsx,
+                    vp_ref,
+                    mem,
+                    mem_base,
+                    pages_ptr,
+                    f16_table,
+                    first.wrapping_add(i),
+                    attrs,
+                )
+            } {
                 rsx.immediate_verts.push(v);
             }
         }
@@ -1203,15 +1444,18 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
     if mode == 0 || count == 0 || hw_should_skip_draw(rsx) {
         return;
     }
-    let mut active_slots = [0usize; 16];
-    let mut n_slots = 0usize;
-    for i in 0..16 {
-        if rsx.vertex_arrays[i].size > 0 {
-            active_slots[n_slots] = i;
-            n_slots += 1;
-        }
-    }
-    let slots = &active_slots[..n_slots];
+    let decoded_vp = ensure_decoded_vp(rsx);
+    let vp_ref = decoded_vp.as_deref();
+    let mut prepared = [PreparedAttr {
+        slot_idx: 0,
+        base_addr: 0,
+        stride: 0,
+        vtype: 0,
+        n: 0,
+        byte_len: 0,
+    }; 16];
+    let n_attrs = prepare_attrs(rsx, &mut prepared);
+    let attrs = &prepared[..n_attrs];
     let base = if rsx.index_array_loc == 0 {
         RSX_VRAM_BASE
     } else if rsx.io_base != 0 {
@@ -1219,46 +1463,67 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
     } else {
         RSX_VRAM_BASE
     };
+    let Some(idx_base) = base.checked_add(rsx.index_array_offset) else {
+        return;
+    };
     let n = count.min(4096);
     rsx.immediate_verts.reserve(n as usize);
-    // 64-entry direct-mapped post-transform vertex cache to avoid re-running VP on shared indices
-    let mut cache_keys = [u32::MAX; 64];
-    let mut cache_vals = [crate::raster::RsxVertex::default(); 64];
+    let f16_table = f16_lut();
+    // 256-entry direct-mapped post-transform vertex cache to avoid re-running VP on shared indices
+    let mut cache_keys = [u32::MAX; 256];
+    let mut cache_vals = [crate::raster::RsxVertex::default(); 256];
     mem.with_batch_read_lock(|| {
+        let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
+        let is_u16 = rsx.index_array_type == 1;
         for i in 0..n {
             let idx_i = first.wrapping_add(i);
-            let v_idx = if rsx.index_array_type == 1 {
-                // U16 indices
-                let Some(a) = base
-                    .checked_add(rsx.index_array_offset)
-                    .and_then(|x| x.checked_add(idx_i.wrapping_mul(2)))
-                else {
+            let v_idx = if is_u16 {
+                let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(2)) else {
                     break;
                 };
-                match mem.read_u16(a) {
-                    Ok(v) => u32::from(v),
-                    Err(_) => break,
+                if (a & 0xFFFF) <= 0xFFFE && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
+                    u32::from(u16::from_be(unsafe {
+                        mem_base.add(a as usize).cast::<u16>().read_unaligned()
+                    }))
+                } else {
+                    match mem.read_u16(a) {
+                        Ok(v) => u32::from(v),
+                        Err(_) => break,
+                    }
                 }
             } else {
-                // U32 indices
-                let Some(a) = base
-                    .checked_add(rsx.index_array_offset)
-                    .and_then(|x| x.checked_add(idx_i.wrapping_mul(4)))
-                else {
+                let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(4)) else {
                     break;
                 };
-                match mem.read_u32(a) {
-                    Ok(v) => v,
-                    Err(_) => break,
+                if (a & 0xFFFF) <= 0xFFFC && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
+                    u32::from_be(unsafe {
+                        mem_base.add(a as usize).cast::<u32>().read_unaligned()
+                    })
+                } else {
+                    match mem.read_u32(a) {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
                 }
             };
             let full_idx = v_idx.wrapping_add(rsx.vertex_base_index);
-            let slot = (full_idx as usize) & 63;
+            let slot = (full_idx as usize) & 255;
             if full_idx != u32::MAX && cache_keys[slot] == full_idx {
                 rsx.immediate_verts.push(cache_vals[slot]);
                 continue;
             }
-            if let Some(v) = fetch_vertex_fast(rsx, mem, full_idx, slots) {
+            if let Some(v) = unsafe {
+                fetch_vertex_prepared(
+                    rsx,
+                    vp_ref,
+                    mem,
+                    mem_base,
+                    pages_ptr,
+                    f16_table,
+                    full_idx,
+                    attrs,
+                )
+            } {
                 if full_idx != u32::MAX {
                     cache_keys[slot] = full_idx;
                     cache_vals[slot] = v;

@@ -59,6 +59,10 @@ pub struct EmulatorSession {
     ppu: PpuInterpreter,
     jit: Option<PpuJit>,
     trace: bool,
+    bench_prof: bool,
+    prof_ppu_ns: u64,
+    prof_rsx_ns: u64,
+    prof_sys_ns: u64,
     slice_limit: u64,
     slice_used: u64,
     pub steps: u64,
@@ -152,6 +156,10 @@ impl EmulatorSession {
             ppu: PpuInterpreter,
             jit,
             trace: cfg.trace,
+            bench_prof: std::env::var_os("CELLFORGE_BENCH").is_some(),
+            prof_ppu_ns: 0,
+            prof_rsx_ns: 0,
+            prof_sys_ns: 0,
             slice_limit: cfg.slice_instructions.max(1),
             slice_used: 0,
             steps: 0,
@@ -173,6 +181,19 @@ impl EmulatorSession {
 
     pub fn enable_hw_vulkan(&mut self, enable: bool) {
         self.kernel.rsx.hw_vulkan = enable;
+    }
+
+    /// Returns `(ppu_s, rsx_s, sys_s)` accumulated since last call when `CELLFORGE_BENCH` is set.
+    pub fn take_bench_prof(&mut self) -> (f64, f64, f64) {
+        let res = (
+            self.prof_ppu_ns as f64 * 1e-9,
+            self.prof_rsx_ns as f64 * 1e-9,
+            self.prof_sys_ns as f64 * 1e-9,
+        );
+        self.prof_ppu_ns = 0;
+        self.prof_rsx_ns = 0;
+        self.prof_sys_ns = 0;
+        res
     }
 
     pub fn diagnostic_summary(&self) -> String {
@@ -367,7 +388,12 @@ impl EmulatorSession {
         if let Some(reason) = &self.halted {
             return Some(reason.clone());
         }
+        let prof = self.bench_prof;
+        let t_rsx = if prof { Some(std::time::Instant::now()) } else { None };
         self.kernel.poll_rsx_fifo(&self.mem);
+        if let Some(t) = t_rsx {
+            self.prof_rsx_ns += t.elapsed().as_nanos() as u64;
+        }
         self.kernel.tick_timers(self.steps);
 
         let tid = match self.kernel.schedule_next() {
@@ -398,6 +424,7 @@ impl EmulatorSession {
         let mut end_outcome = StepOutcome::Continue;
         let mut mem_err: Option<MemoryError> = None;
 
+        let t_ppu = if prof { Some(std::time::Instant::now()) } else { None };
         {
             let state = &mut self.kernel.threads.threads.get_mut(&tid).unwrap().state;
             let ppu = &mut self.ppu;
@@ -430,6 +457,9 @@ impl EmulatorSession {
                 }
             });
         }
+        if let Some(t) = t_ppu {
+            self.prof_ppu_ns += t.elapsed().as_nanos() as u64;
+        }
 
         self.steps += ran;
         self.slice_used += ran;
@@ -446,24 +476,31 @@ impl EmulatorSession {
                     self.slice_used = 0;
                 }
             }
-            StepOutcome::Syscall => match self.kernel.handle_current_syscall(&self.mem) {
-                SyscallOutcome::Continue => {
-                    if self.kernel.current_thread_id() != Some(tid) {
-                        self.slice_used = 0;
+            StepOutcome::Syscall => {
+                let t_sys = if prof { Some(std::time::Instant::now()) } else { None };
+                let sys_out = self.kernel.handle_current_syscall(&self.mem);
+                if let Some(t) = t_sys {
+                    self.prof_sys_ns += t.elapsed().as_nanos() as u64;
+                }
+                match sys_out {
+                    SyscallOutcome::Continue => {
+                        if self.kernel.current_thread_id() != Some(tid) {
+                            self.slice_used = 0;
+                        }
+                    }
+                    SyscallOutcome::ProcessExit(code) => {
+                        self.halted = Some(HaltReason::ProcessExit(code));
+                        return self.halted.clone();
+                    }
+                    SyscallOutcome::Unhandled(number) => {
+                        self.halted = Some(HaltReason::UnhandledSyscall {
+                            pc: last_pc,
+                            number,
+                        });
+                        return self.halted.clone();
                     }
                 }
-                SyscallOutcome::ProcessExit(code) => {
-                    self.halted = Some(HaltReason::ProcessExit(code));
-                    return self.halted.clone();
-                }
-                SyscallOutcome::Unhandled(number) => {
-                    self.halted = Some(HaltReason::UnhandledSyscall {
-                        pc: last_pc,
-                        number,
-                    });
-                    return self.halted.clone();
-                }
-            },
+            }
             StepOutcome::Trap => {
                 self.halted = Some(HaltReason::Trap { pc: last_pc });
                 return self.halted.clone();
