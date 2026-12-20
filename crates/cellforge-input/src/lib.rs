@@ -1,3 +1,6 @@
+pub mod xinput;
+pub use xinput::XInputPoller;
+
 use std::sync::{Arc, Mutex};
 
 use cellforge_memory::MemoryBus;
@@ -53,9 +56,50 @@ impl Default for PadState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PortBacking {
+    connected: bool,
+    kb_d1: u16,
+    kb_d2: u16,
+    gp_d1: u16,
+    gp_d2: u16,
+    rx: u16,
+    ry: u16,
+    lx: u16,
+    ly: u16,
+}
+
+impl PortBacking {
+    fn new_default() -> Self {
+        Self {
+            connected: false,
+            kb_d1: 0,
+            kb_d2: 0,
+            gp_d1: 0,
+            gp_d2: 0,
+            rx: 0x80,
+            ry: 0x80,
+            lx: 0x80,
+            ly: 0x80,
+        }
+    }
+
+    fn effective(&self) -> PadState {
+        PadState {
+            connected: self.connected,
+            digital1: self.kb_d1 | self.gp_d1,
+            digital2: self.kb_d2 | self.gp_d2,
+            rx: self.rx,
+            ry: self.ry,
+            lx: self.lx,
+            ly: self.ly,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InputManager {
-    ports: Arc<Mutex<[PadState; 4]>>,
+    ports: Arc<Mutex<[PortBacking; 4]>>,
 }
 
 impl Default for InputManager {
@@ -66,7 +110,7 @@ impl Default for InputManager {
 
 impl InputManager {
     pub fn new() -> Self {
-        let mut ports = [PadState::default(); 4];
+        let mut ports = [PortBacking::new_default(); 4];
         ports[0].connected = true;
         Self {
             ports: Arc::new(Mutex::new(ports)),
@@ -79,9 +123,9 @@ impl InputManager {
         }
         let mut guard = self.ports.lock().unwrap();
         let target = if is_d2 {
-            &mut guard[port].digital2
+            &mut guard[port].kb_d2
         } else {
-            &mut guard[port].digital1
+            &mut guard[port].kb_d1
         };
         if pressed {
             *target |= mask;
@@ -90,11 +134,37 @@ impl InputManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_gamepad_state(
+        &self,
+        port: usize,
+        connected: bool,
+        d1: u16,
+        d2: u16,
+        lx: u16,
+        ly: u16,
+        rx: u16,
+        ry: u16,
+    ) {
+        if port >= 4 {
+            return;
+        }
+        let mut guard = self.ports.lock().unwrap();
+        let p = &mut guard[port];
+        p.connected = connected;
+        p.gp_d1 = d1;
+        p.gp_d2 = d2;
+        p.lx = lx;
+        p.ly = ly;
+        p.rx = rx;
+        p.ry = ry;
+    }
+
     pub fn get_state(&self, port: usize) -> PadState {
         if port >= 4 {
             return PadState::default();
         }
-        self.ports.lock().unwrap()[port]
+        self.ports.lock().unwrap()[port].effective()
     }
 
     pub fn connected_count(&self) -> u32 {
@@ -111,8 +181,8 @@ impl InputManager {
             return;
         }
         let mut guard = self.ports.lock().unwrap();
-        guard[port].digital1 = 0;
-        guard[port].digital2 = 0;
+        guard[port].kb_d1 = 0;
+        guard[port].kb_d2 = 0;
     }
 
     /// Serializes PS3 Big-Endian `CellPadData`: `len: i32` (4 bytes) + `button: [u16; 64]` (128 bytes).

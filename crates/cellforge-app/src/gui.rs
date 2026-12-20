@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cellforge_input::buttons;
+use cellforge_input::{buttons, XInputPoller};
 use cellforge_loader::test_elf;
 use cellforge_rsx::vulkan::VulkanRenderer;
 use cellforge_rsx::PresentedFrame;
@@ -105,6 +105,8 @@ struct AppWindow {
     detected_games: Vec<DetectedGame>,
     path_input: String,
     launcher_error: Option<String>,
+    xinput: XInputPoller,
+    xbox_connected: u32,
 }
 
 impl AppWindow {
@@ -135,6 +137,8 @@ impl AppWindow {
             detected_games,
             path_input: default_path,
             launcher_error: None,
+            xinput: XInputPoller::new(),
+            xbox_connected: 0,
         }
     }
 
@@ -354,6 +358,8 @@ impl ApplicationHandler for AppWindow {
 
                 // Advance PS3 emulation when a game is running
                 if let Some(sess) = &mut self.session {
+                    let input = sess.input();
+                    self.xbox_connected = self.xinput.poll(&input);
                     if !self.paused {
                         if let Some(frame) = sess.step_until_flip_or_budget(12_000_000) {
                             self.latest_frame = Some(frame);
@@ -402,6 +408,7 @@ impl ApplicationHandler for AppWindow {
                 let paused = self.paused;
                 let fps = self.fps_smooth;
                 let game_fps = self.game_fps;
+                let xbox_connected = self.xbox_connected;
                 let active_title = self.active_title.clone();
                 let sess_snap = self.session.as_ref().map(|s| {
                     (
@@ -502,8 +509,18 @@ impl ApplicationHandler for AppWindow {
                                 rsx_stats.drawn_vertices
                             ));
                             ui.label(format!(
-                                "Pad0: d1=0x{:04X} d2=0x{:04X}",
-                                pad.digital1, pad.digital2
+                                "Pad0: d1=0x{:04X} d2=0x{:04X} L=({:02X},{:02X}) R=({:02X},{:02X}) | Xbox: {}",
+                                pad.digital1,
+                                pad.digital2,
+                                pad.lx,
+                                pad.ly,
+                                pad.rx,
+                                pad.ry,
+                                if xbox_connected > 0 {
+                                    format!("Connected ({xbox_connected})")
+                                } else {
+                                    "Not detected".to_owned()
+                                }
                             ));
                             if let Some(h) = halted_str {
                                 ui.colored_label(egui::Color32::LIGHT_RED, h);
@@ -528,7 +545,7 @@ impl ApplicationHandler for AppWindow {
                             if ui.button("Stop / Back to Launcher").clicked() {
                                 action_stop = true;
                             }
-                            ui.small("Controls: WASD / Arrows = D-Pad | Space = Cross | Esc = Quit");
+                            ui.small("Controls: Xbox Gamepad (XInput) | WASD/Arrows = D-Pad | Space = Cross | Esc = Quit");
                         });
                 });
 
