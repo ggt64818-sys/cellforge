@@ -65,6 +65,7 @@ pub struct EmulatorSession {
     prof_sys_ns: u64,
     slice_limit: u64,
     slice_used: u64,
+    last_poll_step: u64,
     pub steps: u64,
     pub halted: Option<HaltReason>,
 }
@@ -162,6 +163,7 @@ impl EmulatorSession {
             prof_sys_ns: 0,
             slice_limit: cfg.slice_instructions.max(1),
             slice_used: 0,
+            last_poll_step: 0,
             steps: 0,
             halted: None,
         })
@@ -401,12 +403,15 @@ impl EmulatorSession {
             return Some(reason.clone());
         }
         let prof = self.bench_prof;
-        let t_rsx = if prof { Some(std::time::Instant::now()) } else { None };
-        self.kernel.poll_rsx_fifo(&self.mem);
-        if let Some(t) = t_rsx {
-            self.prof_rsx_ns += t.elapsed().as_nanos() as u64;
+        if self.steps == 0 || self.steps.wrapping_sub(self.last_poll_step) >= 16384 {
+            self.last_poll_step = self.steps;
+            let t_rsx = if prof { Some(std::time::Instant::now()) } else { None };
+            self.kernel.poll_rsx_fifo(&self.mem);
+            if let Some(t) = t_rsx {
+                self.prof_rsx_ns += t.elapsed().as_nanos() as u64;
+            }
+            self.kernel.tick_timers(self.steps);
         }
-        self.kernel.tick_timers(self.steps);
 
         let tid = match self.kernel.schedule_next() {
             ScheduleState::Running(tid) => tid,

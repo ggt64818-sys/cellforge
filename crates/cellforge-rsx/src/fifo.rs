@@ -345,7 +345,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         NV4097_DRAW_INDEX_ARRAY => {
             let first = arg & 0x00FF_FFFF;
             let count = ((arg >> 24) & 0xFF) + 1;
-            draw_indexed_arrays(rsx, mem, first, count);
+            if rsx.begin_mode != 0 && count > 0 && !hw_should_skip_draw(rsx) {
+                rsx.pending_index_runs.push((first, count));
+            }
         }
         m if (NV4097_SET_TEXTURE_CONTROL3..NV4097_SET_TEXTURE_CONTROL3 + 64).contains(&m) => {
             let unit = ((m - NV4097_SET_TEXTURE_CONTROL3) / 4) as usize;
@@ -381,18 +383,20 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         NV4097_SET_BEGIN_END => {
             if arg == 0 {
                 let mode = rsx.begin_mode;
+                if !rsx.pending_index_runs.is_empty() {
+                    let runs = std::mem::take(&mut rsx.pending_index_runs);
+                    flush_indexed_runs(rsx, mem, &runs);
+                }
                 let verts = std::mem::take(&mut rsx.immediate_verts);
                 if !verts.is_empty() {
                     rsx.stats.draw_calls += 1;
                     rsx.stats.drawn_vertices += verts.len() as u64;
-                    let t0 = std::time::Instant::now();
                     if rsx.hw_vulkan {
                         record_hw_draw(rsx, mem, mode, &verts);
                     } else {
                         ensure_active_fp(rsx, mem);
                         crate::raster::draw_primitives(rsx, mem, mode, &verts);
                     }
-                    rsx.prof_raster_ns += t0.elapsed().as_nanos() as u64;
                 }
                 let inline = std::mem::take(&mut rsx.inline_words);
                 if !inline.is_empty() {
@@ -402,6 +406,7 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
             } else {
                 rsx.begin_mode = arg;
                 rsx.immediate_verts.clear();
+                rsx.pending_index_runs.clear();
                 rsx.inline_words.clear();
                 rsx.vtx_cache_epoch = rsx.vtx_cache_epoch.wrapping_add(1);
                 if rsx.vtx_cache_epoch == 0 {
@@ -1477,11 +1482,17 @@ fn draw_vertex_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u
     });
 }
 
-fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: u32) {
-    let mode = rsx.begin_mode;
-    if mode == 0 || count == 0 || hw_should_skip_draw(rsx) {
-        return;
-    }
+#[derive(Clone, Copy)]
+struct RawMemPtrs {
+    mem_base: *const u8,
+    pages_ptr: *const u8,
+}
+// SAFETY: Only constructed and used inside `mem.with_batch_read_lock`, which holds the
+// read lock across the entire synchronous `rayon::par_chunks` execution.
+unsafe impl Send for RawMemPtrs {}
+unsafe impl Sync for RawMemPtrs {}
+
+fn flush_indexed_runs(rsx: &mut RsxEngine, mem: &MemoryBus, runs: &[(u32, u32)]) {
     let decoded_vp = ensure_decoded_vp(rsx);
     let vp_ref = decoded_vp.as_deref();
     let mut prepared = [PreparedAttr {
@@ -1504,67 +1515,153 @@ fn draw_indexed_arrays(rsx: &mut RsxEngine, mem: &MemoryBus, first: u32, count: 
     let Some(idx_base) = base.checked_add(rsx.index_array_offset) else {
         return;
     };
-    let n = count.min(4096);
-    rsx.immediate_verts.reserve(n as usize);
+    let total_indices: usize = runs.iter().map(|&(_, c)| c.min(4096) as usize).sum();
+    if total_indices == 0 {
+        return;
+    }
+    rsx.immediate_verts.reserve(total_indices);
     let f16_table = f16_lut();
-    let epoch = rsx.vtx_cache_epoch;
     let is_u16 = rsx.index_array_type == 1;
     let vtx_base_idx = rsx.vertex_base_index;
+
+    // Parallelize large indexed meshes across CPU cores with rayon
+    if total_indices >= 512 && vp_ref.is_some() {
+        use rayon::prelude::*;
+        let mut indices = Vec::with_capacity(total_indices);
+        mem.with_batch_read_lock(|| {
+            let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
+            for &(first, count) in runs {
+                let n = count.min(4096);
+                for i in 0..n {
+                    let idx_i = first.wrapping_add(i);
+                    let v_idx = if is_u16 {
+                        let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(2)) else { break };
+                        if (a & 0xFFFF) <= 0xFFFE && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
+                            u32::from(u16::from_be(unsafe {
+                                mem_base.add(a as usize).cast::<u16>().read_unaligned()
+                            }))
+                        } else {
+                            match mem.read_u16(a) {
+                                Ok(v) => u32::from(v),
+                                Err(_) => break,
+                            }
+                        }
+                    } else {
+                        let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(4)) else { break };
+                        if (a & 0xFFFF) <= 0xFFFC && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
+                            u32::from_be(unsafe {
+                                mem_base.add(a as usize).cast::<u32>().read_unaligned()
+                            })
+                        } else {
+                            match mem.read_u32(a) {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            }
+                        }
+                    };
+                    indices.push(v_idx.wrapping_add(vtx_base_idx));
+                }
+            }
+            let ptrs = RawMemPtrs { mem_base, pages_ptr };
+            let rsx_ref: &RsxEngine = rsx;
+            let chunks: Vec<Vec<crate::raster::RsxVertex>> = indices
+                .par_chunks(128)
+                .map(|chunk| {
+                    let p = ptrs;
+                    let mut out = Vec::with_capacity(chunk.len());
+                    let mut c_keys = [u32::MAX; 32];
+                    let mut c_vals = [crate::raster::RsxVertex::default(); 32];
+                    for &full_idx in chunk {
+                        let slot = (full_idx as usize) & 31;
+                        if full_idx != u32::MAX && c_keys[slot] == full_idx {
+                            out.push(c_vals[slot]);
+                            continue;
+                        }
+                        if let Some(v) = unsafe {
+                            fetch_vertex_prepared(
+                                rsx_ref,
+                                vp_ref,
+                                mem,
+                                p.mem_base,
+                                p.pages_ptr,
+                                f16_table,
+                                full_idx,
+                                attrs,
+                            )
+                        } {
+                            if full_idx != u32::MAX {
+                                c_keys[slot] = full_idx;
+                                c_vals[slot] = v;
+                            }
+                            out.push(v);
+                        }
+                    }
+                    out
+                })
+                .collect();
+            for chunk in chunks {
+                rsx.immediate_verts.extend(chunk);
+            }
+        });
+        return;
+    }
+
+    // Fast single-threaded path with persistent O(1) epoch-tagged vertex cache
+    let epoch = rsx.vtx_cache_epoch;
     mem.with_batch_read_lock(|| {
         let (mem_base, pages_ptr, _) = mem.jit_raw_ptrs();
-        for i in 0..n {
-            let idx_i = first.wrapping_add(i);
-            let v_idx = if is_u16 {
-                let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(2)) else {
-                    break;
-                };
-                if (a & 0xFFFF) <= 0xFFFE && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
-                    u32::from(u16::from_be(unsafe {
-                        mem_base.add(a as usize).cast::<u16>().read_unaligned()
-                    }))
-                } else {
-                    match mem.read_u16(a) {
-                        Ok(v) => u32::from(v),
-                        Err(_) => break,
+        for &(first, count) in runs {
+            let n = count.min(4096);
+            for i in 0..n {
+                let idx_i = first.wrapping_add(i);
+                let v_idx = if is_u16 {
+                    let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(2)) else { break };
+                    if (a & 0xFFFF) <= 0xFFFE && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
+                        u32::from(u16::from_be(unsafe {
+                            mem_base.add(a as usize).cast::<u16>().read_unaligned()
+                        }))
+                    } else {
+                        match mem.read_u16(a) {
+                            Ok(v) => u32::from(v),
+                            Err(_) => break,
+                        }
                     }
-                }
-            } else {
-                let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(4)) else {
-                    break;
-                };
-                if (a & 0xFFFF) <= 0xFFFC && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
-                    u32::from_be(unsafe {
-                        mem_base.add(a as usize).cast::<u32>().read_unaligned()
-                    })
                 } else {
-                    match mem.read_u32(a) {
-                        Ok(v) => v,
-                        Err(_) => break,
+                    let Some(a) = idx_base.checked_add(idx_i.wrapping_mul(4)) else { break };
+                    if (a & 0xFFFF) <= 0xFFFC && unsafe { *pages_ptr.add((a >> 16) as usize) } != 0 {
+                        u32::from_be(unsafe {
+                            mem_base.add(a as usize).cast::<u32>().read_unaligned()
+                        })
+                    } else {
+                        match mem.read_u32(a) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
                     }
+                };
+                let full_idx = v_idx.wrapping_add(vtx_base_idx);
+                let slot = (full_idx as usize) & 255;
+                if rsx.vtx_cache_gen[slot] == epoch && rsx.vtx_cache_keys[slot] == full_idx {
+                    rsx.immediate_verts.push(rsx.vtx_cache_vals[slot]);
+                    continue;
                 }
-            };
-            let full_idx = v_idx.wrapping_add(vtx_base_idx);
-            let slot = (full_idx as usize) & 255;
-            if rsx.vtx_cache_gen[slot] == epoch && rsx.vtx_cache_keys[slot] == full_idx {
-                rsx.immediate_verts.push(rsx.vtx_cache_vals[slot]);
-                continue;
-            }
-            if let Some(v) = unsafe {
-                fetch_vertex_prepared(
-                    rsx,
-                    vp_ref,
-                    mem,
-                    mem_base,
-                    pages_ptr,
-                    f16_table,
-                    full_idx,
-                    attrs,
-                )
-            } {
-                rsx.vtx_cache_gen[slot] = epoch;
-                rsx.vtx_cache_keys[slot] = full_idx;
-                rsx.vtx_cache_vals[slot] = v;
-                rsx.immediate_verts.push(v);
+                if let Some(v) = unsafe {
+                    fetch_vertex_prepared(
+                        rsx,
+                        vp_ref,
+                        mem,
+                        mem_base,
+                        pages_ptr,
+                        f16_table,
+                        full_idx,
+                        attrs,
+                    )
+                } {
+                    rsx.vtx_cache_gen[slot] = epoch;
+                    rsx.vtx_cache_keys[slot] = full_idx;
+                    rsx.vtx_cache_vals[slot] = v;
+                    rsx.immediate_verts.push(v);
+                }
             }
         }
     });

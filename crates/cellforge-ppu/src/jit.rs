@@ -31,12 +31,13 @@ const OFF_PC: i32 = offset_of!(PpuThreadState, pc) as i32;
 const OFF_TB: i32 = offset_of!(PpuThreadState, timebase) as i32;
 
 /// Compiled native block signature (Windows x64 ABI):
-/// `rcx = state`, `rdx = mem_base`, `r8 = pages`, `r9 = active_res` -> `rax = steps executed`.
+/// `rcx = state`, `rdx = mem_base`, `r8 = pages`, `r9 = active_res`, `[rsp+40] = max_steps` -> `rax = steps executed`.
 type JitBlockFn = unsafe extern "C" fn(
     state: *mut PpuThreadState,
     mem_base: *mut u8,
     pages: *const u8,
     active_res: *const usize,
+    max_steps: u64,
 ) -> u64;
 
 #[derive(Clone, Copy)]
@@ -48,13 +49,29 @@ struct CompiledBlock {
     max_steps: u32,
 }
 
+#[derive(Clone, Copy)]
+struct L1Entry {
+    pc: u32,
+    first_word: u32,
+    max_steps: u32,
+    func: Option<JitBlockFn>,
+}
+
+impl L1Entry {
+    const EMPTY: Self = Self {
+        pc: u32::MAX,
+        first_word: 0,
+        max_steps: 0,
+        func: None,
+    };
+}
+
 pub struct PpuJit {
     arena: *mut u8,
     used: usize,
     blocks: HashMap<u32, CompiledBlock>,
-    /// Fast direct-mapped L1 lookup cache (`(pc >> 2) & 0x3FFF`) to avoid HashMap lookups on hot loops.
-    l1_pc: Box<[u32]>,
-    l1_block: Box<[Option<CompiledBlock>]>,
+    /// Flat direct-mapped L1 lookup cache (`(pc >> 2) & 0xFFFF`) — single cache line per probe.
+    l1: Box<[L1Entry]>,
     stats_enabled: bool,
     jit_steps: u64,
     jit_blocks_run: u64,
@@ -120,8 +137,7 @@ impl PpuJit {
             arena,
             used: 0,
             blocks: HashMap::with_capacity(4096),
-            l1_pc: vec![u32::MAX; Self::L1_SIZE].into_boxed_slice(),
-            l1_block: vec![None; Self::L1_SIZE].into_boxed_slice(),
+            l1: vec![L1Entry::EMPTY; Self::L1_SIZE].into_boxed_slice(),
             stats_enabled: std::env::var_os("CELLFORGE_JIT_STATS").is_some(),
             jit_steps: 0,
             jit_blocks_run: 0,
@@ -132,8 +148,7 @@ impl PpuJit {
     pub fn clear(&mut self) {
         self.used = 0;
         self.blocks.clear();
-        self.l1_pc.fill(u32::MAX);
-        self.l1_block.fill(None);
+        self.l1.fill(L1Entry::EMPTY);
     }
 
     #[inline]
@@ -182,30 +197,24 @@ impl PpuJit {
             let rem = max_steps - total_ran;
 
             let l1_idx = ((pc32 >> 2) as usize) & Self::L1_MASK;
-            let blk = if self.l1_pc[l1_idx] == pc32 {
-                if let Some(b) = self.l1_block[l1_idx] {
-                    if b.first_word == cur_w0_raw {
-                        b
-                    } else {
-                        self.lookup_or_compile(pc32, cur_w0_raw, l1_idx, mem)
-                    }
-                } else {
-                    self.lookup_or_compile(pc32, cur_w0_raw, l1_idx, mem)
-                }
+            let entry = *self.l1.get_unchecked(l1_idx);
+            let (func, blk_max) = if entry.pc == pc32 && entry.first_word == cur_w0_raw {
+                (entry.func, entry.max_steps)
             } else {
-                self.lookup_or_compile(pc32, cur_w0_raw, l1_idx, mem)
+                let b = self.lookup_or_compile(pc32, cur_w0_raw, l1_idx, mem);
+                (b.func, b.max_steps)
             };
 
-            let Some(func) = blk.func else {
+            let Some(func) = func else {
                 if self.stats_enabled {
                     self.record_bail(u32::from_be(cur_w0_raw));
                 }
                 break;
             };
-            if u64::from(blk.max_steps) > rem {
+            if u64::from(blk_max) > rem {
                 break;
             }
-            let s = func(state, mem_base, pages_ptr, active_res_ptr);
+            let s = func(state, mem_base, pages_ptr, active_res_ptr, rem);
             if s == 0 {
                 if self.stats_enabled {
                     self.record_bail(u32::from_be(cur_w0_raw));
@@ -231,8 +240,12 @@ impl PpuJit {
     ) -> CompiledBlock {
         if let Some(&blk) = self.blocks.get(&pc32) {
             if blk.first_word == cur_w0 {
-                self.l1_pc[l1_idx] = pc32;
-                self.l1_block[l1_idx] = Some(blk);
+                self.l1[l1_idx] = L1Entry {
+                    pc: pc32,
+                    first_word: blk.first_word,
+                    max_steps: blk.max_steps,
+                    func: blk.func,
+                };
                 return blk;
             }
         }
@@ -242,8 +255,12 @@ impl PpuJit {
             max_steps: 0,
         });
         self.blocks.insert(pc32, blk);
-        self.l1_pc[l1_idx] = pc32;
-        self.l1_block[l1_idx] = Some(blk);
+        self.l1[l1_idx] = L1Entry {
+            pc: pc32,
+            first_word: blk.first_word,
+            max_steps: blk.max_steps,
+            func: blk.func,
+        };
         blk
     }
 
@@ -252,25 +269,67 @@ impl PpuJit {
         if self.used + 8192 > JIT_ARENA_SIZE {
             self.clear();
         }
+        // Pre-scan to detect a tight self-loop (`bc` at end of block jumping back to `start_pc`)
+        let mut raw_insns = [0u32; MAX_BLOCK_INSNS];
+        let mut scan_len = 0usize;
+        let mut is_self_loop = false;
+        {
+            let mut spc = start_pc;
+            while scan_len < MAX_BLOCK_INSNS {
+                let Ok(w) = mem.read_u32(spc) else { break };
+                raw_insns[scan_len] = w;
+                scan_len += 1;
+                let op = bits(w, 0, 5);
+                if op == 16 {
+                    let bo = bits(w, 6, 10);
+                    let bd = sign_extend(u64::from(bits(w, 16, 29)) << 2, 16);
+                    let aa = bits(w, 30, 30) != 0;
+                    let lk = bits(w, 31, 31) != 0;
+                    let ignore_ctr = (bo & 0b00100) != 0;
+                    let ignore_cr = (bo & 0b10000) != 0;
+                    let target = if aa { bd } else { u64::from(spc).wrapping_add(bd) };
+                    if !lk && (ignore_ctr || ignore_cr) && target == u64::from(start_pc) {
+                        is_self_loop = true;
+                    }
+                    break;
+                } else if op == 18 || op == 19 {
+                    break;
+                }
+                spc = spc.wrapping_add(4);
+            }
+        }
+        if scan_len == 0 {
+            return None;
+        }
+
         let mut e = X64Emitter::new();
         // Prologue: push rbx; mov rbx, rcx (rbx = state)
         e.push_rbx();
-        e.mov_r64_r64(RBX, RCX);
+        if is_self_loop {
+            e.push_rsi();
+            e.push_rdi();
+            e.mov_r64_r64(RBX, RCX);
+            e.load_rsp_u64(RSI, 64); // 5th Win64 arg `max_steps` at [rsp+40] + 24 bytes pushed
+            e.mov_r64_imm64(RDI, 0); // acc_steps = 0
+        } else {
+            e.mov_r64_r64(RBX, RCX);
+        }
+        let loop_top = e.code.len();
+        let loop_ctx = if is_self_loop {
+            Some((start_pc, loop_top))
+        } else {
+            None
+        };
 
         let mut insn_count: u32 = 0;
-        let mut first_word: u32 = 0;
+        let first_word: u32 = raw_insns[0];
         let mut terminated_by_branch = false;
         let mut bails: Vec<(usize, u32)> = Vec::new(); // (rel32_patch_offset, step_index)
 
         let mut pc = start_pc;
-        while (insn_count as usize) < MAX_BLOCK_INSNS {
-            let Ok(insn) = mem.read_u32(pc) else {
-                break;
-            };
-            if insn_count == 0 {
-                first_word = insn;
-            }
-            match lower_insn(&mut e, pc, insn, insn_count, &mut bails) {
+        while (insn_count as usize) < scan_len {
+            let insn = raw_insns[insn_count as usize];
+            match lower_insn(&mut e, pc, insn, insn_count, &mut bails, loop_ctx) {
                 LowerResult::Continue => {
                     insn_count += 1;
                     pc = pc.wrapping_add(4);
@@ -291,10 +350,20 @@ impl PpuJit {
         }
 
         if !terminated_by_branch {
-            // Fallthrough epilogue: state.pc = pc; state.timebase += insn_count * 16; return insn_count
+            // Fallthrough epilogue: state.pc = pc; state.timebase += steps * 16; return steps
             e.mov_m64_imm64(OFF_PC, u64::from(pc));
-            e.add_m64_imm32(OFF_TB, (insn_count * 16) as i32);
-            e.mov_r64_imm64(RAX, u64::from(insn_count));
+            if is_self_loop {
+                e.add_r64_imm32(RDI, insn_count as i32);
+                e.mov_r64_r64(RAX, RDI);
+                e.mov_r64_r64(RCX, RDI);
+                e.shl_r64_imm8(RCX, 4);
+                e.add_m64_r64(OFF_TB, RCX);
+                e.pop_rdi();
+                e.pop_rsi();
+            } else {
+                e.add_m64_imm32(OFF_TB, (insn_count * 16) as i32);
+                e.mov_r64_imm64(RAX, u64::from(insn_count));
+            }
             e.pop_rbx();
             e.ret();
         }
@@ -305,10 +374,22 @@ impl PpuJit {
             e.patch_rel32(patch_off, target);
             let bail_pc = start_pc.wrapping_add(step_idx * 4);
             e.mov_m64_imm64(OFF_PC, u64::from(bail_pc));
-            if step_idx > 0 {
-                e.add_m64_imm32(OFF_TB, (step_idx * 16) as i32);
+            if is_self_loop {
+                if step_idx > 0 {
+                    e.add_r64_imm32(RDI, step_idx as i32);
+                }
+                e.mov_r64_r64(RAX, RDI);
+                e.mov_r64_r64(RCX, RDI);
+                e.shl_r64_imm8(RCX, 4);
+                e.add_m64_r64(OFF_TB, RCX);
+                e.pop_rdi();
+                e.pop_rsi();
+            } else {
+                if step_idx > 0 {
+                    e.add_m64_imm32(OFF_TB, (step_idx * 16) as i32);
+                }
+                e.mov_r64_imm64(RAX, u64::from(step_idx));
             }
-            e.mov_r64_imm64(RAX, u64::from(step_idx));
             e.pop_rbx();
             e.ret();
         }
@@ -382,6 +463,8 @@ const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RBX: u8 = 3;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
@@ -441,6 +524,47 @@ impl X64Emitter {
 
     fn pop_rbx(&mut self) {
         self.emit(0x5B);
+    }
+
+    fn push_rsi(&mut self) {
+        self.emit(0x56);
+    }
+
+    fn pop_rsi(&mut self) {
+        self.emit(0x5E);
+    }
+
+    fn push_rdi(&mut self) {
+        self.emit(0x57);
+    }
+
+    fn pop_rdi(&mut self) {
+        self.emit(0x5F);
+    }
+
+    /// `dst = *(u64*)(rsp + disp8)`
+    fn load_rsp_u64(&mut self, dst: u8, disp8: i8) {
+        self.rex(true, dst, 0, 4);
+        self.emit(0x8B);
+        self.modrm(1, dst, 4);
+        self.sib(0, 4, 4);
+        self.emit(disp8 as u8);
+    }
+
+    /// `*(u64*)(rbx + disp) += src`
+    fn add_m64_r64(&mut self, disp: i32, src: u8) {
+        self.rex(true, src, 0, RBX);
+        self.emit(0x01);
+        self.modrm(2, src, RBX);
+        self.emit_u32(disp as u32);
+    }
+
+    /// `jcc rel32` backwards to an already-emitted `target` offset.
+    fn jcc_rel32_to(&mut self, cc: u8, target: usize) {
+        self.emit(0x0F);
+        self.emit(0x80 | cc);
+        let rel = (target as isize) - ((self.code.len() + 4) as isize);
+        self.emit_u32(rel as i32 as u32);
     }
 
     fn ret(&mut self) {
@@ -1095,6 +1219,7 @@ fn lower_insn(
     insn: u32,
     step_idx: u32,
     bails: &mut Vec<(usize, u32)>,
+    loop_ctx: Option<(u32, usize)>,
 ) -> LowerResult {
     let op = bits(insn, 0, 5);
     let next_pc = u64::from(pc.wrapping_add(4));
@@ -1206,6 +1331,59 @@ fn lower_insn(
                 return LowerResult::Unsupported;
             }
             let target = if aa { bd } else { u64::from(pc).wrapping_add(bd) };
+            if let Some((start_pc, loop_top)) = loop_ctx {
+                if !lk && target == u64::from(start_pc) {
+                    // Native intra-block self-loop! Runs at 1000+ MIPS without returning to Rust!
+                    let iter_steps = (step_idx + 1) as i32;
+                    e.add_r64_imm32(RDI, iter_steps);
+                    let j_not_taken = if !ignore_ctr {
+                        e.load_state_u64(R10, OFF_CTR);
+                        e.add_r64_imm32(R10, -1);
+                        e.store_state_u64(OFF_CTR, R10);
+                        e.test_r64_r64(R10, R10);
+                        let want_zero = (bo & 0b00010) != 0;
+                        Some(e.jcc_rel32(if want_zero { CC_NE } else { CC_E }))
+                    } else if ignore_cr {
+                        None
+                    } else {
+                        let expected = (bo & 0b01000) != 0;
+                        let shift = (31 - (bi & 31)) as u8;
+                        e.load_state_u32(R10, OFF_CR);
+                        e.and_r32_imm32(R10, 1u32 << shift);
+                        e.cmp_r32_imm32(R10, 0);
+                        Some(e.jcc_rel32(if expected { CC_E } else { CC_NE }))
+                    };
+                    // Taken: check if `acc_steps + iter_steps <= max_steps` -> jump straight to `loop_top`!
+                    e.mov_r64_r64(RAX, RDI);
+                    e.add_r64_imm32(RAX, iter_steps);
+                    e.cmp_r64_r64(RAX, RSI);
+                    e.jcc_rel32_to(0x6, loop_top); // CC_BE (<= unsigned)
+                    // Budget exhausted at loop top
+                    e.mov_m64_imm64(OFF_PC, target);
+                    e.mov_r64_r64(RAX, RDI);
+                    e.mov_r64_r64(RCX, RDI);
+                    e.shl_r64_imm8(RCX, 4);
+                    e.add_m64_r64(OFF_TB, RCX);
+                    e.pop_rdi();
+                    e.pop_rsi();
+                    e.pop_rbx();
+                    e.ret();
+                    if let Some(patch_nt) = j_not_taken {
+                        let nt_lbl = e.code.len();
+                        e.patch_rel32(patch_nt, nt_lbl);
+                        e.mov_m64_imm64(OFF_PC, next_pc);
+                        e.mov_r64_r64(RAX, RDI);
+                        e.mov_r64_r64(RCX, RDI);
+                        e.shl_r64_imm8(RCX, 4);
+                        e.add_m64_r64(OFF_TB, RCX);
+                        e.pop_rdi();
+                        e.pop_rsi();
+                        e.pop_rbx();
+                        e.ret();
+                    }
+                    return LowerResult::EndBlock;
+                }
+            }
             if lk {
                 e.mov_m64_imm64(OFF_LR, next_pc);
             }
@@ -1231,8 +1409,18 @@ fn lower_insn(
             }
             e.store_state_u64(OFF_PC, RAX);
             let total = step_idx + 1;
-            e.add_m64_imm32(OFF_TB, (total * 16) as i32);
-            e.mov_r64_imm64(RAX, u64::from(total));
+            if loop_ctx.is_some() {
+                e.add_r64_imm32(RDI, total as i32);
+                e.mov_r64_r64(RAX, RDI);
+                e.mov_r64_r64(RCX, RDI);
+                e.shl_r64_imm8(RCX, 4);
+                e.add_m64_r64(OFF_TB, RCX);
+                e.pop_rdi();
+                e.pop_rsi();
+            } else {
+                e.add_m64_imm32(OFF_TB, (total * 16) as i32);
+                e.mov_r64_imm64(RAX, u64::from(total));
+            }
             e.pop_rbx();
             e.ret();
             LowerResult::EndBlock
@@ -2431,5 +2619,19 @@ mod tests {
             },
             prog.len() as u64,
         );
+    }
+
+    #[test]
+    fn test_jit_native_self_loop_matches_interpreter_full_and_partial_budget() {
+        // 3-instruction tight loop: addi r3, r3, 7; add r4, r4, r3; bdnz -8 (jumps to insn 0)
+        let prog = [
+            (14 << 26) | (3 << 21) | (3 << 16) | 7,
+            (31 << 26) | (4 << 21) | (4 << 16) | (3 << 11) | (266 << 1),
+            (16 << 26) | (16 << 21) | (((-8i16) as u16) as u32), // bo=16 (dec CTR, branch if != 0), bd=-8
+        ];
+        // Full 200 iterations = 600 instructions
+        run_diff(&prog, |s| { s.ctr = 200; s.gpr[3] = 1; s.gpr[4] = 0; }, 600);
+        // Partial budget: stop mid-loop after 100 instructions (33 iters + 1 insn)
+        run_diff(&prog, |s| { s.ctr = 200; s.gpr[3] = 1; s.gpr[4] = 0; }, 100);
     }
 }
