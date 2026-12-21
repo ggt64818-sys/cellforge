@@ -65,6 +65,11 @@ impl SpuInterpreter {
         if state.stopped {
             return Ok(SpuStepOutcome::Stop(state.stop_code));
         }
+        if state.interrupts_enabled && (state.event_stat & state.event_mask) != 0 {
+            state.srr0 = state.pc & SPU_LS_MASK & !3;
+            state.interrupts_enabled = false;
+            state.pc = 0;
+        }
         let pc = state.pc & SPU_LS_MASK & !3;
         let insn = state.ls_read_u32(pc);
         let next_pc = (pc.wrapping_add(4)) & SPU_LS_MASK;
@@ -357,9 +362,24 @@ impl SpuInterpreter {
                 let ea = state.gpr[ra][0].wrapping_add(state.gpr[rb][0]);
                 state.ls_write_qword(ea, state.gpr[rt]);
             }
-            // bi
+            // bi (with optional D=bit19 / E=bit18 interrupt flags)
             0x1A8 => {
+                if (insn & 0x0008_0000) != 0 {
+                    state.interrupts_enabled = false;
+                } else if (insn & 0x0004_0000) != 0 {
+                    state.interrupts_enabled = true;
+                }
                 state.pc = state.gpr[ra][0] & SPU_LS_MASK & !3;
+                return Ok(SpuStepOutcome::Continue);
+            }
+            // iret (interrupt return via SRR0)
+            0x1AA => {
+                if (insn & 0x0008_0000) != 0 {
+                    state.interrupts_enabled = false;
+                } else if (insn & 0x0004_0000) != 0 {
+                    state.interrupts_enabled = true;
+                }
+                state.pc = state.srr0 & SPU_LS_MASK & !3;
                 return Ok(SpuStepOutcome::Continue);
             }
             // lqx
@@ -737,8 +757,13 @@ fn exec_ext(insn: u32, pc: u32, next_pc: u32, state: &mut SpuThreadState) -> Opt
                 return Some(SpuStepOutcome::Stop(code));
             }
         }
-        // bisl
+        // bisl (with optional D=bit19 / E=bit18 interrupt flags)
         0x1A9 => {
+            if (insn & 0x0008_0000) != 0 {
+                state.interrupts_enabled = false;
+            } else if (insn & 0x0004_0000) != 0 {
+                state.interrupts_enabled = true;
+            }
             let target = a[0] & SPU_LS_MASK & !3;
             state.gpr[rt] = [next_pc, 0, 0, 0];
             state.pc = target;

@@ -123,6 +123,8 @@ pub struct HwDrawCmd {
     pub mask_tex_key: Option<HwTexKey>,
     pub blend: HwBlendMode,
     pub scissor: Option<[u32; 4]>,
+    pub depth_test: bool,
+    pub depth_write: bool,
 }
 
 /// Complete hardware-accelerated RSX frame ready for direct Vulkan submission on the host GPU.
@@ -185,6 +187,10 @@ pub struct RsxEngine {
     pub blend: raster::RsxBlendState,
     pub alpha_test: raster::RsxAlphaTest,
     pub color_mask: u32,
+    pub depth_test_enable: bool,
+    pub depth_write_enable: bool,
+    pub depth_func: u32,
+    pub cull_face_enable: bool,
     pub scissor: raster::RsxScissor,
     pub surface_color_format: u8,
     pub begin_mode: u32,
@@ -315,6 +321,10 @@ impl RsxEngine {
             blend: raster::RsxBlendState::default(),
             alpha_test: raster::RsxAlphaTest::default(),
             color_mask: 0x0101_0101, // All ARGB channels writable
+            depth_test_enable: false,
+            depth_write_enable: true,
+            depth_func: 0x0203, // GL_LEQUAL
+            cull_face_enable: false,
             scissor: raster::RsxScissor::default(),
             surface_color_format: 8, // CELL_GCM_SURFACE_A8R8G8B8
             begin_mode: 0,

@@ -1328,6 +1328,7 @@ fn compile_vp_spirv_uncached(
     let pos = outputs[0];
     let px_raw = b.id();
     let py_raw = b.id();
+    let pz_raw = b.id();
     let pw = b.id();
     let abs_w = b.id();
     let w_ok = b.id();
@@ -1335,14 +1336,20 @@ fn compile_vp_spirv_uncached(
     let inv_w = b.id();
     let ndc_x = b.id();
     let ndc_y = b.id();
+    let ndc_z = b.id();
     let vsx = b.id();
     let vsy = b.id();
+    let vsz = b.id();
     let vox = b.id();
     let voy = b.id();
+    let voz = b.id();
     let sx0 = b.id();
     let sy0 = b.id();
+    let sz0 = b.id();
     let screen_x = b.id();
     let screen_y = b.id();
+    let depth_raw = b.id();
+    let depth_clamped = b.id();
     let fb_w = b.id();
     let fb_h = b.id();
     let nx0 = b.id();
@@ -1357,6 +1364,7 @@ fn compile_vp_spirv_uncached(
 
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, px_raw, pos, 0]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, py_raw, pos, 1]);
+    b.op(OP_COMPOSITE_EXTRACT, &[t_f32, pz_raw, pos, 2]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, pw, pos, 3]);
     b.op(OP_EXT_INST, &[t_f32, abs_w, glsl, GLSL_FABS, pw]);
     b.op(OP_FORD_GREATER_THAN, &[t_bool, w_ok, abs_w, c_feps]);
@@ -1364,14 +1372,20 @@ fn compile_vp_spirv_uncached(
     b.op(OP_SELECT, &[t_f32, inv_w, w_ok, rcp_w, c_f1]);
     b.op(OP_FMUL, &[t_f32, ndc_x, px_raw, inv_w]);
     b.op(OP_FMUL, &[t_f32, ndc_y, py_raw, inv_w]);
+    b.op(OP_FMUL, &[t_f32, ndc_z, pz_raw, inv_w]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, vsx, vscale, 0]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, vsy, vscale, 1]);
+    b.op(OP_COMPOSITE_EXTRACT, &[t_f32, vsz, vscale, 2]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, vox, voff, 0]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, voy, voff, 1]);
+    b.op(OP_COMPOSITE_EXTRACT, &[t_f32, voz, voff, 2]);
     b.op(OP_FMUL, &[t_f32, sx0, ndc_x, vsx]);
     b.op(OP_FADD, &[t_f32, screen_x, sx0, vox]);
     b.op(OP_FMUL, &[t_f32, sy0, ndc_y, vsy]);
     b.op(OP_FADD, &[t_f32, screen_y, sy0, voy]);
+    b.op(OP_FMUL, &[t_f32, sz0, ndc_z, vsz]);
+    b.op(OP_FADD, &[t_f32, depth_raw, sz0, voz]);
+    b.op(OP_EXT_INST, &[t_f32, depth_clamped, glsl, GLSL_FCLAMP, depth_raw, c_f0, c_f1]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, fb_w, scr, 0]);
     b.op(OP_COMPOSITE_EXTRACT, &[t_f32, fb_h, scr, 1]);
     b.op(OP_FDIV, &[t_f32, nx0, screen_x, fb_w]);
@@ -1381,7 +1395,7 @@ fn compile_vp_spirv_uncached(
     b.op(OP_FMUL, &[t_f32, ny1, ny0, c_f2]);
     b.op(OP_FSUB, &[t_f32, clip_y, ny1, c_f1]);
     b.op(OP_FORD_GREATER_THAN, &[t_bool, w_pos, inv_w, c_f0]);
-    b.op(OP_SELECT, &[t_f32, clip_z, w_pos, c_f0, c_fm2]);
+    b.op(OP_SELECT, &[t_f32, clip_z, w_pos, depth_clamped, c_fm2]);
     b.op(OP_COMPOSITE_CONSTRUCT, &[t_v4, final_pos, clip_x, clip_y, clip_z, c_f1]);
     b.op(OP_STORE, &[out_pos, final_pos]);
 

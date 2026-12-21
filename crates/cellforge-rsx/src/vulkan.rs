@@ -93,6 +93,9 @@ pub struct VulkanRenderer {
     swapchain_format: vk::Format,
     swapchain_extent: vk::Extent2D,
     swapchain_views: Vec<vk::ImageView>,
+    depth_image: vk::Image,
+    depth_memory: vk::DeviceMemory,
+    depth_view: vk::ImageView,
     render_pass: vk::RenderPass,
     framebuffers: Vec<vk::Framebuffer>,
     command_pool: vk::CommandPool,
@@ -123,7 +126,7 @@ pub struct VulkanRenderer {
     gpu_vp_pipeline_layout: vk::PipelineLayout,
     gpu_vp_frag_module: vk::ShaderModule,
     gpu_vp_shaders: HashMap<u64, Arc<Vec<u32>>>,
-    gpu_vp_pipelines: HashMap<(u64, HwBlendMode, GpuTopology), vk::Pipeline>,
+    gpu_vp_pipelines: HashMap<(u64, HwBlendMode, GpuTopology, bool, bool), vk::Pipeline>,
     gpu_vp_consts_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     gpu_vp_data_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     gpu_vp_uniforms_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
@@ -222,11 +225,18 @@ impl VulkanRenderer {
                     vk::SwapchainKHR::null(),
                 )?;
 
+            let (depth_image, depth_memory, depth_view) = Self::create_depth_resources(
+                &instance,
+                physical_device,
+                &device,
+                swapchain_extent,
+            )?;
             let render_pass = Self::create_render_pass(&device, swapchain_format)?;
             let framebuffers = Self::create_framebuffers(
                 &device,
                 render_pass,
                 &swapchain_views,
+                depth_view,
                 swapchain_extent,
             )?;
 
@@ -415,6 +425,9 @@ impl VulkanRenderer {
                 swapchain_format,
                 swapchain_extent,
                 swapchain_views,
+                depth_image,
+                depth_memory,
+                depth_view,
                 render_pass,
                 framebuffers,
                 command_pool,
@@ -487,7 +500,14 @@ impl VulkanRenderer {
                 height,
                 old,
             )?;
-            let new_fbs = Self::create_framebuffers(&self.device, self.render_pass, &views, ext)?;
+            let (new_depth_img, new_depth_mem, new_depth_view) = Self::create_depth_resources(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                ext,
+            )?;
+            let new_fbs =
+                Self::create_framebuffers(&self.device, self.render_pass, &views, new_depth_view, ext)?;
             let mut new_sems = Vec::with_capacity(views.len());
             for _ in 0..views.len() {
                 new_sems.push(
@@ -500,6 +520,9 @@ impl VulkanRenderer {
             for fb in self.framebuffers.drain(..) {
                 self.device.destroy_framebuffer(fb, None);
             }
+            self.device.destroy_image_view(self.depth_view, None);
+            self.device.destroy_image(self.depth_image, None);
+            self.device.free_memory(self.depth_memory, None);
             for view in self.swapchain_views.drain(..) {
                 self.device.destroy_image_view(view, None);
             }
@@ -512,6 +535,9 @@ impl VulkanRenderer {
             self.swapchain_format = fmt;
             self.swapchain_extent = ext;
             self.swapchain_views = views;
+            self.depth_image = new_depth_img;
+            self.depth_memory = new_depth_mem;
+            self.depth_view = new_depth_view;
             self.framebuffers = new_fbs;
             self.render_finished = new_sems;
         }
@@ -867,7 +893,7 @@ impl VulkanRenderer {
                             vp_hash, topology, ..
                         } = d.kind
                         {
-                            let key = (vp_hash, d.blend, topology);
+                            let key = (vp_hash, d.blend, topology, d.depth_test, d.depth_write);
                             if !self.gpu_vp_pipelines.contains_key(&key) {
                                 if let Some(spv) = self.gpu_vp_shaders.get(&vp_hash) {
                                     if let Ok(pipe) = Self::create_gpu_vp_pipeline(
@@ -878,6 +904,8 @@ impl VulkanRenderer {
                                         self.gpu_vp_frag_module,
                                         d.blend,
                                         topology,
+                                        d.depth_test,
+                                        d.depth_write,
                                     ) {
                                         self.gpu_vp_pipelines.insert(key, pipe);
                                     }
@@ -897,9 +925,17 @@ impl VulkanRenderer {
             let clear_rgb = hw_frame
                 .map(|hw| hw.clear_color)
                 .unwrap_or([0.05, 0.06, 0.09, 1.0]);
-            let clear_values = [vk::ClearValue {
-                color: vk::ClearColorValue { float32: clear_rgb },
-            }];
+            let clear_values = [
+                vk::ClearValue {
+                    color: vk::ClearColorValue { float32: clear_rgb },
+                },
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                },
+            ];
             let rp_info = vk::RenderPassBeginInfo::default()
                 .render_pass(self.render_pass)
                 .framebuffer(self.framebuffers[image_index as usize])
@@ -1062,9 +1098,13 @@ impl VulkanRenderer {
                             if !gpu_vp_ready {
                                 continue;
                             }
-                            let Some(&pipe) =
-                                self.gpu_vp_pipelines.get(&(vp_hash, d.blend, topology))
-                            else {
+                            let Some(&pipe) = self.gpu_vp_pipelines.get(&(
+                                vp_hash,
+                                d.blend,
+                                topology,
+                                d.depth_test,
+                                d.depth_write,
+                            )) else {
                                 continue;
                             };
                             if cur_pipe != Some(pipe) {
@@ -1770,32 +1810,110 @@ impl VulkanRenderer {
         Ok((sc, fmt.format, extent, views))
     }
 
+    unsafe fn create_depth_resources(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        extent: vk::Extent2D,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .extent(vk::Extent3D {
+                width: extent.width.max(1),
+                height: extent.height.max(1),
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = device.create_image(&img_info, None)?;
+        let req = device.get_image_memory_requirements(image);
+        let mem_type = Self::find_memory_type(
+            instance,
+            physical_device,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let memory = device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type),
+            None,
+        )?;
+        device.bind_image_memory(image, memory, 0)?;
+        let view = device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::D32_SFLOAT)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+            None,
+        )?;
+        Ok((image, memory, view))
+    }
+
     unsafe fn create_render_pass(
         device: &ash::Device,
         format: vk::Format,
     ) -> Result<vk::RenderPass, VulkanError> {
-        let color_att = [vk::AttachmentDescription::default()
-            .format(format)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+        let attachments = [
+            vk::AttachmentDescription::default()
+                .format(format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            vk::AttachmentDescription::default()
+                .format(vk::Format::D32_SFLOAT)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
         let color_ref = [vk::AttachmentReference {
             attachment: 0,
             layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         }];
+        let depth_ref = vk::AttachmentReference {
+            attachment: 1,
+            layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        };
         let subpass = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&color_ref)];
+            .color_attachments(&color_ref)
+            .depth_stencil_attachment(&depth_ref)];
         let dep = [vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
             .dst_subpass(0)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .dst_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )];
         let rp_info = vk::RenderPassCreateInfo::default()
-            .attachments(&color_att)
+            .attachments(&attachments)
             .subpasses(&subpass)
             .dependencies(&dep);
         Ok(device.create_render_pass(&rp_info, None)?)
@@ -1805,11 +1923,12 @@ impl VulkanRenderer {
         device: &ash::Device,
         render_pass: vk::RenderPass,
         views: &[vk::ImageView],
+        depth_view: vk::ImageView,
         extent: vk::Extent2D,
     ) -> Result<Vec<vk::Framebuffer>, VulkanError> {
         let mut fbs = Vec::with_capacity(views.len());
         for &v in views {
-            let att = [v];
+            let att = [v, depth_view];
             let fb_info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
                 .attachments(&att)
@@ -1885,6 +2004,9 @@ impl VulkanRenderer {
             &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
             None,
         )?;
+        let ds_off = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(false)
+            .depth_write_enable(false);
         let gp_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&v_in)
@@ -1892,6 +2014,7 @@ impl VulkanRenderer {
             .viewport_state(&vp_state)
             .rasterization_state(&rast)
             .multisample_state(&ms)
+            .depth_stencil_state(&ds_off)
             .color_blend_state(&blend)
             .dynamic_state(&dyn_info)
             .layout(layout)
@@ -1988,6 +2111,9 @@ impl VulkanRenderer {
                 .push_constant_ranges(&push_ranges),
             None,
         )?;
+        let ds_off = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(false)
+            .depth_write_enable(false);
         let gp_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&v_in)
@@ -1995,6 +2121,7 @@ impl VulkanRenderer {
             .viewport_state(&vp_state)
             .rasterization_state(&rast)
             .multisample_state(&ms)
+            .depth_stencil_state(&ds_off)
             .color_blend_state(&blend)
             .dynamic_state(&dyn_info)
             .layout(layout)
@@ -2099,6 +2226,9 @@ impl VulkanRenderer {
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let ds_off = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(false)
+            .depth_write_enable(false);
         let gp_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&v_in)
@@ -2106,6 +2236,7 @@ impl VulkanRenderer {
             .viewport_state(&vp_state)
             .rasterization_state(&rast)
             .multisample_state(&ms)
+            .depth_stencil_state(&ds_off)
             .color_blend_state(&blend)
             .dynamic_state(&dyn_info)
             .layout(layout)
@@ -2160,6 +2291,8 @@ impl VulkanRenderer {
         frag_module: vk::ShaderModule,
         blend_mode: HwBlendMode,
         topology: GpuTopology,
+        depth_test: bool,
+        depth_write: bool,
     ) -> Result<vk::Pipeline, VulkanError> {
         let vs = device.create_shader_module(
             &vk::ShaderModuleCreateInfo::default().code(vert_spv),
@@ -2219,6 +2352,10 @@ impl VulkanRenderer {
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let ds_state = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(depth_test)
+            .depth_write_enable(depth_test && depth_write)
+            .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
         let gp_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&v_in)
@@ -2226,6 +2363,7 @@ impl VulkanRenderer {
             .viewport_state(&vp_state)
             .rasterization_state(&rast)
             .multisample_state(&ms)
+            .depth_stencil_state(&ds_state)
             .color_blend_state(&blend)
             .dynamic_state(&dyn_info)
             .layout(layout)
@@ -2277,6 +2415,9 @@ impl Drop for VulkanRenderer {
                 self.device.destroy_buffer(slot.0, None);
                 self.device.free_memory(slot.1, None);
             }
+            self.device.destroy_image_view(self.depth_view, None);
+            self.device.destroy_image(self.depth_image, None);
+            self.device.free_memory(self.depth_memory, None);
             for (_, pipe) in self.gpu_vp_pipelines.drain() {
                 self.device.destroy_pipeline(pipe, None);
             }
@@ -2427,6 +2568,8 @@ mod tests {
                 frag_mod,
                 HwBlendMode::Alpha,
                 GpuTopology::Triangles,
+                true,
+                true,
             )
             .expect("host Vulkan driver MUST accept generated NV40 VP SPIR-V pipeline!");
 

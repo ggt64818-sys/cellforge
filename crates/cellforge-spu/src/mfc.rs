@@ -28,10 +28,16 @@ pub const MFC_SYNC_CMD: u32 = 0xCC;
 pub const MFC_GETLLAR_CMD: u32 = 0xD0;
 
 // SPU channel numbers
+pub const CH_SPU_RD_EVENT_STAT: u32 = 0;
+pub const CH_SPU_WR_EVENT_MASK: u32 = 1;
+pub const CH_SPU_WR_EVENT_ACK: u32 = 2;
 pub const CH_SPU_WR_DEC: u32 = 7;
 pub const CH_SPU_RD_DEC: u32 = 8;
+pub const CH_SPU_RD_EVENT_MASK: u32 = 11;
 pub const CH_SPU_RD_TAG_MASK: u32 = 12;
 pub const CH_SPU_RD_MACH_STAT: u32 = 13;
+pub const CH_SPU_WR_SRR0: u32 = 14;
+pub const CH_SPU_RD_SRR0: u32 = 15;
 pub const CH_MFC_LSA: u32 = 16;
 pub const CH_MFC_EAH: u32 = 17;
 pub const CH_MFC_EAL: u32 = 18;
@@ -53,14 +59,21 @@ pub fn write_channel(
     val: u32,
 ) -> Result<(), MemoryError> {
     match ch {
+        CH_SPU_WR_EVENT_MASK => state.event_mask = val,
+        CH_SPU_WR_EVENT_ACK => state.event_stat &= !val,
         CH_SPU_WR_DEC => state.decrementer = val,
+        CH_SPU_WR_SRR0 => state.srr0 = val & SPU_LS_MASK & !3,
         CH_MFC_LSA => state.mfc_lsa = val & SPU_LS_MASK,
         CH_MFC_EAH => state.mfc_eah = val,
         CH_MFC_EAL => state.mfc_eal = val,
         CH_MFC_SIZE => state.mfc_size = val & 0x7FFF,
         CH_MFC_TAG_ID => state.mfc_tag_id = val & 0x1F,
         CH_MFC_WR_TAG_MASK => state.mfc_tag_mask = val,
-        CH_MFC_WR_TAG_UPDATE => {} // Synchronous DMA completes immediately
+        CH_MFC_WR_TAG_UPDATE => {
+            if (state.event_mask & 0x01) != 0 {
+                state.event_stat |= 0x01; // MFC_TAG_STATUS_UPDATE_EVENT
+            }
+        }
         CH_SPU_WR_OUT_MBOX | CH_SPU_WR_OUT_INTR_MBOX => state.out_mbox.push_back(val),
         CH_MFC_CMD => execute_dma(state, mem, val)?,
         _ => {}
@@ -70,12 +83,15 @@ pub fn write_channel(
 
 pub fn read_channel(state: &mut SpuThreadState, ch: u32) -> u32 {
     match ch {
+        CH_SPU_RD_EVENT_STAT => state.event_stat & state.event_mask,
         CH_SPU_RD_DEC => {
             state.decrementer = state.decrementer.wrapping_sub(64);
             state.decrementer
         }
+        CH_SPU_RD_EVENT_MASK => state.event_mask,
         CH_SPU_RD_TAG_MASK => state.mfc_tag_mask,
-        CH_SPU_RD_MACH_STAT => 0,
+        CH_SPU_RD_MACH_STAT => u32::from(state.interrupts_enabled),
+        CH_SPU_RD_SRR0 => state.srr0,
         CH_MFC_RD_TAG_STAT => state.mfc_tag_mask,
         CH_MFC_RD_ATOMIC_STAT => state.mfc_atomic_stat,
         CH_SPU_RD_IN_MBOX => state.in_mbox.pop_front().unwrap_or(0),
@@ -85,7 +101,13 @@ pub fn read_channel(state: &mut SpuThreadState, ch: u32) -> u32 {
 
 pub fn read_channel_count(state: &SpuThreadState, ch: u32) -> u32 {
     match ch {
-        CH_SPU_RD_TAG_MASK | CH_SPU_RD_MACH_STAT | CH_MFC_RD_TAG_STAT | CH_MFC_RD_ATOMIC_STAT => 1,
+        CH_SPU_RD_EVENT_STAT => u32::from((state.event_stat & state.event_mask) != 0),
+        CH_SPU_RD_EVENT_MASK
+        | CH_SPU_RD_TAG_MASK
+        | CH_SPU_RD_MACH_STAT
+        | CH_SPU_RD_SRR0
+        | CH_MFC_RD_TAG_STAT
+        | CH_MFC_RD_ATOMIC_STAT => 1,
         CH_SPU_RD_IN_MBOX => state.in_mbox.len() as u32,
         CH_SPU_WR_OUT_MBOX | CH_SPU_WR_OUT_INTR_MBOX => 1,
         _ => 1,

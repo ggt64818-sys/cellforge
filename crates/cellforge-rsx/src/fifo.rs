@@ -26,6 +26,10 @@ pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x08C4;
 pub const NV4097_SET_SHADER_PROGRAM: u32 = 0x08E4;
 pub const NV4097_SET_VIEWPORT_OFFSET: u32 = 0x0A20;
 pub const NV4097_SET_VIEWPORT_SCALE: u32 = 0x0A30;
+pub const NV4097_SET_DEPTH_FUNC: u32 = 0x0A68;
+pub const NV4097_SET_DEPTH_TEST_ENABLE: u32 = 0x0A6C;
+pub const NV4097_SET_DEPTH_MASK: u32 = 0x0A74;
+pub const NV4097_SET_CULL_FACE_ENABLE: u32 = 0x183C;
 pub const NV4097_SET_TRANSFORM_PROGRAM: u32 = 0x0B80;
 pub const NV4097_SET_VERTEX_DATA_ARRAY_OFFSET: u32 = 0x1680;
 pub const NV4097_SET_VERTEX_DATA_BASE_OFFSET: u32 = 0x1738;
@@ -257,6 +261,18 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         }
         NV4097_SET_COLOR_MASK => {
             rsx.color_mask = arg;
+        }
+        NV4097_SET_DEPTH_FUNC => {
+            rsx.depth_func = arg;
+        }
+        NV4097_SET_DEPTH_TEST_ENABLE => {
+            rsx.depth_test_enable = arg != 0;
+        }
+        NV4097_SET_DEPTH_MASK => {
+            rsx.depth_write_enable = arg != 0;
+        }
+        NV4097_SET_CULL_FACE_ENABLE => {
+            rsx.cull_face_enable = arg != 0;
         }
         NV4097_SET_SCISSOR_HORIZONTAL => {
             rsx.scissor.enabled = true;
@@ -909,6 +925,8 @@ fn record_hw_draw(
         mask_tex_key,
         blend,
         scissor,
+        depth_test: rsx.depth_test_enable,
+        depth_write: rsx.depth_write_enable,
     });
 }
 
@@ -1153,6 +1171,8 @@ fn emit_gpu_vp_draw_cmd(
         mask_tex_key,
         blend,
         scissor,
+        depth_test: rsx.depth_test_enable,
+        depth_write: rsx.depth_write_enable,
     });
     true
 }

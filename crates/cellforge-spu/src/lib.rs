@@ -130,4 +130,44 @@ mod tests {
         assert!(spu.stopped);
         assert_eq!(spu.out_mbox.pop_front(), Some(42));
     }
+
+    #[test]
+    fn test_spu_event_interrupt_vector_and_iret() {
+        let mem = MemoryBus::new().unwrap();
+        let mut spu = SpuThreadState::new(2);
+        // Interrupt handler at LS 0x0000:
+        // rdch r5, SPU_RdEventStat; wrch SPU_WrEventAck, r5; iret (0x1AA)
+        spu.ls_write_u32(0x0000, asm::rr(0x00D, 0, mfc::CH_SPU_RD_EVENT_STAT, 5));
+        spu.ls_write_u32(0x0004, asm::rr(0x10D, 0, mfc::CH_SPU_WR_EVENT_ACK, 5));
+        spu.ls_write_u32(0x0008, asm::rr(0x1AA, 0, 0, 0));
+
+        // Main code at LS 0x0100:
+        // il r1, 1; wrch SPU_WrEventMask, r1; wrch MFC_WrTagUpdate, r1 (triggers event 0x01);
+        // ila r2, 0x0114; bie r2 (bi with E=1); (at 0x0114) stop 0x77
+        let main_prog = [
+            asm::ri16(0x081, 1, 1),                                  // 0x0100: il r1, 1
+            asm::rr(0x10D, 0, mfc::CH_SPU_WR_EVENT_MASK, 1),         // 0x0104: wrch ch1, r1
+            asm::rr(0x10D, 0, mfc::CH_MFC_WR_TAG_UPDATE, 1),         // 0x0108: wrch ch23, r1
+            asm::ila(0x0114, 2),                                     // 0x010C: ila r2, 0x0114
+            asm::rr(0x1A8, 0, 2, 0) | 0x0004_0000,                   // 0x0110: bie r2
+            asm::stop(0x77),                                         // 0x0114: stop 0x77
+        ];
+        for (i, &insn) in main_prog.iter().enumerate() {
+            spu.ls_write_u32(0x0100 + (i as u32) * 4, insn);
+        }
+        spu.pc = 0x0100;
+
+        let mut interp = SpuInterpreter;
+        let mut out = SpuStepOutcome::Continue;
+        for _ in 0..32 {
+            out = interp.step(&mut spu, &mem).unwrap();
+            if out != SpuStepOutcome::Continue {
+                break;
+            }
+        }
+        assert_eq!(out, SpuStepOutcome::Stop(0x77));
+        assert_eq!(spu.gpr[5][0], 1); // handler observed event bit 0
+        assert_eq!(spu.event_stat, 0); // handler acknowledged event bit 0
+        assert_eq!(spu.srr0, 0x0114); // interrupt saved return PC 0x0114
+    }
 }
