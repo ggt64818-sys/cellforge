@@ -287,6 +287,13 @@ impl EmulatorSession {
         )
     }
 
+    pub fn last_opened_file(&self) -> Option<(&str, bool)> {
+        self.kernel
+            .opened_files
+            .last()
+            .map(|(p, ok)| (p.as_str(), *ok))
+    }
+
     pub fn mix_audio_block(&mut self) -> [f32; cellforge_audio::AUDIO_BLOCK_SAMPLES * 2] {
         let out = self.kernel.audio.mix_block(&self.mem).unwrap_or([0.0; 512]);
         self.kernel.wake_audio_notify_waiters();

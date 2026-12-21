@@ -471,6 +471,10 @@ impl ApplicationHandler for AppWindow {
                 let active_title = self.active_title.clone();
                 let prof_line = self.prof_line.clone();
                 let sess_snap = self.session.as_ref().map(|s| {
+                    let last_file = s.last_opened_file().map(|(p, ok)| {
+                        let short = p.rsplit('/').next().unwrap_or(p);
+                        format!("[{}] {short}", if ok { "OK" } else { "ERR" })
+                    });
                     (
                         s.steps,
                         s.rsx_stats(),
@@ -478,6 +482,7 @@ impl ApplicationHandler for AppWindow {
                         s.current_ppu_state().cloned(),
                         s.halted.as_ref().map(|h| format!("HALTED: {h:?}")),
                         s.audio_stats(),
+                        last_file,
                     )
                 });
 
@@ -544,7 +549,16 @@ impl ApplicationHandler for AppWindow {
                     if !show_dbg {
                         return;
                     }
-                    let Some((steps, rsx_stats, pad, ppu_snap, halted_str, (audio_blks, audio_peak, audio_on))) = &sess_snap else {
+                    let Some((
+                        steps,
+                        rsx_stats,
+                        pad,
+                        ppu_snap,
+                        halted_str,
+                        (audio_blks, audio_peak, audio_on),
+                        last_file,
+                    )) = &sess_snap
+                    else {
                         return;
                     };
                     egui::Window::new("CellForge PS3 Debugger (F1)")
@@ -592,6 +606,9 @@ impl ApplicationHandler for AppWindow {
                                 audio_blks,
                                 audio_peak
                             ));
+                            if let Some(lf) = last_file {
+                                ui.label(format!("Last file: {lf}"));
+                            }
                             if let Some(h) = halted_str {
                                 ui.colored_label(egui::Color32::LIGHT_RED, h);
                             }

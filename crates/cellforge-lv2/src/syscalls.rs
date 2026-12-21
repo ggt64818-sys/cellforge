@@ -1974,7 +1974,10 @@ fn dispatch_hle(
                         .unwrap_or(0);
                     if opd_pc != 0 && step_stub != 0 {
                         if st.file_steps > 0 {
-                            let req_size = mem.read_u32(file_set + 0x24).unwrap_or(0);
+                            // CellSaveDataFileSet (32-bit PS3): +0x18 fileSize, +0x1C fileBufSize
+                            let fsz = mem.read_u32(file_set + 0x18).unwrap_or(0);
+                            let bsz = mem.read_u32(file_set + 0x1C).unwrap_or(0);
+                            let req_size = if fsz != 0 { fsz } else { bsz };
                             let _ = mem.write_u32(file_get, req_size); // excSize
                         } else {
                             let _ = mem.write_u32(file_get, 0);
@@ -3211,8 +3214,10 @@ fn sys_fs_open(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
     }
     match kernel.vfs.open(&path, flags) {
         Ok(fd) => {
-            if kernel.opened_files.len() < 64 {
+            if kernel.opened_files.len() < 128 {
                 kernel.opened_files.push((path, true));
+            } else if let Some(last) = kernel.opened_files.last_mut() {
+                *last = (path, true);
             }
             if mem.write_u32(out_fd_addr, fd).is_err() {
                 let _ = kernel.vfs.close(fd);
@@ -3221,8 +3226,10 @@ fn sys_fs_open(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
             CELL_OK
         }
         Err(code) => {
-            if kernel.opened_files.len() < 64 {
+            if kernel.opened_files.len() < 128 {
                 kernel.opened_files.push((path, false));
+            } else if let Some(last) = kernel.opened_files.last_mut() {
+                *last = (path, false);
             }
             code
         }

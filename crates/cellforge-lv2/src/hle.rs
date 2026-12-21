@@ -332,6 +332,7 @@ impl HleRegistry {
             ("cellSail", 0x0247_C69E, HleFunction::CellSailGetFrameEos),
             ("cellSail", 0x7EB8_D6B5, HleFunction::CellSailGetFrameEos),
             ("cellSysutil", 0xFBD5_C856, HleFunction::CellSaveDataAutoLoad2),
+            ("cellSysutil", 0x8B7E_D64B, HleFunction::CellSaveDataAutoLoad2), // cellSaveDataAutoSave2
             // Real PS3 Sony PRX export name for cellFs* is "sys_fs"
             ("sys_fs", 0x718B_F5F8, HleFunction::CellFsOpen),
             ("sys_fs", 0x4D5F_F8E2, HleFunction::CellFsRead),
