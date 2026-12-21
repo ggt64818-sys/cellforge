@@ -21,6 +21,8 @@ pub struct SpuThreadState {
     pub mfc_atomic_stat: u32,
     pub decrementer: u32,
     pub audio_dma_puts: u32,
+    /// 256-bit bitmap of 1 KiB Local Store pages written by MFC DMA GET (for SPU JIT coherence).
+    pub ls_dma_dirty: [u64; 4],
     pub in_mbox: VecDeque<u32>,
     pub out_mbox: VecDeque<u32>,
     pub ls: Box<[u8; SPU_LS_SIZE]>,
@@ -43,9 +45,22 @@ impl SpuThreadState {
             mfc_atomic_stat: 0,
             decrementer: 0xFFFF_FFFF,
             audio_dma_puts: 0,
+            ls_dma_dirty: [0; 4],
             in_mbox: VecDeque::new(),
             out_mbox: VecDeque::new(),
             ls: vec![0u8; SPU_LS_SIZE].into_boxed_slice().try_into().unwrap(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_ls_dma_dirty(&mut self, lsa: usize, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let p0 = (lsa >> 10) & 0xFF;
+        let p1 = ((lsa.saturating_add(size - 1)) >> 10).min(255);
+        for p in p0..=p1 {
+            self.ls_dma_dirty[p >> 6] |= 1u64 << (p & 63);
         }
     }
 

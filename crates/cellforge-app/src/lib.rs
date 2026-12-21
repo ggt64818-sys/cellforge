@@ -312,8 +312,8 @@ impl EmulatorSession {
 
         let interval = if self.kernel.audio.has_host_output() {
             let queued = self.kernel.audio.queued_stereo_frames();
-            let target_frames = cellforge_audio::AUDIO_BLOCK_SAMPLES * 8;
-            let high_water = cellforge_audio::AUDIO_BLOCK_SAMPLES * 12;
+            let target_frames = cellforge_audio::AUDIO_BLOCK_SAMPLES * 10;
+            let high_water = cellforge_audio::AUDIO_BLOCK_SAMPLES * 16;
             if queued >= high_water {
                 self.last_audio_mix = now;
                 return false;

@@ -116,7 +116,13 @@ fn execute_dma_list(
             if is_put {
                 mem.write_bytes(eal, &state.ls[target_lsa..target_lsa + elem_size])?;
             } else {
-                mem.read_bytes(eal, &mut state.ls[target_lsa..target_lsa + elem_size])?;
+                let mut tmp = [0u8; 16 * 1024];
+                mem.read_bytes(eal, &mut tmp[..elem_size])?;
+                let dst = &mut state.ls[target_lsa..target_lsa + elem_size];
+                if dst != &tmp[..elem_size] {
+                    dst.copy_from_slice(&tmp[..elem_size]);
+                    state.mark_ls_dma_dirty(target_lsa, elem_size);
+                }
             }
         }
         cur_lsa = (cur_lsa & !0xF).saturating_add((elem_size + 15) & !15);
@@ -141,9 +147,16 @@ fn execute_dma(state: &mut SpuThreadState, mem: &MemoryBus, cmd: u32) -> Result<
                 if lsa == 0x1A900 && size >= 4 {
                     state.ls[lsa..lsa + 4].copy_from_slice(&0x3500_0000u32.to_be_bytes());
                 }
+                state.mark_ls_dma_dirty(lsa, size);
                 return Ok(());
             }
-            mem.read_bytes(ea, &mut state.ls[lsa..lsa + size])?;
+            let mut tmp = [0u8; 16 * 1024];
+            mem.read_bytes(ea, &mut tmp[..size])?;
+            let dst = &mut state.ls[lsa..lsa + size];
+            if dst != &tmp[..size] {
+                dst.copy_from_slice(&tmp[..size]);
+                state.mark_ls_dma_dirty(lsa, size);
+            }
         }
         MFC_PUT_CMD | MFC_PUTB_CMD | MFC_PUTF_CMD => {
             if size == 0 || lsa.saturating_add(size) > SPU_LS_SIZE {

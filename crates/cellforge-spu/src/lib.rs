@@ -1,9 +1,11 @@
 pub mod interpreter;
+pub mod jit;
 pub mod mfc;
 pub mod state;
 
 use cellforge_memory::{MemoryBus, MemoryError};
 pub use interpreter::SpuInterpreter;
+pub use jit::SpuJit;
 pub use state::{SpuThreadState, SPU_LS_MASK, SPU_LS_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

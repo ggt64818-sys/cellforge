@@ -178,6 +178,8 @@ impl AudioEngine {
         let mut cur_r: f32 = 0.0;
         let mut next_l: f32 = 0.0;
         let mut next_r: f32 = 0.0;
+        let mut last_l: f32 = 0.0;
+        let mut last_r: f32 = 0.0;
         let mut primed = false;
 
         let stream = device
@@ -187,8 +189,18 @@ impl AudioEngine {
                     let mut q = queue.lock().unwrap();
                     if out_rate == AUDIO_SAMPLE_RATE {
                         for frame in data.chunks_exact_mut(out_channels) {
-                            let l = q.pop_front().unwrap_or(0.0);
-                            let r = q.pop_front().unwrap_or(0.0);
+                            let (l, r) = if q.len() >= 2 {
+                                let l = q.pop_front().unwrap();
+                                let r = q.pop_front().unwrap();
+                                last_l = l;
+                                last_r = r;
+                                (l, r)
+                            } else {
+                                // Smooth exponential fade-out on underrun prevents audible clicks/pops
+                                last_l *= 0.992;
+                                last_r *= 0.992;
+                                (last_l, last_r)
+                            };
                             if out_channels == 1 {
                                 frame[0] = (l + r) * 0.5;
                             } else {
@@ -225,8 +237,13 @@ impl AudioEngine {
                                 frac -= 1.0;
                                 cur_l = next_l;
                                 cur_r = next_r;
-                                next_l = q.pop_front().unwrap_or(0.0);
-                                next_r = q.pop_front().unwrap_or(0.0);
+                                if q.len() >= 2 {
+                                    next_l = q.pop_front().unwrap();
+                                    next_r = q.pop_front().unwrap();
+                                } else {
+                                    next_l *= 0.992;
+                                    next_r *= 0.992;
+                                }
                             }
                         }
                     }
@@ -414,7 +431,13 @@ impl AudioEngine {
         let mut peak = 0.0f32;
         for s in &mut mixed {
             *s = if s.is_finite() {
-                let c = s.clamp(-1.0, 1.0);
+                // Soft-knee anti-clipping limiter: 100% linear below 0.85, smooth tanh saturation above
+                let a_in = s.abs();
+                let c = if a_in <= 0.85 {
+                    *s
+                } else {
+                    s.signum() * (0.85 + 0.14 * ((a_in - 0.85) / 0.14).tanh())
+                };
                 let a = c.abs();
                 if a > peak {
                     peak = a;

@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 cellforge-memory = { path = "../cellforge-memory" }
 thiserror.workspace = true
+windows-sys = { workspace = true }

@@ -2146,7 +2146,7 @@ fn dispatch_hle(
                     let mut ctrl = worker.ctrl.0.lock().unwrap();
                     // Ensure the previous 512-sample pair finished before kicking the next one
                     // so PPU and SPU never race on MultiStream's shared command/status memory.
-                    // In steady state (5.5ms SPU < 10.67ms audio period), `busy` is already false.
+                    // With native x86-64 SPU JIT (~1-2ms << 10.67ms audio period), `busy` is false.
                     while (ctrl.busy || ctrl.pending_signals > 0) && !ctrl.shutdown {
                         ctrl = worker.ctrl.1.wait(ctrl).unwrap();
                     }
@@ -2232,13 +2232,13 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     }
 
     thread_local! {
-        static SPU_SCRATCH: std::cell::RefCell<(Box<SpuThreadState>, u32, u32, u32, Vec<u8>)> =
-            std::cell::RefCell::new((Box::new(SpuThreadState::new(0)), 0, 0, 0, Vec::new()));
+        static SPU_SCRATCH: std::cell::RefCell<(Box<SpuThreadState>, cellforge_spu::SpuJit, u32, u32, u32, Vec<u8>)> =
+            std::cell::RefCell::new((Box::new(SpuThreadState::new(0)), cellforge_spu::SpuJit::new(), 0, 0, 0, Vec::new()));
     }
     let bin_w0 = mem.read_u32(ea_bin).unwrap_or(0);
     SPU_SCRATCH.with(|cell| {
     let mut guard = cell.borrow_mut();
-    let (spu, last_ea, last_sz, last_w0, bin_cache) = &mut *guard;
+    let (spu, spu_jit, last_ea, last_sz, last_w0, bin_cache) = &mut *guard;
     spu.ls[..0x400].fill(0);
     spu.gpr.fill([0; 4]);
     spu.stopped = false;
@@ -2258,6 +2258,8 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
             *last_sz = 0;
             return;
         }
+        let dirty_sz = (*last_sz).max(size_bin);
+        spu.mark_ls_dma_dirty(JOB_BASE as usize, dirty_sz as usize);
         *last_ea = ea_bin;
         *last_sz = size_bin;
         *last_w0 = bin_w0;
@@ -2364,7 +2366,7 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     spu.gpr[4] = [desc_ls, 0, 0, 0];
     spu.pc = JOB_BASE + entry_off;
 
-    let (steps, reason, detail) = match SpuInterpreter.run_batch(spu, mem, MAX_SPU_STEPS as usize, false) {
+    let (steps, reason, detail) = match spu_jit.run_batch(spu, mem, MAX_SPU_STEPS as usize, false) {
         Ok((ran, SpuStepOutcome::Continue)) => (ran as u32, "max_steps", 0u32),
         Ok((ran, SpuStepOutcome::Stop(code))) => (ran as u32, "stop", code),
         Ok((ran, SpuStepOutcome::Unimplemented(insn))) => (ran as u32, "unimplemented", insn),
@@ -2537,6 +2539,7 @@ fn spawn_spurs_async_worker(
     let handle = std::thread::Builder::new()
         .name(format!("cellforge-spu-{task_id}"))
         .spawn(move || {
+            let mut spu_jit = cellforge_spu::SpuJit::new();
             let mut steps_total = 0u64;
             let mut exited = false;
             let mut logged_fault = false;
@@ -2557,7 +2560,7 @@ fn spawn_spurs_async_worker(
                 spu.audio_dma_puts = 0;
                 let mut remaining = 8_000_000usize;
                 while remaining > 0 {
-                    match SpuInterpreter.run_batch(&mut spu, &mem, remaining, true) {
+                    match spu_jit.run_batch(&mut spu, &mem, remaining, true) {
                         Ok((ran, SpuStepOutcome::Continue)) => {
                             steps_total += ran;
                             break;
