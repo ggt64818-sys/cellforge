@@ -259,19 +259,87 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
     let xo10 = bits(insn, 22, 31);
     let vxr_rc = bits(insn, 21, 21) != 0;
     match xo10 {
-        // vcmpequw / vcmpequw.
-        134 => {
-            let a = state.vr[va];
-            let b = state.vr[vb];
-            let res = [
-                if a[0] == b[0] { u32::MAX } else { 0 },
-                if a[1] == b[1] { u32::MAX } else { 0 },
-                if a[2] == b[2] { u32::MAX } else { 0 },
-                if a[3] == b[3] { u32::MAX } else { 0 },
-            ];
+        // vcmpequb (6), vcmpgtub (518), vcmpgtsb (774)
+        6 | 518 | 774 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let out: [u8; 16] = std::array::from_fn(|i| {
+                let cond = match xo10 {
+                    6 => a[i] == b[i],
+                    518 => a[i] > b[i],
+                    _ => (a[i] as i8) > (b[i] as i8),
+                };
+                if cond { 0xFF } else { 0 }
+            });
+            let res = bytes_to_vr(out);
             state.vr[vd] = res;
             if vxr_rc {
                 set_cr6_vec_cmp(state, res);
+            }
+            return StepOutcome::Continue;
+        }
+        // vcmpequh (70), vcmpgtuh (582), vcmpgtsh (838)
+        70 | 582 | 838 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let av = u16::from_be_bytes([a[i * 2], a[i * 2 + 1]]);
+                let bv = u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]);
+                let cond = match xo10 {
+                    70 => av == bv,
+                    582 => av > bv,
+                    _ => (av as i16) > (bv as i16),
+                };
+                if cond {
+                    out[i * 2] = 0xFF;
+                    out[i * 2 + 1] = 0xFF;
+                }
+            }
+            let res = bytes_to_vr(out);
+            state.vr[vd] = res;
+            if vxr_rc {
+                set_cr6_vec_cmp(state, res);
+            }
+            return StepOutcome::Continue;
+        }
+        // vcmpequw (134), vcmpgtuw (646), vcmpgtsw (902)
+        134 | 646 | 902 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let res: [u32; 4] = std::array::from_fn(|i| {
+                let cond = match xo10 {
+                    134 => a[i] == b[i],
+                    646 => a[i] > b[i],
+                    _ => (a[i] as i32) > (b[i] as i32),
+                };
+                if cond { u32::MAX } else { 0 }
+            });
+            state.vr[vd] = res;
+            if vxr_rc {
+                set_cr6_vec_cmp(state, res);
+            }
+            return StepOutcome::Continue;
+        }
+        // vcmpbfp (966)
+        966 => {
+            let a = vr_to_f32(state.vr[va]);
+            let b = vr_to_f32(state.vr[vb]);
+            let res: [u32; 4] = std::array::from_fn(|i| {
+                let mut bits = 0u32;
+                if !(a[i] <= b[i]) {
+                    bits |= 0x8000_0000;
+                }
+                if !(a[i] >= -b[i]) {
+                    bits |= 0x4000_0000;
+                }
+                bits
+            });
+            state.vr[vd] = res;
+            if vxr_rc {
+                let all_in_bounds = res.iter().all(|&w| w == 0);
+                let field = if all_in_bounds { 0b0010 } else { 0b0000 };
+                state.cr = (state.cr & !(0xF << 4)) | (field << 4);
             }
             return StepOutcome::Continue;
         }
@@ -509,6 +577,48 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             }
             state.vr[vd] = out;
         }
+        // vrlb (4), vslb (260), vsrb (516)
+        4 | 260 | 516 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let out: [u8; 16] = std::array::from_fn(|i| {
+                let sh = u32::from(b[i] & 7);
+                match xo11 {
+                    4 => a[i].rotate_left(sh),
+                    260 => a[i] << sh,
+                    _ => a[i] >> sh,
+                }
+            });
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vrlh (68), vslh (324), vsrh (580)
+        68 | 324 | 580 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let av = u16::from_be_bytes([a[i * 2], a[i * 2 + 1]]);
+                let sh = u32::from(u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]) & 15);
+                let r = match xo11 {
+                    68 => av.rotate_left(sh),
+                    324 => av << sh,
+                    _ => av >> sh,
+                };
+                out[i * 2..i * 2 + 2].copy_from_slice(&r.to_be_bytes());
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vrlw (132)
+        132 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                a[0].rotate_left(b[0] & 31),
+                a[1].rotate_left(b[1] & 31),
+                a[2].rotate_left(b[2] & 31),
+                a[3].rotate_left(b[3] & 31),
+            ];
+        }
         // vslw
         388 => {
             let a = state.vr[va];
@@ -626,6 +736,13 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             let w = state.vr[vb][uimm];
             state.vr[vd] = [w; 4];
         }
+        // vsrab
+        772 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let out: [u8; 16] = std::array::from_fn(|i| ((a[i] as i8) >> (b[i] & 7)) as u8);
+            state.vr[vd] = bytes_to_vr(out);
+        }
         // vcfux
         778 => {
             let scale = 2.0f32.powi(-(va as i32));
@@ -641,6 +758,20 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
         780 => {
             let s = sign_extend5(va as u32) as i8 as u8;
             state.vr[vd] = bytes_to_vr([s; 16]);
+        }
+        // vsrah
+        836 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let ah = i16::from_be_bytes([a[i * 2], a[i * 2 + 1]]);
+                let sh = u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]) & 15;
+                let r = (ah >> sh).to_be_bytes();
+                out[i * 2] = r[0];
+                out[i * 2 + 1] = r[1];
+            }
+            state.vr[vd] = bytes_to_vr(out);
         }
         // vcfsx
         842 => {
@@ -662,6 +793,17 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
                 out[i * 2 + 1] = s[1];
             }
             state.vr[vd] = bytes_to_vr(out);
+        }
+        // vsraw
+        900 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            state.vr[vd] = [
+                ((a[0] as i32) >> (b[0] & 31)) as u32,
+                ((a[1] as i32) >> (b[1] & 31)) as u32,
+                ((a[2] as i32) >> (b[2] & 31)) as u32,
+                ((a[3] as i32) >> (b[3] & 31)) as u32,
+            ];
         }
         // vctuxs
         906 => {

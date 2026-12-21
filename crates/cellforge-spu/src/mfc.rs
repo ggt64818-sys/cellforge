@@ -2,7 +2,7 @@
 
 use cellforge_memory::{MemoryBus, MemoryError};
 
-use crate::state::{SpuThreadState, SPU_LS_MASK, SPU_LS_SIZE};
+use crate::state::{SpuThreadState, StalledDmaList, SPU_LS_MASK, SPU_LS_SIZE};
 
 // MFC DMA command opcodes
 pub const MFC_PUT_CMD: u32 = 0x20;
@@ -47,6 +47,8 @@ pub const CH_MFC_CMD: u32 = 21;
 pub const CH_MFC_WR_TAG_MASK: u32 = 22;
 pub const CH_MFC_WR_TAG_UPDATE: u32 = 23;
 pub const CH_MFC_RD_TAG_STAT: u32 = 24;
+pub const CH_MFC_RD_LIST_STALL_STAT: u32 = 25;
+pub const CH_MFC_WR_LIST_STALL_ACK: u32 = 26;
 pub const CH_MFC_RD_ATOMIC_STAT: u32 = 27;
 pub const CH_SPU_WR_OUT_MBOX: u32 = 28;
 pub const CH_SPU_RD_IN_MBOX: u32 = 29;
@@ -74,6 +76,26 @@ pub fn write_channel(
                 state.event_stat |= 0x01; // MFC_TAG_STATUS_UPDATE_EVENT
             }
         }
+        CH_MFC_WR_LIST_STALL_ACK => {
+            let tag_id = val & 0x1F;
+            state.mfc_list_stall_stat &= !(1u32 << tag_id);
+            if state.mfc_list_stall_stat == 0 {
+                state.mfc_list_stall_cnt = 0;
+            }
+            if let Some(pos) = state.stalled_dma_lists.iter().position(|s| s.tag_id == tag_id) {
+                let stalled = state.stalled_dma_lists.remove(pos);
+                run_dma_list_from(
+                    state,
+                    mem,
+                    stalled.tag_id,
+                    stalled.is_put,
+                    stalled.cur_lsa,
+                    stalled.list_lsa,
+                    stalled.next_off,
+                    stalled.list_bytes,
+                )?;
+            }
+        }
         CH_SPU_WR_OUT_MBOX | CH_SPU_WR_OUT_INTR_MBOX => state.out_mbox.push_back(val),
         CH_MFC_CMD => execute_dma(state, mem, val)?,
         _ => {}
@@ -93,6 +115,10 @@ pub fn read_channel(state: &mut SpuThreadState, ch: u32) -> u32 {
         CH_SPU_RD_MACH_STAT => u32::from(state.interrupts_enabled),
         CH_SPU_RD_SRR0 => state.srr0,
         CH_MFC_RD_TAG_STAT => state.mfc_tag_mask,
+        CH_MFC_RD_LIST_STALL_STAT => {
+            state.mfc_list_stall_cnt = 0;
+            state.mfc_list_stall_stat
+        }
         CH_MFC_RD_ATOMIC_STAT => state.mfc_atomic_stat,
         CH_SPU_RD_IN_MBOX => state.in_mbox.pop_front().unwrap_or(0),
         _ => 0,
@@ -102,6 +128,7 @@ pub fn read_channel(state: &mut SpuThreadState, ch: u32) -> u32 {
 pub fn read_channel_count(state: &SpuThreadState, ch: u32) -> u32 {
     match ch {
         CH_SPU_RD_EVENT_STAT => u32::from((state.event_stat & state.event_mask) != 0),
+        CH_MFC_RD_LIST_STALL_STAT => state.mfc_list_stall_cnt,
         CH_SPU_RD_EVENT_MASK
         | CH_SPU_RD_TAG_MASK
         | CH_SPU_RD_MACH_STAT
@@ -119,35 +146,70 @@ fn execute_dma_list(
     mem: &MemoryBus,
     is_put: bool,
 ) -> Result<(), MemoryError> {
-    let mut cur_lsa = (state.mfc_lsa & SPU_LS_MASK) as usize;
+    let cur_lsa = (state.mfc_lsa & SPU_LS_MASK) as usize;
     let list_lsa = (state.mfc_eal & SPU_LS_MASK) & !7;
-    let list_bytes = (state.mfc_size as usize).min(16 * 1024) & !7;
-    for off in (0..list_bytes as u32).step_by(8) {
+    let list_bytes = ((state.mfc_size as usize).min(16 * 1024) & !7) as u32;
+    let tag_id = state.mfc_tag_id & 0x1F;
+    run_dma_list_from(state, mem, tag_id, is_put, cur_lsa, list_lsa, 0, list_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dma_list_from(
+    state: &mut SpuThreadState,
+    mem: &MemoryBus,
+    tag_id: u32,
+    is_put: bool,
+    mut cur_lsa: usize,
+    list_lsa: u32,
+    start_off: u32,
+    list_bytes: u32,
+) -> Result<(), MemoryError> {
+    let mut off = start_off;
+    while off < list_bytes {
         let w0 = state.ls_read_u32(list_lsa.wrapping_add(off));
         let eal = state.ls_read_u32(list_lsa.wrapping_add(off + 4));
+        let stall_and_notify = (w0 & 0x8000_0000) != 0;
         let elem_size = (w0 & 0x7FFF) as usize;
-        if elem_size == 0 || eal == 0 {
-            continue;
-        }
-        let target_lsa = if elem_size < 16 {
-            (cur_lsa & !0xF) | ((eal as usize) & 0xF)
-        } else {
-            cur_lsa
-        };
-        if target_lsa.saturating_add(elem_size) <= SPU_LS_SIZE {
-            if is_put {
-                mem.write_bytes(eal, &state.ls[target_lsa..target_lsa + elem_size])?;
+        if elem_size > 0 && eal != 0 {
+            let target_lsa = if elem_size < 16 {
+                (cur_lsa & !0xF) | ((eal as usize) & 0xF)
             } else {
-                let mut tmp = [0u8; 16 * 1024];
-                mem.read_bytes(eal, &mut tmp[..elem_size])?;
-                let dst = &mut state.ls[target_lsa..target_lsa + elem_size];
-                if dst != &tmp[..elem_size] {
-                    dst.copy_from_slice(&tmp[..elem_size]);
-                    state.mark_ls_dma_dirty(target_lsa, elem_size);
+                cur_lsa
+            };
+            if target_lsa.saturating_add(elem_size) <= SPU_LS_SIZE {
+                if is_put {
+                    mem.write_bytes(eal, &state.ls[target_lsa..target_lsa + elem_size])?;
+                } else {
+                    let mut tmp = [0u8; 16 * 1024];
+                    mem.read_bytes(eal, &mut tmp[..elem_size])?;
+                    let dst = &mut state.ls[target_lsa..target_lsa + elem_size];
+                    if dst != &tmp[..elem_size] {
+                        dst.copy_from_slice(&tmp[..elem_size]);
+                        state.mark_ls_dma_dirty(target_lsa, elem_size);
+                    }
                 }
             }
+            cur_lsa = (cur_lsa & !0xF).saturating_add((elem_size + 15) & !15);
         }
-        cur_lsa = (cur_lsa & !0xF).saturating_add((elem_size + 15) & !15);
+        off += 8;
+        if stall_and_notify {
+            state.mfc_list_stall_stat |= 1u32 << tag_id;
+            state.mfc_list_stall_cnt = 1;
+            if (state.event_mask & 0x02) != 0 {
+                state.event_stat |= 0x02; // MFC_LIST_STALL_NOTIFY_EVENT
+            }
+            if off < list_bytes {
+                state.stalled_dma_lists.push(StalledDmaList {
+                    tag_id,
+                    is_put,
+                    cur_lsa,
+                    list_lsa,
+                    next_off: off,
+                    list_bytes,
+                });
+            }
+            break;
+        }
     }
     Ok(())
 }

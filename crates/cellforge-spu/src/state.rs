@@ -5,6 +5,16 @@ use std::collections::VecDeque;
 pub const SPU_LS_SIZE: usize = 256 * 1024;
 pub const SPU_LS_MASK: u32 = (SPU_LS_SIZE as u32) - 1;
 
+#[derive(Debug, Clone, Copy)]
+pub struct StalledDmaList {
+    pub tag_id: u32,
+    pub is_put: bool,
+    pub cur_lsa: usize,
+    pub list_lsa: u32,
+    pub next_off: u32,
+    pub list_bytes: u32,
+}
+
 #[repr(C, align(16))]
 pub struct SpuThreadState {
     pub gpr: [[u32; 4]; 128],
@@ -19,6 +29,8 @@ pub struct SpuThreadState {
     pub mfc_tag_id: u32,
     pub mfc_tag_mask: u32,
     pub mfc_atomic_stat: u32,
+    pub mfc_list_stall_stat: u32,
+    pub mfc_list_stall_cnt: u32,
     pub decrementer: u32,
     pub srr0: u32,
     pub event_mask: u32,
@@ -29,6 +41,7 @@ pub struct SpuThreadState {
     pub ls_dma_dirty: [u64; 4],
     pub in_mbox: VecDeque<u32>,
     pub out_mbox: VecDeque<u32>,
+    pub stalled_dma_lists: Vec<StalledDmaList>,
     pub ls: Box<[u8; SPU_LS_SIZE]>,
 }
 
@@ -47,6 +60,8 @@ impl SpuThreadState {
             mfc_tag_id: 0,
             mfc_tag_mask: 0,
             mfc_atomic_stat: 0,
+            mfc_list_stall_stat: 0,
+            mfc_list_stall_cnt: 0,
             decrementer: 0xFFFF_FFFF,
             srr0: 0,
             event_mask: 0,
@@ -56,6 +71,7 @@ impl SpuThreadState {
             ls_dma_dirty: [0; 4],
             in_mbox: VecDeque::new(),
             out_mbox: VecDeque::new(),
+            stalled_dma_lists: Vec::new(),
             ls: vec![0u8; SPU_LS_SIZE].into_boxed_slice().try_into().unwrap(),
         }
     }

@@ -1982,9 +1982,20 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellSpursReadyCountStore => {
-            // (spurs, wid, value) — SPURS policy module workloads (e.g. Sony Wws_Job) require
-            // SPU interrupt-channel (ch0/ch1/ch2 + LS 0x0000 vector) support; keep state tracked.
-            let _ = (args[0], args[1], args[2]);
+            // (spurs, wid, value)
+            let spurs = args[0] as u32;
+            let wid = args[1] as u32;
+            let val = args[2] as u32;
+            if spurs != 0 && wid < 16 && mem.is_mapped(spurs.wrapping_add(0x10 + wid), 1) {
+                let _ = mem.write_u8(spurs.wrapping_add(0x10 + wid), val as u8);
+            }
+            if val > 0 {
+                if let Some((pm, size, data, name)) =
+                    kernel.spurs_workloads.get(&(spurs, wid)).cloned()
+                {
+                    run_spurs_workload(spurs, wid, val, pm, size, data, &name, mem);
+                }
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
@@ -3856,5 +3867,91 @@ fn sys_fs_stat(kernel: &Lv2Kernel, path_ptr: u64, out_ptr: u64, mem: &MemoryBus)
     match kernel.vfs.stat(&path) {
         Ok((mode, size)) => write_cell_fs_stat(mem, out_ptr, mode, size),
         Err(code) => code,
+    }
+}
+
+fn run_spurs_workload(
+    spurs_ea: u32,
+    wid: u32,
+    ready_val: u32,
+    pm_ea: u32,
+    pm_size: u32,
+    data: u64,
+    name: &str,
+    mem: &MemoryBus,
+) {
+    const PM_LS_BASE: usize = 0x0A00;
+    let sz = (pm_size as usize).min(SPU_LS_SIZE.saturating_sub(PM_LS_BASE));
+    if pm_ea == 0 || sz == 0 || !mem.is_mapped(pm_ea, sz as u32) {
+        return;
+    }
+    let mut spu = SpuThreadState::new(wid);
+    if mem
+        .read_bytes(pm_ea, &mut spu.ls[PM_LS_BASE..PM_LS_BASE + sz])
+        .is_err()
+    {
+        return;
+    }
+    // SPURS 2.x Kernel entry traps at LS 0x0200..0x0280 (keeping LS 0x0100..0x0180 free
+    // as SPURS atomic GETLLAR/PUTLLC scratch buffer!).
+    for slot in 0..32u32 {
+        let stop_insn = 0x0000_0100u32 | slot;
+        let off = 0x0200 + (slot as usize) * 4;
+        spu.ls[off..off + 4].copy_from_slice(&stop_insn.to_be_bytes());
+    }
+    // Sony SPURS 2.x Kernel Context at LS 0x1C0..0x1F0:
+    //   0x1C0..0x1C8: u64 spurs_ea
+    //   0x1C8..0x1CC: u32 spu_num (0)
+    //   0x1DC..0x1E0: u32 wid
+    //   0x1E0..0x1E4: u32 kernel_entry (0x0200 -> cellSpursModuleExit)
+    //   0x1E4..0x1E8: u32 kernel_poll  (0x0204 -> cellSpursModulePollStatus)
+    spu.ls[0x1C0..0x1C8].copy_from_slice(&u64::from(spurs_ea).to_be_bytes());
+    spu.ls[0x1C8..0x1CC].copy_from_slice(&0u32.to_be_bytes());
+    spu.ls[0x1DC..0x1E0].copy_from_slice(&wid.to_be_bytes());
+    spu.ls[0x1E0..0x1E4].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    spu.ls[0x1E4..0x1E8].copy_from_slice(&0x0000_0204u32.to_be_bytes());
+
+    spu.pc = PM_LS_BASE as u32;
+    spu.gpr[0] = [0x0000_0200, 0, 0, 0]; // $lr -> cellSpursModuleExit
+    spu.gpr[1] = [0x0003_FFE0, 0x0003_FFE0, 0, 0]; // $sp
+    spu.gpr[3] = [0x0000_01C0, 0, 0, 0]; // kernel context
+    spu.gpr[4] = [(data >> 32) as u32, data as u32, 0, 0]; // uint64_t data
+    spu.gpr[5] = [0, 0, 0, 0]; // is_preempted = 0
+
+    let mut interp = SpuInterpreter;
+    let mut total_steps = 0u64;
+    let mut last_outcome = SpuStepOutcome::Continue;
+    while total_steps < 50_000_000 {
+        match interp.step(&mut spu, mem) {
+            Ok(SpuStepOutcome::Continue) => {
+                total_steps += 1;
+            }
+            Ok(SpuStepOutcome::Stop(0x101)) => {
+                // cellSpursModulePollStatus / kernel syscall -> return 0 (no preemption)
+                spu.gpr[3] = [0, 0, 0, 0];
+                spu.pc = spu.gpr[0][0] & 0x3FFFC;
+                spu.stopped = false;
+                total_steps += 1;
+            }
+            Ok(SpuStepOutcome::Stop(code)) => {
+                last_outcome = SpuStepOutcome::Stop(code);
+                break;
+            }
+            Ok(other) => {
+                last_outcome = other;
+                break;
+            }
+            Err(e) => {
+                eprintln!("[SPURS-WL] {name} wid={wid} err={e:?} at pc=0x{:X} steps={total_steps}", spu.pc);
+                return;
+            }
+        }
+    }
+    static LOG_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        eprintln!(
+            "[SPURS-WL] {name} wid={wid} val={ready_val} ran {total_steps} steps -> {last_outcome:?} (pc=0x{:X})",
+            spu.pc
+        );
     }
 }
