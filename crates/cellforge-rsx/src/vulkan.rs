@@ -134,6 +134,7 @@ pub struct VulkanRenderer {
     egui_vb: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     egui_ib: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     tex_staging_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
+    last_uploaded_flip: u64,
 }
 
 impl VulkanRenderer {
@@ -454,6 +455,7 @@ impl VulkanRenderer {
                 egui_vb: None,
                 egui_ib: None,
                 tex_staging_buf: None,
+                last_uploaded_flip: u64::MAX,
             })
         }
     }
@@ -710,36 +712,43 @@ impl VulkanRenderer {
                 None
             };
 
+            let frame_flip = frame.map(|f| f.flip_count).unwrap_or(u64::MAX);
+            let same_flip = frame_flip != u64::MAX && frame_flip == self.last_uploaded_flip;
+
             let hw_vb = if let Some(hw) = hw_frame {
                 if !hw.vertices.is_empty() && !hw.draws.is_empty() {
-                    let byte_len = hw.vertices.len() * std::mem::size_of::<HwVertex>();
-                    let need_realloc = match self.rsx_hw_vb {
-                        Some((_, _, _, cap)) => byte_len > cap,
-                        None => true,
-                    };
-                    if need_realloc {
-                        if let Some((old_b, old_m, _, _)) = self.rsx_hw_vb.take() {
-                            self.device.unmap_memory(old_m);
-                            self.device.destroy_buffer(old_b, None);
-                            self.device.free_memory(old_m, None);
+                    if same_flip {
+                        self.rsx_hw_vb.map(|(buf, _, _, _)| buf)
+                    } else {
+                        let byte_len = hw.vertices.len() * std::mem::size_of::<HwVertex>();
+                        let need_realloc = match self.rsx_hw_vb {
+                            Some((_, _, _, cap)) => byte_len > cap,
+                            None => true,
+                        };
+                        if need_realloc {
+                            if let Some((old_b, old_m, _, _)) = self.rsx_hw_vb.take() {
+                                self.device.unmap_memory(old_m);
+                                self.device.destroy_buffer(old_b, None);
+                                self.device.free_memory(old_m, None);
+                            }
+                            let new_cap = byte_len.next_power_of_two().max(64 * 1024);
+                            let (buf, mem) = Self::create_host_buffer_uninit(
+                                &self.instance,
+                                self.physical_device,
+                                &self.device,
+                                new_cap as u64,
+                                vk::BufferUsageFlags::VERTEX_BUFFER,
+                            )?;
+                            let mapped = self
+                                .device
+                                .map_memory(mem, 0, new_cap as u64, vk::MemoryMapFlags::empty())?
+                                .cast::<u8>();
+                            self.rsx_hw_vb = Some((buf, mem, mapped, new_cap));
                         }
-                        let new_cap = byte_len.next_power_of_two().max(64 * 1024);
-                        let (buf, mem) = Self::create_host_buffer_uninit(
-                            &self.instance,
-                            self.physical_device,
-                            &self.device,
-                            new_cap as u64,
-                            vk::BufferUsageFlags::VERTEX_BUFFER,
-                        )?;
-                        let mapped = self
-                            .device
-                            .map_memory(mem, 0, new_cap as u64, vk::MemoryMapFlags::empty())?
-                            .cast::<u8>();
-                        self.rsx_hw_vb = Some((buf, mem, mapped, new_cap));
+                        let (buf, _, ptr_dst, _) = self.rsx_hw_vb.unwrap();
+                        ptr::copy_nonoverlapping(hw.vertices.as_ptr().cast::<u8>(), ptr_dst, byte_len);
+                        Some(buf)
                     }
-                    let (buf, _, ptr_dst, _) = self.rsx_hw_vb.unwrap();
-                    ptr::copy_nonoverlapping(hw.vertices.as_ptr().cast::<u8>(), ptr_dst, byte_len);
-                    Some(buf)
                 } else {
                     None
                 }
@@ -747,107 +756,109 @@ impl VulkanRenderer {
                 None
             };
 
-            // Upload GPU NV40 VP SPIR-V shaders, SSBOs, and index buffer (if present in this frame)
+            // Upload GPU NV40 VP SPIR-V shaders, SSBOs, and index buffer (skip re-upload on same flip)
             let mut gpu_vp_ready = false;
             if let Some(hw) = hw_frame {
                 for (hash, spv) in &hw.gpu_shaders {
                     self.gpu_vp_shaders.entry(*hash).or_insert_with(|| Arc::clone(spv));
                 }
                 if !hw.gpu_uniforms.is_empty() && !hw.gpu_indices.is_empty() {
-                    let dummy_c = [[0.0f32; 4]];
-                    let c_slice: &[[f32; 4]] = if hw.gpu_consts.is_empty() {
-                        &dummy_c
-                    } else {
-                        &hw.gpu_consts
-                    };
-                    let dummy_d = [0u32];
-                    let d_slice: &[u32] = if hw.gpu_data.is_empty() {
-                        &dummy_d
-                    } else {
-                        &hw.gpu_data
-                    };
+                    if !same_flip {
+                        let dummy_c = [[0.0f32; 4]];
+                        let c_slice: &[[f32; 4]] = if hw.gpu_consts.is_empty() {
+                            &dummy_c
+                        } else {
+                            &hw.gpu_consts
+                        };
+                        let dummy_d = [0u32];
+                        let d_slice: &[u32] = if hw.gpu_data.is_empty() {
+                            &dummy_d
+                        } else {
+                            &hw.gpu_data
+                        };
 
-                    let c_bytes = std::slice::from_raw_parts(
-                        c_slice.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(c_slice),
-                    );
-                    let d_bytes = std::slice::from_raw_parts(
-                        d_slice.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(d_slice),
-                    );
-                    let u_bytes = std::slice::from_raw_parts(
-                        hw.gpu_uniforms.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(hw.gpu_uniforms.as_slice()),
-                    );
-                    let i_bytes = std::slice::from_raw_parts(
-                        hw.gpu_indices.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(hw.gpu_indices.as_slice()),
-                    );
+                        let c_bytes = std::slice::from_raw_parts(
+                            c_slice.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(c_slice),
+                        );
+                        let d_bytes = std::slice::from_raw_parts(
+                            d_slice.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(d_slice),
+                        );
+                        let u_bytes = std::slice::from_raw_parts(
+                            hw.gpu_uniforms.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(hw.gpu_uniforms.as_slice()),
+                        );
+                        let i_bytes = std::slice::from_raw_parts(
+                            hw.gpu_indices.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(hw.gpu_indices.as_slice()),
+                        );
 
-                    let r0 = Self::upload_mapped_buf(
-                        &self.instance,
-                        self.physical_device,
-                        &self.device,
-                        &mut self.gpu_vp_consts_buf,
-                        c_bytes,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                    )?;
-                    let r1 = Self::upload_mapped_buf(
-                        &self.instance,
-                        self.physical_device,
-                        &self.device,
-                        &mut self.gpu_vp_data_buf,
-                        d_bytes,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                    )?;
-                    let r2 = Self::upload_mapped_buf(
-                        &self.instance,
-                        self.physical_device,
-                        &self.device,
-                        &mut self.gpu_vp_uniforms_buf,
-                        u_bytes,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                    )?;
-                    let _ = Self::upload_mapped_buf(
-                        &self.instance,
-                        self.physical_device,
-                        &self.device,
-                        &mut self.gpu_vp_index_buf,
-                        i_bytes,
-                        vk::BufferUsageFlags::INDEX_BUFFER,
-                    )?;
+                        let r0 = Self::upload_mapped_buf(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            &mut self.gpu_vp_consts_buf,
+                            c_bytes,
+                            vk::BufferUsageFlags::STORAGE_BUFFER,
+                        )?;
+                        let r1 = Self::upload_mapped_buf(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            &mut self.gpu_vp_data_buf,
+                            d_bytes,
+                            vk::BufferUsageFlags::STORAGE_BUFFER,
+                        )?;
+                        let r2 = Self::upload_mapped_buf(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            &mut self.gpu_vp_uniforms_buf,
+                            u_bytes,
+                            vk::BufferUsageFlags::STORAGE_BUFFER,
+                        )?;
+                        let _ = Self::upload_mapped_buf(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            &mut self.gpu_vp_index_buf,
+                            i_bytes,
+                            vk::BufferUsageFlags::INDEX_BUFFER,
+                        )?;
 
-                    if r0 || r1 || r2 {
-                        let b0 = [vk::DescriptorBufferInfo::default()
-                            .buffer(self.gpu_vp_consts_buf.unwrap().0)
-                            .offset(0)
-                            .range(vk::WHOLE_SIZE)];
-                        let b1 = [vk::DescriptorBufferInfo::default()
-                            .buffer(self.gpu_vp_data_buf.unwrap().0)
-                            .offset(0)
-                            .range(vk::WHOLE_SIZE)];
-                        let b2 = [vk::DescriptorBufferInfo::default()
-                            .buffer(self.gpu_vp_uniforms_buf.unwrap().0)
-                            .offset(0)
-                            .range(vk::WHOLE_SIZE)];
-                        let writes = [
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(self.gpu_vp_descriptor_set)
-                                .dst_binding(0)
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                .buffer_info(&b0),
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(self.gpu_vp_descriptor_set)
-                                .dst_binding(1)
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                .buffer_info(&b1),
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(self.gpu_vp_descriptor_set)
-                                .dst_binding(2)
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                .buffer_info(&b2),
-                        ];
-                        self.device.update_descriptor_sets(&writes, &[]);
+                        if r0 || r1 || r2 {
+                            let b0 = [vk::DescriptorBufferInfo::default()
+                                .buffer(self.gpu_vp_consts_buf.unwrap().0)
+                                .offset(0)
+                                .range(vk::WHOLE_SIZE)];
+                            let b1 = [vk::DescriptorBufferInfo::default()
+                                .buffer(self.gpu_vp_data_buf.unwrap().0)
+                                .offset(0)
+                                .range(vk::WHOLE_SIZE)];
+                            let b2 = [vk::DescriptorBufferInfo::default()
+                                .buffer(self.gpu_vp_uniforms_buf.unwrap().0)
+                                .offset(0)
+                                .range(vk::WHOLE_SIZE)];
+                            let writes = [
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(self.gpu_vp_descriptor_set)
+                                    .dst_binding(0)
+                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                    .buffer_info(&b0),
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(self.gpu_vp_descriptor_set)
+                                    .dst_binding(1)
+                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                    .buffer_info(&b1),
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(self.gpu_vp_descriptor_set)
+                                    .dst_binding(2)
+                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                    .buffer_info(&b2),
+                            ];
+                            self.device.update_descriptor_sets(&writes, &[]);
+                        }
                     }
 
                     // Pre-compile any new GPU NV40 VP pipelines before beginning the render pass
@@ -874,8 +885,9 @@ impl VulkanRenderer {
                             }
                         }
                     }
-                    gpu_vp_ready = true;
+                    gpu_vp_ready = self.gpu_vp_index_buf.is_some();
                 }
+                self.last_uploaded_flip = frame_flip;
             }
 
             let begin_info = vk::CommandBufferBeginInfo::default()

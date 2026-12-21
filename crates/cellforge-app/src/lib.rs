@@ -188,6 +188,11 @@ impl EmulatorSession {
         self.kernel.rsx.hw_vulkan = enable;
     }
 
+    pub fn set_bench_prof(&mut self, enable: bool) {
+        self.bench_prof = enable;
+        self.kernel.bench_prof = enable;
+    }
+
     /// Returns `(ppu_s, rsx_s, sys_s, spu_s, gcm_s, spu_jobs, vp_s, rec_s, dma_s)` accumulated since last call.
     pub fn take_bench_prof(&mut self) -> (f64, f64, f64, f64, f64, u64, f64, f64, f64) {
         let res = (
@@ -599,12 +604,19 @@ impl EmulatorSession {
         None
     }
 
-    /// Runs up to `step_budget` PPU instructions, stopping early as soon as a new RSX frame flips.
+    /// Runs up to `step_budget` PPU instructions (or 60 ms wall-clock safety cap),
+    /// stopping early as soon as a new RSX frame flips.
     pub fn step_until_flip_or_budget(&mut self, step_budget: u64) -> Option<PresentedFrame> {
         let start_flips = self.kernel.rsx.stats.flip_count;
         let target_steps = self.steps.saturating_add(step_budget);
+        let t_start = std::time::Instant::now();
+        let mut last_audio_check_step = self.steps;
+        let mut slices = 0u32;
         while self.steps < target_steps {
-            self.pump_audio();
+            if self.steps.wrapping_sub(last_audio_check_step) >= 65_536 {
+                last_audio_check_step = self.steps;
+                self.pump_audio();
+            }
             let rem = target_steps - self.steps;
             if self.step_slice(rem).is_some() {
                 break;
@@ -612,6 +624,10 @@ impl EmulatorSession {
             if self.kernel.rsx.stats.flip_count > start_flips {
                 self.pump_audio();
                 return self.kernel.rsx.take_latest_frame();
+            }
+            slices += 1;
+            if (slices & 63) == 0 && t_start.elapsed() >= std::time::Duration::from_millis(60) {
+                break;
             }
         }
         self.pump_audio();

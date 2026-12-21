@@ -2364,29 +2364,12 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     spu.gpr[4] = [desc_ls, 0, 0, 0];
     spu.pc = JOB_BASE + entry_off;
 
-    let mut steps = 0u32;
-    let mut reason = "max_steps";
-    let mut detail = 0u32;
-    while steps < MAX_SPU_STEPS {
-        steps += 1;
-        match SpuInterpreter.step(spu, mem) {
-            Ok(SpuStepOutcome::Continue) => {}
-            Ok(SpuStepOutcome::Stop(code)) => {
-                reason = "stop";
-                detail = code;
-                break;
-            }
-            Ok(SpuStepOutcome::Unimplemented(insn)) => {
-                reason = "unimplemented";
-                detail = insn;
-                break;
-            }
-            Err(_) => {
-                reason = "mem_err";
-                break;
-            }
-        }
-    }
+    let (steps, reason, detail) = match SpuInterpreter.run_batch(spu, mem, MAX_SPU_STEPS as usize, false) {
+        Ok((ran, SpuStepOutcome::Continue)) => (ran as u32, "max_steps", 0u32),
+        Ok((ran, SpuStepOutcome::Stop(code))) => (ran as u32, "stop", code),
+        Ok((ran, SpuStepOutcome::Unimplemented(insn))) => (ran as u32, "unimplemented", insn),
+        Err(_) => (0u32, "mem_err", 0u32),
+    };
 
     mem.clear_reservation(0x8000_0000);
     let _ = (jc, flip, reason, detail, steps);

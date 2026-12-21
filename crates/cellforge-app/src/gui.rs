@@ -113,6 +113,8 @@ struct AppWindow {
     xbox_connected: u32,
     fps_limit_60: bool,
     next_frame_deadline: Instant,
+    prof_line: String,
+    last_gpu_ms: f32,
 }
 
 impl AppWindow {
@@ -150,6 +152,8 @@ impl AppWindow {
             xbox_connected: 0,
             fps_limit_60: true,
             next_frame_deadline: Instant::now(),
+            prof_line: String::new(),
+            last_gpu_ms: 0.0,
         }
     }
 
@@ -372,17 +376,22 @@ impl ApplicationHandler for AppWindow {
                 self.fps_smooth = self.fps_smooth * 0.9 + (1.0 / dt) * 0.1;
 
                 // Advance PS3 emulation when a game is running
+                let mut got_flip = false;
                 if let Some(sess) = &mut self.session {
+                    sess.set_bench_prof(self.show_debugger);
                     let input = sess.input();
                     self.xbox_connected = self.xinput.poll(&input);
+                    let steps_before = sess.steps;
                     if !self.paused {
-                        if let Some(frame) = sess.step_until_flip_or_budget(12_000_000) {
+                        if let Some(frame) = sess.step_until_flip_or_budget(45_000_000) {
+                            got_flip = true;
                             self.latest_frame = Some(frame);
                         }
                     } else if self.step_once {
                         self.step_once = false;
                         sess.step_one();
                         if let Some(frame) = sess.take_latest_frame() {
+                            got_flip = true;
                             self.latest_frame = Some(frame);
                         }
                     }
@@ -391,9 +400,43 @@ impl ApplicationHandler for AppWindow {
                     if sample_dt >= 0.5 {
                         let df = flips_now.saturating_sub(self.last_flip_sample_count);
                         self.game_fps = (df as f32) / sample_dt;
+                        if self.show_debugger && df > 0 {
+                            let (ppu_s, _rsx_s, _sys_s, spu_s, gcm_s, spu_j, _, _, _) =
+                                sess.take_bench_prof();
+                            let inv = 1000.0 / (df as f64);
+                            let (n_draws, n_cpu) = self
+                                .latest_frame
+                                .as_ref()
+                                .and_then(|f| f.hw_frame.as_ref())
+                                .map(|hw| {
+                                    let cpu = hw
+                                        .draws
+                                        .iter()
+                                        .filter(|d| {
+                                            matches!(
+                                                d.kind,
+                                                cellforge_rsx::HwDrawKind::Cpu { .. }
+                                            )
+                                        })
+                                        .count();
+                                    (hw.draws.len(), cpu)
+                                })
+                                .unwrap_or((0, 0));
+                            self.prof_line = format!(
+                                "Frame: PPU {:.1}ms | GCM {:.1}ms | SPU {:.1}ms ({}j) | GPU {:.1}ms | Draws {} ({} cpu)",
+                                ppu_s * inv,
+                                gcm_s * inv,
+                                spu_s * inv,
+                                spu_j / df,
+                                self.last_gpu_ms,
+                                n_draws,
+                                n_cpu
+                            );
+                        }
                         self.last_flip_sample_time = now;
                         self.last_flip_sample_count = flips_now;
                     }
+                    let _ = steps_before;
                 }
 
                 let size = self.window.as_ref().unwrap().inner_size();
@@ -426,6 +469,7 @@ impl ApplicationHandler for AppWindow {
                 let game_fps = self.game_fps;
                 let xbox_connected = self.xbox_connected;
                 let active_title = self.active_title.clone();
+                let prof_line = self.prof_line.clone();
                 let sess_snap = self.session.as_ref().map(|s| {
                     (
                         s.steps,
@@ -525,6 +569,9 @@ impl ApplicationHandler for AppWindow {
                                 rsx_stats.draw_calls,
                                 rsx_stats.drawn_vertices
                             ));
+                            if !prof_line.is_empty() {
+                                ui.label(&prof_line);
+                            }
                             ui.label(format!(
                                 "Pad0: d1=0x{:04X} d2=0x{:04X} L=({:02X},{:02X}) R=({:02X},{:02X}) | Xbox: {}",
                                 pad.digital1,
@@ -589,16 +636,19 @@ impl ApplicationHandler for AppWindow {
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
 
                 if let Some(renderer) = &mut self.renderer {
+                    let t_gpu = Instant::now();
                     let _ = renderer.render_frame(
                         self.latest_frame.as_ref(),
                         &primitives,
                         &full_output.textures_delta,
                         screen_size,
                     );
+                    self.last_gpu_ms =
+                        self.last_gpu_ms * 0.8 + (t_gpu.elapsed().as_secs_f32() * 1000.0) * 0.2;
                 }
 
-                // Accurate 60.0 FPS frame pacer while keeping WASAPI audio continuously fed
-                if self.fps_limit_60 && !self.paused {
+                // Accurate 60.0 FPS frame pacer ONLY after an actual game flip (never sleep on non-flip ticks)
+                if self.fps_limit_60 && got_flip && !self.paused {
                     if let Some(sess) = &mut self.session {
                         const FRAME_PERIOD: std::time::Duration =
                             std::time::Duration::from_micros(16_667);
