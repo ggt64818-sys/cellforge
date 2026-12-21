@@ -70,6 +70,10 @@ fn scan_default_games() -> Vec<DetectedGame> {
     let mut found = Vec::new();
     let candidates = [
         (
+            "LittleBigPlanet 3 (BCES01663)",
+            PathBuf::from(r"E:\MARAT\GAMES\[L] Little Big Planet 3 [EUR]\PS3_GAME"),
+        ),
+        (
             "Rayman Legends (BLES01863)",
             PathBuf::from(r"E:\MARAT\GAMES\Rayman Legends Rus\BLES01863\PS3_GAME"),
         ),

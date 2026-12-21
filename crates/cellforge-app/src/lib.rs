@@ -128,6 +128,7 @@ impl EmulatorSession {
             t.state.gpr[5] = u64::from(envp_addr); // envp
             t.state.gpr[6] = 0;
             t.state.gpr[7] = main_tid;
+            t.state.gpr[12] = u64::from(image.malloc_pagesize);
         }
 
         // Initialize PowerPC64 TLS pointer (r13) if PT_TLS segment is present

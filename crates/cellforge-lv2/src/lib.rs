@@ -296,21 +296,36 @@ impl Lv2Kernel {
         }
         let now = self.current_step;
         let mut to_wake: Vec<(u64, u32)> = Vec::new();
+        let mut to_wake_sem: Vec<(u64, u32)> = Vec::new();
         for (&tid, t) in &self.threads.threads {
-            if let ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step }) = t.status {
-                if now >= wake_step {
+            match t.status {
+                ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step })
+                    if now >= wake_step =>
+                {
                     to_wake.push((tid, addr));
                 }
+                ThreadStatus::Blocked(WaitReason::SemaphoreTimed { sid, wake_step })
+                    if now >= wake_step =>
+                {
+                    to_wake_sem.push((tid, sid));
+                }
+                _ => {}
             }
-        }
-        if to_wake.is_empty() {
-            return;
         }
         for (tid, addr) in to_wake {
             if addr < 0xFFFF_FFFC {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }
+            }
+            self.threads.wake(tid);
+        }
+        for (tid, sid) in to_wake_sem {
+            if let Some(sem) = self.sync.semaphores.get_mut(&sid) {
+                sem.waiters.retain(|&w| w != tid);
+            }
+            if let Some(t) = self.threads.threads.get_mut(&tid) {
+                t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
             }
             self.threads.wake(tid);
         }
@@ -325,16 +340,26 @@ impl Lv2Kernel {
             .iter()
             .filter_map(|(&tid, t)| match t.status {
                 ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step }) => {
-                    Some((wake_step, tid, addr))
+                    Some((wake_step, tid, addr, false))
+                }
+                ThreadStatus::Blocked(WaitReason::SemaphoreTimed { sid, wake_step }) => {
+                    Some((wake_step, tid, sid, true))
                 }
                 _ => None,
             })
-            .min_by_key(|&(w, _, _)| w);
-        if let Some((wake_step, tid, addr)) = earliest {
+            .min_by_key(|&(w, _, _, _)| w);
+        if let Some((wake_step, tid, id, is_sem)) = earliest {
             if wake_step > self.current_step {
                 self.current_step = wake_step;
             }
-            if addr < 0xFFFF_FFFC {
+            if is_sem {
+                if let Some(sem) = self.sync.semaphores.get_mut(&id) {
+                    sem.waiters.retain(|&w| w != tid);
+                }
+                if let Some(t) = self.threads.threads.get_mut(&tid) {
+                    t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+                }
+            } else if id < 0xFFFF_FFFC {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }

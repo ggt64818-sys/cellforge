@@ -100,6 +100,20 @@ const CELL_GCM_METHOD_FLAG_JUMP: u32 = 0x2000_0000;
 const CELL_GCM_METHOD_FLAG_CALL: u32 = 0x0000_0002;
 const CELL_GCM_METHOD_FLAG_RETURN: u32 = 0x0002_0000;
 
+#[inline(always)]
+fn rsx_loc_base(rsx: &RsxEngine, loc: u8, offset: u32) -> u32 {
+    if loc == 0 {
+        RSX_VRAM_BASE
+    } else if offset >= 0x1000_0000 {
+        // Identity-mapped Main RAM EA returned by cellGcmMapMainMemory / AddressToOffset
+        0
+    } else if rsx.io_base != 0 {
+        rsx.io_base
+    } else {
+        RSX_VRAM_BASE
+    }
+}
+
 /// Processes NV40 commands from `get` up to `put` (or `max_cmds`), returning the new `get` address.
 pub fn process_fifo(
     rsx: &mut RsxEngine,
@@ -728,11 +742,7 @@ fn fp_uses_t4_mask(rsx: &mut RsxEngine, mem: &MemoryBus) -> bool {
             return uses;
         }
     }
-    let base = if loc == 1 && rsx.io_base != 0 {
-        rsx.io_base
-    } else {
-        RSX_VRAM_BASE
-    };
+    let base = rsx_loc_base(rsx, loc, off);
     let key = (loc, off, ctrl);
     let cur_w0 = mem.read_u32(base.wrapping_add(off)).ok();
     if let Some(p) = rsx.fp_cache.get(&key).filter(|p| Some(p.first_word) == cur_w0) {
@@ -1301,13 +1311,7 @@ fn try_record_gpu_vp_indexed(
     let const_len = decoded_vp.max_const_plus1();
     let spv_clone = std::sync::Arc::clone(spv_arc);
 
-    let base = if rsx.index_array_loc == 0 {
-        RSX_VRAM_BASE
-    } else if rsx.io_base != 0 {
-        rsx.io_base
-    } else {
-        RSX_VRAM_BASE
-    };
+    let base = rsx_loc_base(rsx, rsx.index_array_loc, rsx.index_array_offset);
     let Some(idx_base) = base.checked_add(rsx.index_array_offset) else {
         return false;
     };
@@ -1563,13 +1567,7 @@ fn prepare_attrs(rsx: &RsxEngine, out: &mut [PreparedAttr; 16]) -> usize {
         if slot.size == 0 || slot.stride == 0 {
             continue;
         }
-        let base = if slot.location == 0 {
-            RSX_VRAM_BASE
-        } else if rsx.io_base != 0 {
-            rsx.io_base
-        } else {
-            RSX_VRAM_BASE
-        };
+        let base = rsx_loc_base(rsx, slot.location, slot.offset);
         let Some(base_addr) = base
             .checked_add(slot.offset)
             .and_then(|x| x.checked_add(rsx.vertex_base_offset))
@@ -1950,11 +1948,7 @@ fn ensure_active_fp(rsx: &mut RsxEngine, mem: &MemoryBus) {
     }
     let loc = rsx.fp_program_loc;
     let ctrl = rsx.fp_control;
-    let base = if loc == 1 && rsx.io_base != 0 {
-        rsx.io_base
-    } else {
-        RSX_VRAM_BASE
-    };
+    let base = rsx_loc_base(rsx, loc, off);
     let key = (loc, off, ctrl);
     let cur_w0 = mem.read_u32(base.wrapping_add(off)).ok();
     let cached = rsx
@@ -2075,13 +2069,7 @@ fn flush_indexed_runs(rsx: &mut RsxEngine, mem: &MemoryBus, runs: &[(u32, u32)])
     }; 16];
     let n_attrs = prepare_attrs(rsx, &mut prepared);
     let attrs = &prepared[..n_attrs];
-    let base = if rsx.index_array_loc == 0 {
-        RSX_VRAM_BASE
-    } else if rsx.io_base != 0 {
-        rsx.io_base
-    } else {
-        RSX_VRAM_BASE
-    };
+    let base = rsx_loc_base(rsx, rsx.index_array_loc, rsx.index_array_offset);
     let Some(idx_base) = base.checked_add(rsx.index_array_offset) else {
         return;
     };

@@ -109,6 +109,21 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
+        // sys_timer_create (70): (*timer_id)
+        70 => {
+            if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 4) {
+                    let _ = mem.write_u32(out_addr, 1);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_timer_destroy (71) / get_information (72) / start (73) / stop (74) / connect/disconnect (75, 76)
+        71..=76 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         // sys_semaphore_create
         90 => {
             let ret = sys_semaphore_create(kernel, args[0], args[2] as i32, args[3] as i32, mem);
@@ -131,7 +146,7 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         }
         // sys_semaphore_wait
         92 => {
-            sys_semaphore_wait(kernel, tid, args[0] as u32);
+            sys_semaphore_wait(kernel, tid, args[0] as u32, args[1]);
             SyscallOutcome::Continue
         }
         // sys_semaphore_trywait
@@ -265,6 +280,21 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             }
             SyscallOutcome::Continue
         }
+        // sys_rwlock_create (120): (*rwlock_id, *attr)
+        120 => {
+            if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 4) {
+                    let _ = mem.write_u32(out_addr, 1);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_rwlock_destroy/rlock/tryrlock/runlock/wlock/trywlock/wunlock (121..=127)
+        121..=127 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         // sys_event_queue_create (128): (*equeue_id, attr, key, size)
         128 => {
             if let Ok(out_addr) = u32::try_from(args[0]) {
@@ -320,6 +350,21 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             }
             SyscallOutcome::Continue
         }
+        // sys_time_get_timezone (144): (*timezone, *summertime)
+        144 => {
+            if let Ok(tz_addr) = u32::try_from(args[0]) {
+                if tz_addr != 0 && mem.is_mapped(tz_addr, 4) {
+                    let _ = mem.write_u32(tz_addr, 0);
+                }
+            }
+            if let Ok(st_addr) = u32::try_from(args[1]) {
+                if st_addr != 0 && mem.is_mapped(st_addr, 4) {
+                    let _ = mem.write_u32(st_addr, 0);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         // sys_time_get_current_time (145)
         145 => {
             let ret = sys_time_get_current_time(args[0], args[1], mem);
@@ -329,6 +374,36 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         // sys_time_get_timebase_frequency (147) -> 79.8 MHz Cell PPU timebase
         147 => {
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 79_800_000;
+            SyscallOutcome::Continue
+        }
+        // sys_memory_container_create (324) / create2 (341): (*cid, size)
+        324 | 341 => {
+            if let Ok(cid_addr) = u32::try_from(args[0]) {
+                if cid_addr != 0 && mem.is_mapped(cid_addr, 4) {
+                    let _ = mem.write_u32(cid_addr, 1);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_memory_container_destroy (325) / destroy2 (342)
+        325 | 342 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_memory_container_get_size (343): (*mem_info, cid)
+        343 => {
+            let ret = sys_memory_get_user_memory_size(kernel, args[0], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_memory_allocate_from_container (350): (size, cid, flags, *alloc_addr)
+        350 => {
+            let mut tmp = kernel.threads.threads[&tid].state.clone();
+            tmp.gpr[4] = args[2];
+            tmp.gpr[5] = args[3];
+            let ret = sys_memory_allocate(kernel, &tmp, mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
         // sys_mmapper_allocate_address (330): (size, flags, alignment, *alloc_addr)
@@ -408,6 +483,41 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         173 => {
             let ret = sys_spu_thread_run(kernel, args[0] as u32, args[1], mem);
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        // sys_spu_thread_read_ls (181) / write_ls (182) / write_spu_mb (190) / 254
+        181 => {
+            if let Ok(out_addr) = u32::try_from(args[2]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 8) {
+                    let _ = mem.write_u64(out_addr, 0);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        182 | 190 | 254 => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_tty_read (402)
+        402 => {
+            if let Ok(out_addr) = u32::try_from(args[3]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 4) {
+                    let _ = mem.write_u32(out_addr, 0);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_ss_get_open_psid (872)
+        872 => {
+            if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 16) {
+                    let _ = mem.write_u64(out_addr, 0x4345_4C4C_464F_5247);
+                    let _ = mem.write_u64(out_addr + 8, 0x4550_5333_3030_3031);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
         // cellFs syscalls (801..=818)
@@ -900,7 +1010,7 @@ fn sys_semaphore_create(
     CELL_OK
 }
 
-fn sys_semaphore_wait(kernel: &mut Lv2Kernel, tid: u64, sid: u32) {
+fn sys_semaphore_wait(kernel: &mut Lv2Kernel, tid: u64, sid: u32, timeout_usec: u64) {
     let Some(sem) = kernel.sync.semaphores.get_mut(&sid) else {
         kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
         return;
@@ -910,7 +1020,15 @@ fn sys_semaphore_wait(kernel: &mut Lv2Kernel, tid: u64, sid: u32) {
         kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
     } else {
         sem.waiters.push_back(tid);
-        kernel.threads.block_current(WaitReason::Semaphore(sid));
+        if timeout_usec > 0 {
+            let wait_steps = timeout_usec.saturating_mul(200).clamp(50_000, 2_000_000);
+            kernel.threads.block_current(WaitReason::SemaphoreTimed {
+                sid,
+                wake_step: kernel.current_step.saturating_add(wait_steps),
+            });
+        } else {
+            kernel.threads.block_current(WaitReason::Semaphore(sid));
+        }
     }
 }
 
@@ -1570,9 +1688,123 @@ fn dispatch_hle(
                     let _ = mem.write_u32(attr_ptr, 0);
                 }
             }
+            if let Ok(size_ptr) = u32::try_from(args[2]) {
+                if size_ptr != 0 && mem.is_mapped(size_ptr, 12) {
+                    let _ = mem.write_u32(size_ptr, 20_000_000); // hddFreeSizeKB = 20 GB
+                    let _ = mem.write_u32(size_ptr + 4, 0); // sizeKB
+                    let _ = mem.write_u32(size_ptr + 8, 35); // sysSizeKB
+                }
+            }
             if let Ok(dir_ptr) = u32::try_from(args[3]) {
                 if dir_ptr != 0 && mem.is_mapped(dir_ptr, 16) {
                     let _ = mem.write_bytes(dir_ptr, b"BLES01863\0");
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGameDataCheck => {
+            // (u32 type, const char* dirName, CellGameContentSize* size)
+            if let Ok(size_ptr) = u32::try_from(args[2]) {
+                if size_ptr != 0 && mem.is_mapped(size_ptr, 12) {
+                    let _ = mem.write_u32(size_ptr, 20_000_000); // hddFreeSizeKB = 20 GB
+                    let _ = mem.write_u32(size_ptr + 4, 0); // sizeKB
+                    let _ = mem.write_u32(size_ptr + 8, 35); // sysSizeKB
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellUserInfoGetList => {
+            // (u32* listNum, CellUserInfoUserList* listBuf, u32* currentUserId)
+            if let Ok(num_ptr) = u32::try_from(args[0]) {
+                if num_ptr != 0 && mem.is_mapped(num_ptr, 4) {
+                    let _ = mem.write_u32(num_ptr, 1);
+                }
+            }
+            if let Ok(list_ptr) = u32::try_from(args[1]) {
+                if list_ptr != 0 && mem.is_mapped(list_ptr, 4) {
+                    let _ = mem.write_u32(list_ptr, 1);
+                }
+            }
+            if let Ok(cur_ptr) = u32::try_from(args[2]) {
+                if cur_ptr != 0 && mem.is_mapped(cur_ptr, 4) {
+                    let _ = mem.write_u32(cur_ptr, 1);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellUserInfoGetStat => {
+            // (u32 id, CellUserInfoUserStat* stat): +0x00 u32 id, +0x04 char name[64]
+            if let Ok(stat_ptr) = u32::try_from(args[1]) {
+                if stat_ptr != 0 && mem.is_mapped(stat_ptr, 68) {
+                    let _ = mem.write_u32(stat_ptr, args[0] as u32);
+                    let _ = mem.write_bytes(stat_ptr + 4, &[0u8; 64]);
+                    let _ = mem.write_bytes(stat_ptr + 4, b"CellForge\0");
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsSdataOpen => {
+            // Try decrypted sidecar (<path>.dec or <stem>.dat) first, then fall back to <path>
+            let mut opened = None;
+            if let Ok(path) = read_guest_cstring(mem, args[0], 512) {
+                let candidates = [
+                    format!("{path}.unedat"),
+                    format!("{path}.dec"),
+                    path.strip_suffix(".sdat")
+                        .map(|s| format!("{s}.dat"))
+                        .unwrap_or_default(),
+                    path.clone(),
+                ];
+                for cand in candidates.iter().filter(|s| !s.is_empty()) {
+                    if let Ok(fd) = kernel.vfs.open(cand, args[1] as u32) {
+                        eprintln!("[CELLFORGE] cellFsSdataOpen({path:?}) -> {cand:?} (fd={fd})");
+                        if let Ok(fd_ptr) = u32::try_from(args[2]) {
+                            if fd_ptr != 0 && mem.is_mapped(fd_ptr, 4) {
+                                let _ = mem.write_u32(fd_ptr, fd);
+                            }
+                        }
+                        if kernel.opened_files.len() >= 128 {
+                            kernel.opened_files.pop();
+                        }
+                        kernel.opened_files.push((cand.clone(), true));
+                        opened = Some(CELL_OK);
+                        break;
+                    }
+                }
+            }
+            let ret = opened.unwrap_or_else(|| sys_fs_open(kernel, args, mem));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellMsgDialogOpenErrorCode => {
+            eprintln!("[CELLFORGE] cellMsgDialogOpenErrorCode(0x{:08X})", args[0] as u32);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsGetFreeSize => {
+            // (const char* path, u32* block_size, u64* block_count)
+            if let Ok(bs_ptr) = u32::try_from(args[1]) {
+                if bs_ptr != 0 && mem.is_mapped(bs_ptr, 4) {
+                    let _ = mem.write_u32(bs_ptr, 4096);
+                }
+            }
+            if let Ok(bc_ptr) = u32::try_from(args[2]) {
+                if bc_ptr != 0 && mem.is_mapped(bc_ptr, 8) {
+                    let _ = mem.write_u64(bc_ptr, 5_000_000); // ~20 GB free
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursTaskGetContextSaveAreaSize => {
+            // (u32* size, const CellSpursTaskLsPattern* lsPattern)
+            if let Ok(sz_ptr) = u32::try_from(args[0]) {
+                if sz_ptr != 0 && mem.is_mapped(sz_ptr, 4) {
+                    let _ = mem.write_u32(sz_ptr, 0x4_0000); // 256 KiB full LS save area
                 }
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;

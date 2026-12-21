@@ -461,6 +461,54 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
                 1.0 / b[3].sqrt(),
             ]);
         }
+        // vmaxub (2), vmaxsb (258), vminub (514), vminsb (770)
+        2 | 258 | 514 | 770 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = match xo11 {
+                    2 => a[i].max(b[i]),
+                    258 => (a[i] as i8).max(b[i] as i8) as u8,
+                    514 => a[i].min(b[i]),
+                    _ => (a[i] as i8).min(b[i] as i8) as u8,
+                };
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vmaxuh (66), vmaxsh (322), vminuh (578), vminsh (834)
+        66 | 322 | 578 | 834 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let av = u16::from_be_bytes([a[i * 2], a[i * 2 + 1]]);
+                let bv = u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]);
+                let r = match xo11 {
+                    66 => av.max(bv),
+                    322 => (av as i16).max(bv as i16) as u16,
+                    578 => av.min(bv),
+                    _ => (av as i16).min(bv as i16) as u16,
+                };
+                out[i * 2..i * 2 + 2].copy_from_slice(&r.to_be_bytes());
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        // vmaxuw (130), vmaxsw (386), vminuw (642), vminsw (898)
+        130 | 386 | 642 | 898 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let mut out = [0u32; 4];
+            for i in 0..4 {
+                out[i] = match xo11 {
+                    130 => a[i].max(b[i]),
+                    386 => (a[i] as i32).max(b[i] as i32) as u32,
+                    642 => a[i].min(b[i]),
+                    _ => (a[i] as i32).min(b[i] as i32) as u32,
+                };
+            }
+            state.vr[vd] = out;
+        }
         // vslw
         388 => {
             let a = state.vr[va];

@@ -8,6 +8,7 @@ const ELF64_HEADER_SIZE: usize = 64;
 const EM_PPC64: u16 = 21;
 const PT_LOAD: u32 = 1;
 const PT_TLS: u32 = 7;
+const PT_PROC_PARAM: u32 = 0x6000_0001;
 const PT_PROC_PRXPARAM: u32 = 0x6000_0002;
 
 #[derive(Debug, Error)]
@@ -50,6 +51,7 @@ pub struct LoadedImage {
     pub segments: Vec<LoadedSegment>,
     pub tls: Option<TlsSegment>,
     pub imports: Vec<prx::PrxImportModule>,
+    pub malloc_pagesize: u32,
 }
 
 fn read_be_u16(bytes: &[u8], off: usize) -> Result<u16, LoaderError> {
@@ -128,6 +130,7 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
     let mut segments = Vec::new();
     let mut tls: Option<TlsSegment> = None;
     let mut prx_param_vaddr: Option<u32> = None;
+    let mut malloc_pagesize: u32 = 0x0010_0000;
     for i in 0..e_phnum {
         let ph_off = e_phoff
             .checked_add(i.checked_mul(e_phentsize).ok_or(LoaderError::InvalidSegment)?)
@@ -147,6 +150,17 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
                     file_size: p_filesz as u32,
                     mem_size: p_memsz as u32,
                 });
+            }
+            continue;
+        }
+        if p_type == PT_PROC_PARAM {
+            let p_offset = read_be_u64(bytes, ph_off + 8)? as usize;
+            let p_filesz = read_be_u64(bytes, ph_off + 32)? as usize;
+            if p_filesz >= 0x1C && p_offset + 0x1C <= bytes.len() {
+                let mps = read_be_u32(bytes, p_offset + 0x18)?;
+                if mps != 0 {
+                    malloc_pagesize = mps;
+                }
             }
             continue;
         }
@@ -244,6 +258,7 @@ pub fn load_elf64(bytes: &[u8], mem: &MemoryBus) -> Result<LoadedImage, LoaderEr
         segments,
         tls,
         imports,
+        malloc_pagesize,
     })
 }
 

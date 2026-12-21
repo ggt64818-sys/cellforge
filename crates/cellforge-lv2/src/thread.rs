@@ -12,6 +12,10 @@ pub enum WaitReason {
         saved_lock_count: u32,
     },
     Semaphore(u32),
+    SemaphoreTimed {
+        sid: u32,
+        wake_step: u64,
+    },
     LwCond(u32),
     LwCondTimed {
         addr: u32,

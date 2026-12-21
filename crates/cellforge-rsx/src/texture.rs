@@ -644,8 +644,14 @@ pub fn sample_texture(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus, u: f3
     if !tex.enabled || tex.width == 0 || tex.height == 0 {
         return [1.0, 1.0, 1.0, 1.0];
     }
-    let base_addr = if tex.location == 1 && io_base != 0 {
-        io_base
+    let base_addr = if tex.location == 1 {
+        if tex.offset >= 0x1000_0000 {
+            0
+        } else if io_base != 0 {
+            io_base
+        } else {
+            RSX_VRAM_BASE
+        }
     } else {
         RSX_VRAM_BASE
     };

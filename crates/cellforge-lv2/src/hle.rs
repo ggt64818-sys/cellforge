@@ -103,6 +103,13 @@ pub enum HleFunction {
     CellSpursSendSignal = 91,
     CellSpursEventFlagInitialize = 92,
     CellSpursEventFlagWait = 93,
+    CellGameDataCheck = 94,
+    CellUserInfoGetList = 95,
+    CellFsSdataOpen = 96,
+    CellMsgDialogOpenErrorCode = 97,
+    CellUserInfoGetStat = 98,
+    CellFsGetFreeSize = 99,
+    CellSpursTaskGetContextSaveAreaSize = 100,
 }
 
 impl HleFunction {
@@ -205,6 +212,13 @@ impl HleFunction {
             91 => Some(Self::CellSpursSendSignal),
             92 => Some(Self::CellSpursEventFlagInitialize),
             93 => Some(Self::CellSpursEventFlagWait),
+            94 => Some(Self::CellGameDataCheck),
+            95 => Some(Self::CellUserInfoGetList),
+            96 => Some(Self::CellFsSdataOpen),
+            97 => Some(Self::CellMsgDialogOpenErrorCode),
+            98 => Some(Self::CellUserInfoGetStat),
+            99 => Some(Self::CellFsGetFreeSize),
+            100 => Some(Self::CellSpursTaskGetContextSaveAreaSize),
             _ => None,
         }
     }
@@ -349,6 +363,13 @@ impl HleRegistry {
             ("cellSpurs", 0x9FEF_70C2, HleFunction::CellSpursJobChainAttributeSetName),
             ("cellSpurs", 0x303C_19CD, HleFunction::CellSpursCreateJobChainWithAttribute),
             ("cellSpurs", 0xF317_31BB, HleFunction::CellSpursRunJobChain),
+            ("cellGame", 0xDB98_19F3, HleFunction::CellGameDataCheck),
+            ("cellUserInfo", 0xC55E_338B, HleFunction::CellUserInfoGetList),
+            ("sys_fs", 0xB184_0B53, HleFunction::CellFsSdataOpen),
+            ("cellSysutil", 0x3E22_CB4B, HleFunction::CellMsgDialogOpenErrorCode),
+            ("cellUserInfo", 0x2B76_1140, HleFunction::CellUserInfoGetStat),
+            ("sys_fs", 0xAA3B_4BCD, HleFunction::CellFsGetFreeSize),
+            ("cellSpurs", 0x9034_E538, HleFunction::CellSpursTaskGetContextSaveAreaSize),
         ];
         for &(module, nid, func) in defaults {
             self.install_stub(mem, module, nid, HLE_SYSCALL_BASE + func as u64)?;
