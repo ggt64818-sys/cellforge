@@ -297,28 +297,137 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         }
         // sys_event_queue_create (128): (*equeue_id, attr, key, size)
         128 => {
+            let eq_id = kernel.next_eq_id;
+            kernel.next_eq_id = kernel.next_eq_id.wrapping_add(1).max(1);
+            kernel.event_queues.insert(eq_id, VecDeque::new());
             if let Ok(out_addr) = u32::try_from(args[0]) {
                 if out_addr != 0 && mem.is_mapped(out_addr, 4) {
-                    let _ = mem.write_u32(out_addr, 1);
+                    let _ = mem.write_u32(out_addr, eq_id);
                 }
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
-        // sys_event_queue_destroy (129) / tryreceive (131) / drain (132) / port_* (134..=138)
-        129 | 131 | 132 | 134..=138 => {
+        // sys_event_queue_destroy (129)
+        129 => {
+            kernel.event_queues.remove(&(args[0] as u32));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_queue_tryreceive (131) / drain (132)
+        131 => {
+            let eq_id = args[0] as u32;
+            let mut count = 0u32;
+            if let Some(q) = kernel.event_queues.get_mut(&eq_id) {
+                let max_n = (args[2] as u32).min(64);
+                if let Ok(base) = u32::try_from(args[1]) {
+                    while count < max_n {
+                        let Some(ev) = q.pop_front() else { break };
+                        let addr = base.wrapping_add(count * 32);
+                        if mem.is_mapped(addr, 32) {
+                            let _ = mem.write_u64(addr, ev[0]);
+                            let _ = mem.write_u64(addr + 8, ev[1]);
+                            let _ = mem.write_u64(addr + 16, ev[2]);
+                            let _ = mem.write_u64(addr + 24, ev[3]);
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            if let Ok(out_num) = u32::try_from(args[3]) {
+                if out_num != 0 && mem.is_mapped(out_num, 4) {
+                    let _ = mem.write_u32(out_num, count);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        132 => {
+            if let Some(q) = kernel.event_queues.get_mut(&(args[0] as u32)) {
+                q.clear();
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_port_create (134): (*eport_id, port_type, name)
+        134 => {
+            let pid = kernel.next_port_id;
+            kernel.next_port_id = kernel.next_port_id.wrapping_add(1).max(1);
+            kernel.event_ports.insert(pid, (args[2], None));
+            if let Ok(out_addr) = u32::try_from(args[0]) {
+                if out_addr != 0 && mem.is_mapped(out_addr, 4) {
+                    let _ = mem.write_u32(out_addr, pid);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_port_destroy (135)
+        135 => {
+            kernel.event_ports.remove(&(args[0] as u32));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_port_connect_local (136): (eport_id, equeue_id)
+        136 => {
+            let pid = args[0] as u32;
+            let eq_id = args[1] as u32;
+            if let Some(p) = kernel.event_ports.get_mut(&pid) {
+                p.1 = Some(eq_id);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_port_disconnect (137)
+        137 => {
+            if let Some(p) = kernel.event_ports.get_mut(&(args[0] as u32)) {
+                p.1 = None;
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        // sys_event_port_send (138): (eport_id, data1, data2, data3)
+        138 => {
+            let pid = args[0] as u32;
+            if let Some(&(name, Some(eq_id))) = kernel.event_ports.get(&pid) {
+                kernel
+                    .event_queues
+                    .entry(eq_id)
+                    .or_default()
+                    .push_back([name, args[1], args[2], args[3]]);
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
         // sys_event_queue_receive (130): (equeue_id, *event, timeout)
         130 => {
             let eq_id = args[0] as u32;
+            let is_audio_eq = kernel.audio_notify_eq_id == Some(eq_id);
+            if !is_audio_eq {
+                if let Some(ev) = kernel.event_queues.get_mut(&eq_id).and_then(|q| q.pop_front()) {
+                    if let Ok(ev_addr) = u32::try_from(args[1]) {
+                        if ev_addr != 0 && mem.is_mapped(ev_addr, 32) {
+                            let _ = mem.write_u64(ev_addr, ev[0]);
+                            let _ = mem.write_u64(ev_addr + 8, ev[1]);
+                            let _ = mem.write_u64(ev_addr + 16, ev[2]);
+                            let _ = mem.write_u64(ev_addr + 24, ev[3]);
+                        }
+                    }
+                    if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                        t.state.gpr[3] = CELL_OK;
+                        t.state.gpr[4] = ev[0];
+                        t.state.gpr[5] = ev[1];
+                        t.state.gpr[6] = ev[2];
+                        t.state.gpr[7] = ev[3];
+                    }
+                    return SyscallOutcome::Continue;
+                }
+            }
             if let Ok(ev_addr) = u32::try_from(args[1]) {
                 if ev_addr != 0 && mem.is_mapped(ev_addr, 32) {
                     let _ = mem.write_bytes(ev_addr, &[0u8; 32]);
                 }
             }
-            let is_audio_eq = kernel.audio_notify_eq_id == Some(eq_id);
             let has_other_active = kernel.threads.threads.iter().any(|(&other_tid, t)| {
                 other_tid != tid
                     && matches!(
@@ -326,8 +435,8 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
                         ThreadStatus::Ready | ThreadStatus::Blocked(WaitReason::LwCondTimed { .. })
                     )
             });
-            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             if is_audio_eq {
+                kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
                 if kernel.audio_notify_pending > 0 {
                     kernel.audio_notify_pending -= 1;
                 } else if has_other_active {
@@ -337,8 +446,13 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
                 }
             } else if has_other_active {
                 let wait = if args[2] == 0 {
+                    // Re-execute sc 130 upon wakeup so queued events from sys_event_port_send are delivered
+                    if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                        t.state.pc = t.state.pc.wrapping_sub(4);
+                    }
                     500_000
                 } else {
+                    kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
                     args[2].clamp(10_000, 1_000_000)
                 };
                 kernel.threads.block_current(WaitReason::LwCondTimed {
@@ -346,6 +460,7 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
                     wake_step: kernel.current_step.saturating_add(wait),
                 });
             } else {
+                kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
                 kernel.threads.yield_current();
             }
             SyscallOutcome::Continue
@@ -1700,11 +1815,19 @@ fn dispatch_hle(
                     let _ = mem.write_bytes(dir_ptr, b"BLES01863\0");
                 }
             }
+            kernel.last_game_data_dir = None;
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
         HleFunction::CellGameDataCheck => {
             // (u32 type, const char* dirName, CellGameContentSize* size)
+            let gtype = args[0] as u32;
+            let dir_name = read_guest_cstring(mem, args[1], 64).unwrap_or_default();
+            if (gtype == 2 || gtype == 3) && !dir_name.is_empty() {
+                kernel.last_game_data_dir = Some(dir_name);
+            } else {
+                kernel.last_game_data_dir = None;
+            }
             if let Ok(size_ptr) = u32::try_from(args[2]) {
                 if size_ptr != 0 && mem.is_mapped(size_ptr, 12) {
                     let _ = mem.write_u32(size_ptr, 20_000_000); // hddFreeSizeKB = 20 GB
@@ -1751,9 +1874,15 @@ fn dispatch_hle(
             // Try decrypted sidecar (<path>.dec or <stem>.dat) first, then fall back to <path>
             let mut opened = None;
             if let Ok(path) = read_guest_cstring(mem, args[0], 512) {
+                let base_name = path.rsplit('/').next().unwrap_or("");
                 let candidates = [
                     format!("{path}.unedat"),
                     format!("{path}.dec"),
+                    if !base_name.is_empty() {
+                        format!("/dev_bdvd/PS3_GAME/USRDIR/{base_name}.unedat")
+                    } else {
+                        String::new()
+                    },
                     path.strip_suffix(".sdat")
                         .map(|s| format!("{s}.dat"))
                         .unwrap_or_default(),
@@ -1810,16 +1939,139 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
+        HleFunction::CellSpursWorkloadAttributeInitialize => {
+            // _cellSpursWorkloadAttributeInitialize(attr, rev, sdk, pm, size, data, priority, minCont, maxCont)
+            let attr = args[0] as u32;
+            let pm = args[3] as u32;
+            let size = args[4] as u32;
+            let data = args[5];
+            kernel
+                .spurs_workload_attrs
+                .insert(attr, (pm, size, data, String::new()));
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursWorkloadAttributeSetName => {
+            let attr = args[0] as u32;
+            let cls = read_guest_cstring(mem, args[1], 64).unwrap_or_default();
+            let inst = read_guest_cstring(mem, args[2], 64).unwrap_or_default();
+            if let Some(entry) = kernel.spurs_workload_attrs.get_mut(&attr) {
+                entry.3 = format!("{cls}/{inst}");
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursAddWorkloadWithAttribute => {
+            // (spurs, *wid, attr)
+            let spurs = args[0] as u32;
+            let wid_out = args[1] as u32;
+            let attr = args[2] as u32;
+            let wid = kernel.next_workload_id & 15;
+            kernel.next_workload_id = kernel.next_workload_id.wrapping_add(1);
+            if wid_out != 0 && mem.is_mapped(wid_out, 4) {
+                let _ = mem.write_u32(wid_out, wid);
+            }
+            if let Some(info) = kernel.spurs_workload_attrs.get(&attr).cloned() {
+                eprintln!(
+                    "[SPURS-WL] add wid={wid} name={:?} pm=0x{:08X} size=0x{:X} data=0x{:X}",
+                    info.3, info.0, info.1, info.2
+                );
+                kernel.spurs_workloads.insert((spurs, wid), info);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursReadyCountStore => {
+            // (spurs, wid, value) — SPURS policy module workloads (e.g. Sony Wws_Job) require
+            // SPU interrupt-channel (ch0/ch1/ch2 + LS 0x0000 vector) support; keep state tracked.
+            let _ = (args[0], args[1], args[2]);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsMkdir => {
+            let ret = match read_guest_cstring(mem, args[0], 512) {
+                Ok(path) => match kernel.vfs.resolve(&path) {
+                    Ok(host) => match std::fs::create_dir_all(&host) {
+                        Ok(()) => CELL_OK,
+                        Err(_) => 0x8001_000D, // CELL_FS_EACCES
+                    },
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsUnlink => {
+            let ret = match read_guest_cstring(mem, args[0], 512) {
+                Ok(path) if path.starts_with("/dev_bdvd/") || path == "/dev_bdvd" => 0x8001_000D,
+                Ok(path) => match kernel.vfs.resolve(&path) {
+                    Ok(host) => {
+                        let _ = std::fs::remove_file(&host);
+                        CELL_OK
+                    }
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsAllocateFileAreaWithoutZeroFill => {
+            // (const char* path, uint64_t size)
+            let size = args[1];
+            let ret = match read_guest_cstring(mem, args[0], 512) {
+                Ok(path) if path.starts_with("/dev_bdvd/") || path == "/dev_bdvd" => 0x8001_000D,
+                Ok(path) => match kernel.vfs.resolve(&path) {
+                    Ok(host) => {
+                        eprintln!("[CELLFORGE] cellFsAllocateFileAreaWithoutZeroFill({path:?}, {size})");
+                        if let Some(parent) = host.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        match std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .open(&host)
+                            .and_then(|f| f.set_len(size))
+                        {
+                            Ok(()) => CELL_OK,
+                            Err(_) => 0x8001_000D,
+                        }
+                    }
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
         HleFunction::CellGameContentPermit => {
             // (char* contentInfoPath, char* usrdirPath)
+            let (info_path, usrdir_path) = if let Some(dir) = kernel.last_game_data_dir.take() {
+                let info = format!("/dev_hdd0/game/{dir}");
+                let usr = format!("/dev_hdd0/game/{dir}/USRDIR");
+                if let Ok(host) = kernel.vfs.resolve(&usr) {
+                    let _ = std::fs::create_dir_all(&host);
+                }
+                (info, usr)
+            } else {
+                (
+                    "/dev_bdvd/PS3_GAME".to_owned(),
+                    "/dev_bdvd/PS3_GAME/USRDIR".to_owned(),
+                )
+            };
             if let Ok(info_ptr) = u32::try_from(args[0]) {
-                if info_ptr != 0 && mem.is_mapped(info_ptr, 32) {
-                    let _ = mem.write_bytes(info_ptr, b"/dev_bdvd/PS3_GAME\0");
+                let mut bytes = info_path.into_bytes();
+                bytes.push(0);
+                if info_ptr != 0 && mem.is_mapped(info_ptr, bytes.len() as u32) {
+                    let _ = mem.write_bytes(info_ptr, &bytes);
                 }
             }
             if let Ok(usr_ptr) = u32::try_from(args[1]) {
-                if usr_ptr != 0 && mem.is_mapped(usr_ptr, 32) {
-                    let _ = mem.write_bytes(usr_ptr, b"/dev_bdvd/PS3_GAME/USRDIR\0");
+                let mut bytes = usrdir_path.into_bytes();
+                bytes.push(0);
+                if usr_ptr != 0 && mem.is_mapped(usr_ptr, bytes.len() as u32) {
+                    let _ = mem.write_bytes(usr_ptr, &bytes);
                 }
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;

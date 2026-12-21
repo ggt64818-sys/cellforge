@@ -110,6 +110,13 @@ pub enum HleFunction {
     CellUserInfoGetStat = 98,
     CellFsGetFreeSize = 99,
     CellSpursTaskGetContextSaveAreaSize = 100,
+    CellFsMkdir = 101,
+    CellFsUnlink = 102,
+    CellFsAllocateFileAreaWithoutZeroFill = 103,
+    CellSpursWorkloadAttributeInitialize = 104,
+    CellSpursWorkloadAttributeSetName = 105,
+    CellSpursAddWorkloadWithAttribute = 106,
+    CellSpursReadyCountStore = 107,
 }
 
 impl HleFunction {
@@ -219,6 +226,13 @@ impl HleFunction {
             98 => Some(Self::CellUserInfoGetStat),
             99 => Some(Self::CellFsGetFreeSize),
             100 => Some(Self::CellSpursTaskGetContextSaveAreaSize),
+            101 => Some(Self::CellFsMkdir),
+            102 => Some(Self::CellFsUnlink),
+            103 => Some(Self::CellFsAllocateFileAreaWithoutZeroFill),
+            104 => Some(Self::CellSpursWorkloadAttributeInitialize),
+            105 => Some(Self::CellSpursWorkloadAttributeSetName),
+            106 => Some(Self::CellSpursAddWorkloadWithAttribute),
+            107 => Some(Self::CellSpursReadyCountStore),
             _ => None,
         }
     }
@@ -370,6 +384,14 @@ impl HleRegistry {
             ("cellUserInfo", 0x2B76_1140, HleFunction::CellUserInfoGetStat),
             ("sys_fs", 0xAA3B_4BCD, HleFunction::CellFsGetFreeSize),
             ("cellSpurs", 0x9034_E538, HleFunction::CellSpursTaskGetContextSaveAreaSize),
+            ("sys_fs", 0xBA90_1FE6, HleFunction::CellFsMkdir),
+            ("sys_fs", 0x7F46_77A8, HleFunction::CellFsUnlink),
+            ("sys_fs", 0x7A03_29A1, HleFunction::CellFsAllocateFileAreaWithoutZeroFill),
+            ("cellSpurs", 0x1D46_FEDF, HleFunction::CellSpursCreateTask),
+            ("cellSpurs", 0xEFEB_2679, HleFunction::CellSpursWorkloadAttributeInitialize),
+            ("cellSpurs", 0x4A5E_AB63, HleFunction::CellSpursWorkloadAttributeSetName),
+            ("cellSpurs", 0xC015_8D8B, HleFunction::CellSpursAddWorkloadWithAttribute),
+            ("cellSpurs", 0xF843_818D, HleFunction::CellSpursReadyCountStore),
         ];
         for &(module, nid, func) in defaults {
             self.install_stub(mem, module, nid, HLE_SYSCALL_BASE + func as u64)?;

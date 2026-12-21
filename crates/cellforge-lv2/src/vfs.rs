@@ -124,6 +124,13 @@ impl VfsMountTable {
         let truncate = (flags & CELL_FS_O_TRUNC) != 0;
         let append = (flags & CELL_FS_O_APPEND) != 0;
 
+        // Blu-ray disc mount (/dev_bdvd) is strictly read-only on PS3
+        if (guest_path.starts_with("/dev_bdvd/") || guest_path == "/dev_bdvd")
+            && (write || create || truncate || append)
+        {
+            return Err(CELL_EACCES);
+        }
+
         if create {
             if let Some(parent) = host_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
