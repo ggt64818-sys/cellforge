@@ -252,7 +252,10 @@ impl SpuJit {
         let Some(enter) = self.enter_fn else {
             return 0;
         };
-        if max_steps == 0 || state.stopped {
+        if max_steps == 0
+            || state.stopped
+            || (state.interrupts_enabled && (state.event_stat & state.event_mask) != 0)
+        {
             return 0;
         }
         self.sync_dma_coherence(state);
@@ -699,6 +702,20 @@ fn lower_spu_insn(
             e.store_v128(gpr_off(rt), 0);
             return LowerOutcome::Continue;
         }
+        // clgti (0x5C): 4x u32 unsigned greater-than immediate via sign-bit flip + pcmpgtd
+        0x5C => {
+            e.load_v128(0, gpr_off(ra));
+            e.mov_r32_imm32(RAX, 0x8000_0000);
+            e.movd_xmm_eax(2);
+            e.pshufd(2, 2, 0);
+            e.xorps(0, 2);
+            e.mov_r32_imm32(RAX, (i10 as u32) ^ 0x8000_0000);
+            e.movd_xmm1_eax();
+            e.pshufd(1, 1, 0);
+            e.pcmpgtd(0, 1);
+            e.store_v128(gpr_off(rt), 0);
+            return LowerOutcome::Continue;
+        }
         // ceqi
         0x7C => {
             e.mov_r32_imm32(RAX, i10 as u32);
@@ -709,9 +726,31 @@ fn lower_spu_insn(
             e.store_v128(gpr_off(rt), 0);
             return LowerOutcome::Continue;
         }
+        // ceqhi (0x7D): 8x u16 equal immediate
+        0x7D => {
+            let h = (i10 as u16) as u32;
+            e.mov_r32_imm32(RAX, (h << 16) | h);
+            e.movd_xmm1_eax();
+            e.pshufd(1, 1, 0);
+            e.load_v128(0, gpr_off(ra));
+            e.pcmpeqw(0, 1);
+            e.store_v128(gpr_off(rt), 0);
+            return LowerOutcome::Continue;
+        }
+        // ceqbi (0x7E): 16x u8 equal immediate
+        0x7E => {
+            let b = (i10 as u8) as u32;
+            e.mov_r32_imm32(RAX, b * 0x0101_0101);
+            e.movd_xmm1_eax();
+            e.pshufd(1, 1, 0);
+            e.load_v128(0, gpr_off(ra));
+            e.pcmpeqb(0, 1);
+            e.store_v128(gpr_off(rt), 0);
+            return LowerOutcome::Continue;
+        }
         // Other RI10 opcodes handled by interpreter
-        0x05 | 0x06 | 0x0D | 0x15 | 0x16 | 0x1D | 0x45 | 0x46 | 0x4D | 0x4E | 0x4F | 0x5C
-        | 0x5D | 0x5E | 0x5F | 0x74 | 0x75 | 0x7D | 0x7E | 0x7F => {
+        0x05 | 0x06 | 0x0D | 0x15 | 0x16 | 0x1D | 0x45 | 0x46 | 0x4D | 0x4E | 0x4F
+        | 0x5D | 0x5E | 0x5F | 0x74 | 0x75 | 0x7F => {
             return LowerOutcome::Unsupported;
         }
         _ => {}
@@ -733,11 +772,9 @@ fn lower_spu_insn(
             emit_end_branch(e, steps_done, dispatch_jumps);
             return LowerOutcome::EndBlock;
         }
-        // stqa
+        // stqa (fallback to interpreter so self-modifying LS[0x0000] interrupt vectors invalidate JIT cache)
         0x041 => {
-            e.mov_r32_imm32(RAX, (i16_s << 2) as u32);
-            emit_ls_store_qword(e, rt);
-            return LowerOutcome::Continue;
+            return LowerOutcome::Unsupported;
         }
         // brnz
         0x042 => {
@@ -921,8 +958,11 @@ fn lower_spu_insn(
             e.store_v128(gpr_off(rt), 0);
             LowerOutcome::Continue
         }
-        // biz (0x128) / binz (0x129)
+        // biz (0x128) / binz (0x129) — fallback to interpreter if E/D interrupt bits are set
         0x128 | 0x129 => {
+            if (insn & 0x000C_0000) != 0 {
+                return LowerOutcome::Unsupported;
+            }
             e.load_state_u32(RDX, gpr_off(ra));
             e.and_r32_imm32(RDX, SPU_LS_MASK & !3);
             e.load_state_u32(RCX, gpr_off(rt));
@@ -940,15 +980,21 @@ fn lower_spu_insn(
             emit_ls_store_qword(e, rt);
             LowerOutcome::Continue
         }
-        // bi
+        // bi (fallback to interpreter if E/D interrupt-enable/disable bits are set)
         0x1A8 => {
+            if (insn & 0x000C_0000) != 0 {
+                return LowerOutcome::Unsupported;
+            }
             e.load_state_u32(RAX, gpr_off(ra));
             e.and_r32_imm32(RAX, SPU_LS_MASK & !3);
             emit_end_branch(e, steps_done, dispatch_jumps);
             LowerOutcome::EndBlock
         }
-        // bisl
+        // bisl (fallback to interpreter if E/D interrupt-enable/disable bits are set)
         0x1A9 => {
+            if (insn & 0x000C_0000) != 0 {
+                return LowerOutcome::Unsupported;
+            }
             e.load_state_u32(RAX, gpr_off(ra));
             e.and_r32_imm32(RAX, SPU_LS_MASK & !3);
             e.mov_r32_imm32(RCX, next_pc);
@@ -1074,19 +1120,58 @@ fn lower_spu_insn(
             e.store_v128(gpr_off(rt), 0);
             LowerOutcome::Continue
         }
-        // fcgt (0x2C2): a > b == b < a (cmpltps xmm0, xmm1)
-        0x2C2 => {
-            e.load_v128(0, gpr_off(rb));
-            e.load_v128(1, gpr_off(ra));
-            e.cmpps(0, 1, 1); // LT
+        // xsbh (0x2B6): sign-extend low byte of each 16-bit halfword
+        0x2B6 => {
+            e.load_v128(0, gpr_off(ra));
+            e.psllw_imm8(0, 8);
+            e.psraw_imm8(0, 8);
             e.store_v128(gpr_off(rt), 0);
             LowerOutcome::Continue
         }
-        // fceq (0x3C2): a == b (cmpeqps xmm0, xmm1)
-        0x3C2 => {
+        // clgt (0x2C0): 4x u32 unsigned greater-than compare via sign-bit flip + pcmpgtd
+        0x2C0 => {
             e.load_v128(0, gpr_off(ra));
             e.load_v128(1, gpr_off(rb));
-            e.cmpps(0, 1, 0); // EQ
+            e.mov_r32_imm32(RAX, 0x8000_0000);
+            e.movd_xmm_eax(2);
+            e.pshufd(2, 2, 0);
+            e.xorps(0, 2);
+            e.xorps(1, 2);
+            e.pcmpgtd(0, 1);
+            e.store_v128(gpr_off(rt), 0);
+            LowerOutcome::Continue
+        }
+        // fcgt (0x2C2) & fceq (0x3C2): exact Cell SPU extended-range single-precision compare in SSE2
+        // (no NaN/Inf, 0x7FFF_FFFF is max finite, denormals flushed to +0).
+        0x2C2 | 0x3C2 => {
+            e.load_v128(0, gpr_off(ra));
+            e.load_v128(1, gpr_off(rb));
+            // xmm2 = [0x7FFF_FFFF; 4], xmm3 = [0x007F_FFFF; 4]
+            e.mov_r32_imm32(RAX, 0x7FFF_FFFF);
+            e.movd_xmm_eax(2);
+            e.pshufd(2, 2, 0);
+            e.mov_r32_imm32(RAX, 0x007F_FFFF);
+            e.movd_xmm_eax(3);
+            e.pshufd(3, 3, 0);
+            for dst in [0u8, 1u8] {
+                // xmm4 = abs(dst); xmm5 = (xmm4 > 0x007FFFFF); xmm4 &= xmm5
+                e.movdqa(4, dst);
+                e.sse_ps(0x54, 4, 2); // andps xmm4, xmm2
+                e.movdqa(5, 4);
+                e.pcmpgtd(5, 3);
+                e.sse_ps(0x54, 4, 5); // andps xmm4, xmm5
+                // dst = sign mask (dst >> 31 arithmetic)
+                e.psrad_imm8(dst, 31);
+                // xmm4 = (xmm4 ^ dst) - dst  => -abs if negative else +abs
+                e.sse_ps(0x57, 4, dst); // xorps xmm4, dst
+                e.psubd(4, dst);
+                e.movdqa(dst, 4);
+            }
+            if op11 == 0x2C2 {
+                e.pcmpgtd(0, 1);
+            } else {
+                e.pcmpeqd(0, 1);
+            }
             e.store_v128(gpr_off(rt), 0);
             LowerOutcome::Continue
         }
@@ -1239,6 +1324,7 @@ impl X64Emitter {
         self.modrm(3, 2, target);
     }
 
+    #[allow(dead_code)]
     fn cmpps(&mut self, dst: u8, src: u8, pred: u8) {
         self.emit(0x0F);
         self.emit(0xC2);
@@ -1440,6 +1526,19 @@ impl X64Emitter {
         self.code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xC1]);
     }
 
+    /// `movd xmm, eax` (xmm in 0..7)
+    fn movd_xmm_eax(&mut self, xmm: u8) {
+        self.code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xC0 | ((xmm & 7) << 3)]);
+    }
+
+    /// `movdqa dst, src` (dst, src in 0..7)
+    fn movdqa(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x6F);
+        self.modrm(3, dst, src);
+    }
+
     /// `movd xmm1, eax`
     fn movd_xmm1_eax(&mut self) {
         self.code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xC8]);
@@ -1482,12 +1581,46 @@ impl X64Emitter {
         self.modrm(3, dst, src);
     }
 
+    /// `pcmpeqb dst, src`
+    fn pcmpeqb(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x74);
+        self.modrm(3, dst, src);
+    }
+
+    /// `pcmpeqw dst, src`
+    fn pcmpeqw(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x75);
+        self.modrm(3, dst, src);
+    }
+
     /// `pcmpeqd dst, src`
     fn pcmpeqd(&mut self, dst: u8, src: u8) {
         self.emit(0x66);
         self.emit(0x0F);
         self.emit(0x76);
         self.modrm(3, dst, src);
+    }
+
+    /// `psllw xmm, imm8`
+    fn psllw_imm8(&mut self, xmm: u8, imm8: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x71);
+        self.modrm(3, 6, xmm);
+        self.emit(imm8);
+    }
+
+    /// `psraw xmm, imm8`
+    fn psraw_imm8(&mut self, xmm: u8, imm8: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x71);
+        self.modrm(3, 4, xmm);
+        self.emit(imm8);
     }
 
     /// `pcmpgtd dst, src`

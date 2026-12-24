@@ -126,7 +126,7 @@ pub struct VulkanRenderer {
     gpu_vp_pipeline_layout: vk::PipelineLayout,
     gpu_vp_frag_module: vk::ShaderModule,
     gpu_vp_shaders: HashMap<u64, Arc<Vec<u32>>>,
-    gpu_vp_pipelines: HashMap<(u64, HwBlendMode, GpuTopology, bool, bool), vk::Pipeline>,
+    gpu_vp_pipelines: HashMap<(u64, HwBlendMode, GpuTopology, bool, bool, u32), vk::Pipeline>,
     gpu_vp_consts_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     gpu_vp_data_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
     gpu_vp_uniforms_buf: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>,
@@ -554,6 +554,9 @@ impl VulkanRenderer {
         unsafe {
             self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?;
 
+            let frame_flip = frame.map(|f| f.flip_count).unwrap_or(u64::MAX);
+            let same_flip = frame_flip != u64::MAX && frame_flip == self.last_uploaded_flip;
+
             let hw_frame = frame.and_then(|f| f.hw_frame.as_ref());
             if let Some(hw) = hw_frame {
                 if self.rsx_white_tex.is_none() {
@@ -561,31 +564,34 @@ impl VulkanRenderer {
                     self.upload_rgba_to_image(wt.image, 0, 0, 1, 1, &[255, 255, 255, 255], false)?;
                     self.rsx_white_tex = Some(wt);
                 }
-                if !hw.new_textures.is_empty() {
+                if !same_flip && !hw.new_textures.is_empty() {
                     let mut batch: Vec<(vk::Image, u32, u32, usize)> = Vec::new();
                     let mut total_bytes: usize = 0;
                     for (key, rgba) in &hw.new_textures {
-                        if self.rsx_hw_textures.contains_key(key) {
-                            continue;
-                        }
-                        if self.rsx_hw_textures.len() >= 3800 {
-                            let old: Vec<_> = self.rsx_hw_textures.drain().map(|(_, t)| t).collect();
-                            for t in old {
-                                self.destroy_texture(t);
-                            }
-                        }
-                        let clamp =
-                            matches!(key.wrap_s, 3 | 4 | 5) && matches!(key.wrap_t, 3 | 4 | 5);
-                        let samp = if clamp {
-                            self.rsx_sampler_clamp
+                        let img = if let Some(existing) = self.rsx_hw_textures.get(key) {
+                            existing.image
                         } else {
-                            self.rsx_sampler_repeat
+                            if self.rsx_hw_textures.len() >= 3800 {
+                                let old: Vec<_> = self.rsx_hw_textures.drain().map(|(_, t)| t).collect();
+                                for t in old {
+                                    self.destroy_texture(t);
+                                }
+                            }
+                            let clamp =
+                                matches!(key.wrap_s, 3 | 4 | 5) && matches!(key.wrap_t, 3 | 4 | 5);
+                            let samp = if clamp {
+                                self.rsx_sampler_clamp
+                            } else {
+                                self.rsx_sampler_repeat
+                            };
+                            let tex = self.create_texture_with_sampler(key.width, key.height, samp)?;
+                            let img = tex.image;
+                            self.rsx_hw_textures.insert(*key, tex);
+                            img
                         };
-                        let tex = self.create_texture_with_sampler(key.width, key.height, samp)?;
                         let off = (total_bytes + 15) & !15;
                         total_bytes = off + rgba.len();
-                        batch.push((tex.image, key.width, key.height, off));
-                        self.rsx_hw_textures.insert(*key, tex);
+                        batch.push((img, key.width, key.height, off));
                     }
                     if !batch.is_empty() {
                         // Reuse a single persistent staging buffer and ONE command buffer + submit for the entire batch
@@ -737,9 +743,6 @@ impl VulkanRenderer {
             } else {
                 None
             };
-
-            let frame_flip = frame.map(|f| f.flip_count).unwrap_or(u64::MAX);
-            let same_flip = frame_flip != u64::MAX && frame_flip == self.last_uploaded_flip;
 
             let hw_vb = if let Some(hw) = hw_frame {
                 if !hw.vertices.is_empty() && !hw.draws.is_empty() {
@@ -893,7 +896,7 @@ impl VulkanRenderer {
                             vp_hash, topology, ..
                         } = d.kind
                         {
-                            let key = (vp_hash, d.blend, topology, d.depth_test, d.depth_write);
+                            let key = (vp_hash, d.blend, topology, d.depth_test, d.depth_write, d.depth_func);
                             if !self.gpu_vp_pipelines.contains_key(&key) {
                                 if let Some(spv) = self.gpu_vp_shaders.get(&vp_hash) {
                                     if let Ok(pipe) = Self::create_gpu_vp_pipeline(
@@ -906,6 +909,7 @@ impl VulkanRenderer {
                                         topology,
                                         d.depth_test,
                                         d.depth_write,
+                                        d.depth_func,
                                     ) {
                                         self.gpu_vp_pipelines.insert(key, pipe);
                                     }
@@ -1104,6 +1108,7 @@ impl VulkanRenderer {
                                 topology,
                                 d.depth_test,
                                 d.depth_write,
+                                d.depth_func,
                             )) else {
                                 continue;
                             };
@@ -1650,7 +1655,7 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    unsafe fn create_host_buffer_uninit(
+    pub(crate) unsafe fn create_host_buffer_uninit(
         instance: &ash::Instance,
         pdev: vk::PhysicalDevice,
         device: &ash::Device,
@@ -1677,7 +1682,7 @@ impl VulkanRenderer {
         Ok((buf, mem))
     }
 
-    unsafe fn create_host_buffer(
+    pub(crate) unsafe fn create_host_buffer(
         instance: &ash::Instance,
         pdev: vk::PhysicalDevice,
         device: &ash::Device,
@@ -1710,7 +1715,7 @@ impl VulkanRenderer {
         Ok((buf, mem))
     }
 
-    unsafe fn find_memory_type(
+    pub(crate) unsafe fn find_memory_type(
         instance: &ash::Instance,
         pdev: vk::PhysicalDevice,
         type_filter: u32,
@@ -1810,7 +1815,7 @@ impl VulkanRenderer {
         Ok((sc, fmt.format, extent, views))
     }
 
-    unsafe fn create_depth_resources(
+    pub(crate) unsafe fn create_depth_resources(
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         device: &ash::Device,
@@ -2134,7 +2139,7 @@ impl VulkanRenderer {
         Ok((layout, pipeline))
     }
 
-    unsafe fn create_rsx_hw_pipeline(
+    pub(crate) unsafe fn create_rsx_hw_pipeline(
         device: &ash::Device,
         render_pass: vk::RenderPass,
         layout: vk::PipelineLayout,
@@ -2249,7 +2254,7 @@ impl VulkanRenderer {
         Ok(pipeline)
     }
 
-    unsafe fn upload_mapped_buf(
+    pub(crate) unsafe fn upload_mapped_buf(
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         device: &ash::Device,
@@ -2283,7 +2288,7 @@ impl VulkanRenderer {
         Ok(need_realloc)
     }
 
-    unsafe fn create_gpu_vp_pipeline(
+    pub(crate) unsafe fn create_gpu_vp_pipeline(
         device: &ash::Device,
         render_pass: vk::RenderPass,
         layout: vk::PipelineLayout,
@@ -2293,6 +2298,7 @@ impl VulkanRenderer {
         topology: GpuTopology,
         depth_test: bool,
         depth_write: bool,
+        depth_func: u32,
     ) -> Result<vk::Pipeline, VulkanError> {
         let vs = device.create_shader_module(
             &vk::ShaderModuleCreateInfo::default().code(vert_spv),
@@ -2352,10 +2358,21 @@ impl VulkanRenderer {
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let depth_compare = match depth_func {
+            0x0200 => vk::CompareOp::NEVER,
+            0x0201 => vk::CompareOp::LESS,
+            0x0202 => vk::CompareOp::EQUAL,
+            0x0203 => vk::CompareOp::LESS_OR_EQUAL,
+            0x0204 => vk::CompareOp::GREATER,
+            0x0205 => vk::CompareOp::NOT_EQUAL,
+            0x0206 => vk::CompareOp::GREATER_OR_EQUAL,
+            0x0207 => vk::CompareOp::ALWAYS,
+            _ => vk::CompareOp::LESS_OR_EQUAL,
+        };
         let ds_state = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(depth_test)
             .depth_write_enable(depth_test && depth_write)
-            .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+            .depth_compare_op(depth_compare);
         let gp_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&v_in)
@@ -2570,6 +2587,7 @@ mod tests {
                 GpuTopology::Triangles,
                 true,
                 true,
+                0x0203,
             )
             .expect("host Vulkan driver MUST accept generated NV40 VP SPIR-V pipeline!");
 

@@ -85,14 +85,32 @@ impl PortBacking {
     }
 
     fn effective(&self) -> PadState {
+        let mut lx = self.lx;
+        let mut ly = self.ly;
+        if lx == 0x80 && ly == 0x80 {
+            let left = (self.kb_d1 & buttons::CELL_PAD_CTRL_LEFT) != 0;
+            let right = (self.kb_d1 & buttons::CELL_PAD_CTRL_RIGHT) != 0;
+            let up = (self.kb_d1 & buttons::CELL_PAD_CTRL_UP) != 0;
+            let down = (self.kb_d1 & buttons::CELL_PAD_CTRL_DOWN) != 0;
+            if left && !right {
+                lx = 0x00;
+            } else if right && !left {
+                lx = 0xFF;
+            }
+            if up && !down {
+                ly = 0x00;
+            } else if down && !up {
+                ly = 0xFF;
+            }
+        }
         PadState {
             connected: self.connected,
             digital1: self.kb_d1 | self.gp_d1,
             digital2: self.kb_d2 | self.gp_d2,
             rx: self.rx,
             ry: self.ry,
-            lx: self.lx,
-            ly: self.ly,
+            lx,
+            ly,
         }
     }
 }
@@ -204,9 +222,37 @@ impl InputManager {
             return Err(CELL_PAD_ERROR_NO_DEVICE);
         }
         let mut buf = [0u8; 132];
-        let len: i32 = 8;
+        let len: i32 = 24;
         buf[0..4].copy_from_slice(&len.to_be_bytes());
-        let words: [u16; 8] = [0, 0, st.digital1, st.digital2, st.rx, st.ry, st.lx, st.ly];
+        let p = |held: bool| -> u16 { if held { 0x00FF } else { 0x0000 } };
+        let words: [u16; 24] = [
+            0,
+            0,
+            st.digital1,
+            st.digital2,
+            st.rx,
+            st.ry,
+            st.lx,
+            st.ly,
+            // Pressure-sensitive buttons (button[8..20], PS3 CELL_PAD_BTN_OFFSET_PRESS_*)
+            p((st.digital1 & buttons::CELL_PAD_CTRL_RIGHT) != 0),
+            p((st.digital1 & buttons::CELL_PAD_CTRL_LEFT) != 0),
+            p((st.digital1 & buttons::CELL_PAD_CTRL_UP) != 0),
+            p((st.digital1 & buttons::CELL_PAD_CTRL_DOWN) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_TRIANGLE) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_CIRCLE) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_CROSS) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_SQUARE) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_L1) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_R1) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_L2) != 0),
+            p((st.digital2 & buttons::CELL_PAD_CTRL_R2) != 0),
+            // Sixaxis sensors neutral center (button[20..24])
+            0x0200,
+            0x0200,
+            0x0200,
+            0x0200,
+        ];
         for (i, w) in words.iter().enumerate() {
             let off = 4 + i * 2;
             buf[off..off + 2].copy_from_slice(&w.to_be_bytes());
@@ -229,7 +275,7 @@ mod tests {
         input.set_button(0, true, buttons::CELL_PAD_CTRL_CROSS, true);
 
         input.write_cell_pad_data(0, &mem, 0x2000_0100).unwrap();
-        assert_eq!(mem.read_u32(0x2000_0100).unwrap(), 8); // len = 8
+        assert_eq!(mem.read_u32(0x2000_0100).unwrap(), 24); // len = 24
         assert_eq!(
             mem.read_u16(0x2000_0100 + 4 + 4).unwrap(),
             buttons::CELL_PAD_CTRL_RIGHT
@@ -239,6 +285,7 @@ mod tests {
             buttons::CELL_PAD_CTRL_CROSS
         ); // button[3]
         assert_eq!(mem.read_u16(0x2000_0100 + 4 + 8).unwrap(), 0x80); // rx center
+        assert_eq!(mem.read_u16(0x2000_0100 + 4 + 14 * 2).unwrap(), 0x00FF); // PRESS_CROSS
 
         // Unmapped output pointer returns CELL_EFAULT; invalid/disconnected ports return PS3 error codes
         assert_eq!(

@@ -194,7 +194,7 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         }
         // sys_mutex_lock
         102 => {
-            sys_mutex_lock(kernel, tid, args[0] as u32);
+            sys_mutex_lock(kernel, tid, args[0] as u32, args[1]);
             SyscallOutcome::Continue
         }
         // sys_mutex_trylock
@@ -248,15 +248,17 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
         }
         // sys_timer_usleep (141) / sys_timer_sleep (142)
         n @ (141 | 142) => {
-            drain_gcm_fifo(kernel, mem);
-            if !kernel.spurs_jobchains.is_empty() {
-                poll_spurs_jobchains(kernel, mem);
-            }
             let usec = if n == 142 {
                 args[0].saturating_mul(1_000_000)
             } else {
                 args[0]
             };
+            if usec >= 1_000 {
+                drain_gcm_fifo(kernel, mem);
+                if !kernel.spurs_jobchains.is_empty() {
+                    poll_spurs_jobchains(kernel, mem);
+                }
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             let has_other_active = kernel.threads.threads.iter().any(|(&other_tid, t)| {
                 other_tid != tid
@@ -267,9 +269,9 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
             });
             if has_other_active {
                 let wait_steps = if usec > 0 {
-                    usec.saturating_mul(200).clamp(50_000, 2_000_000)
+                    usec.saturating_mul(200).clamp(2_000, 2_000_000)
                 } else {
-                    20_000
+                    2_000
                 };
                 kernel.threads.block_current(WaitReason::LwCondTimed {
                     addr: 0xFFFF_FFFD,
@@ -453,10 +455,10 @@ pub fn dispatch_current(kernel: &mut Lv2Kernel, mem: &MemoryBus) -> SyscallOutco
                     500_000
                 } else {
                     kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
-                    args[2].clamp(10_000, 1_000_000)
+                    args[2].saturating_mul(200).clamp(50_000, 2_000_000)
                 };
                 kernel.threads.block_current(WaitReason::LwCondTimed {
-                    addr: 0xFFFF_FFFE,
+                    addr: 0xFFFF_FFFB,
                     wake_step: kernel.current_step.saturating_add(wait),
                 });
             } else {
@@ -779,6 +781,30 @@ fn sys_ppu_thread_create(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus
     let new_tid = kernel
         .threads
         .spawn_with_stack_ownership(entry_pc, entry_toc, arg, stack_addr, stack_size, true);
+    if entry_pc == 0x002D_665C && std::env::var_os("CELLFORGE_TRACE_HOST").is_some() {
+        static HOST_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if HOST_TID.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            HOST_TID.store(new_tid, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[HOST-TRACE] tracking game host thread tid={new_tid} f={}", kernel.rsx.stats.flip_count);
+        }
+    }
+    if std::env::var_os("CELLFORGE_TRACE_THREADS").is_some() {
+        let name_ptr = kernel
+            .threads
+            .current
+            .and_then(|ct| kernel.threads.threads.get(&ct))
+            .map(|t| t.state.gpr[9] as u32)
+            .unwrap_or(0);
+        let tname = if name_ptr != 0 {
+            read_guest_cstring(mem, u64::from(name_ptr), 64).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "[THREAD-CREATE f={}] tid={new_tid} pc=0x{entry_pc:08X} name='{tname}'",
+            kernel.rsx.stats.flip_count
+        );
+    }
     if let Some(child_r13) = kernel.alloc_thread_tls(mem) {
         if let Some(nt) = kernel.threads.threads.get_mut(&new_tid) {
             nt.state.gpr[13] = child_r13;
@@ -905,10 +931,19 @@ fn sys_mutex_create(
     CELL_OK
 }
 
-fn sys_mutex_lock(kernel: &mut Lv2Kernel, tid: u64, mid: u32) {
+fn sys_mutex_lock(kernel: &mut Lv2Kernel, tid: u64, mid: u32, timeout_usec: u64) {
     let Some(mtx) = kernel.sync.mutexes.get_mut(&mid) else {
         kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_ESRCH;
         return;
+    };
+    let block_reason = if timeout_usec > 0 {
+        let wait_steps = timeout_usec.saturating_mul(50).clamp(500, 2_000_000);
+        WaitReason::MutexTimed {
+            mid,
+            wake_step: kernel.current_step.saturating_add(wait_steps),
+        }
+    } else {
+        WaitReason::Mutex(mid)
     };
     match mtx.owner {
         None => {
@@ -923,12 +958,12 @@ fn sys_mutex_lock(kernel: &mut Lv2Kernel, tid: u64, mid: u32) {
             } else {
                 // Non-recursive self-lock blocks (deadlock in PS3 LV2)
                 mtx.waiters.push_back(tid);
-                kernel.threads.block_current(WaitReason::Mutex(mid));
+                kernel.threads.block_current(block_reason);
             }
         }
         Some(_) => {
             mtx.waiters.push_back(tid);
-            kernel.threads.block_current(WaitReason::Mutex(mid));
+            kernel.threads.block_current(block_reason);
         }
     }
 }
@@ -1294,6 +1329,27 @@ fn dispatch_hle(
                     .entry(format!("UNRES:{module}::0x{nid:08X}"))
                     .or_insert(0) += 1;
             }
+            if module == "libgem" && nid == 0x9E1D_FF96 {
+                // cellGemGetInfo(CellGemInfo *info): report 0 connected Move controllers
+                if let Ok(ptr) = u32::try_from(args[0]) {
+                    if ptr != 0 && mem.is_mapped(ptr, 40) {
+                        let _ = mem.write_bytes(ptr, &[0u8; 40]);
+                        let _ = mem.write_u32(ptr, 4); // max_connect = 4, now_connect = 0
+                    }
+                }
+                kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+                return SyscallOutcome::Continue;
+            }
+            if module == "libgem" && nid == 0x6441_D38D {
+                // cellGemGetState: report not connected
+                kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 0x8012_1802;
+                return SyscallOutcome::Continue;
+            }
+            if module == "cellCamera" && (nid == 0x21FC_151F || nid == 0x8CA5_3DDE) {
+                // cellCameraReadEx / cellCameraRead: camera not opened
+                kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 0x8014_0806;
+                return SyscallOutcome::Continue;
+            }
             if kernel.logged_unresolved.insert(num) {
                 eprintln!("[HLE-STUB] unresolved {module}::0x{nid:08X} -> returning CELL_OK");
             }
@@ -1307,6 +1363,12 @@ fn dispatch_hle(
             .frame_hle_counts
             .entry(format!("{func:?}"))
             .or_insert(0) += 1;
+    }
+    if std::env::var_os("CELLFORGE_TRACE_HOST").is_some() && tid == 24 {
+        static HLOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if HLOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            eprintln!("[HOST-HLE f={} tid={tid}] {func:?} a0=0x{:X} a1=0x{:X} a2=0x{:X}", kernel.rsx.stats.flip_count, args[0], args[1], args[2]);
+        }
     }
     match func {
         HleFunction::CellSysutilCheckCallback => {
@@ -1330,6 +1392,22 @@ fn dispatch_hle(
         }
         HleFunction::CellFsClose => {
             let ret = match kernel.vfs.close(args[0] as u32) {
+                Ok(()) => CELL_OK,
+                Err(code) => code,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsFtruncate => {
+            let ret = match kernel.vfs.ftruncate(args[0] as u32, args[1]) {
+                Ok(()) => CELL_OK,
+                Err(code) => code,
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellFsFsync => {
+            let ret = match kernel.vfs.fsync(args[0] as u32) {
                 Ok(()) => CELL_OK,
                 Err(code) => code,
             };
@@ -1414,11 +1492,49 @@ fn dispatch_hle(
                 Ok(()) => CELL_OK,
                 Err(code) => code,
             };
+            if port == 0 && kernel.rsx.stats.flip_count >= 3550 {
+                let st = kernel.input.get_state(0);
+                if st.digital1 != 0 || st.digital2 != 0 {
+                    static PAD_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if PAD_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                        eprintln!(
+                            "[PAD-PRESS] f={} port=0 d1=0x{:04X} d2=0x{:04X} ret=0x{:X} out=0x{:X}",
+                            kernel.rsx.stats.flip_count, st.digital1, st.digital2, ret, args[1]
+                        );
+                    }
+                }
+            }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
         HleFunction::CellPadGetInfo2 => {
             let ret = hle_pad_get_info2(kernel, args[0], mem);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellPadPeriphGetInfo => {
+            // CellPadPeriphInfo (0xB4 bytes, BE):
+            // +0x00 max_connect, +0x04 now_connect, +0x08 system_info,
+            // +0x0C port_status[7], +0x28 port_setting[7], +0x44 device_capability[7],
+            // +0x60 device_type[7], +0x7C pclass_type[7], +0x98 pclass_profile[7]
+            let addr = args[0] as u32;
+            let ret = if addr == 0 || !mem.is_mapped(addr, 0xB4) {
+                CELL_EFAULT
+            } else {
+                let _ = mem.write_bytes(addr, &[0u8; 0xB4]);
+                let connected = kernel.input.connected_count().max(1);
+                let _ = mem.write_u32(addr, 7); // max_connect
+                let _ = mem.write_u32(addr + 4, connected); // now_connect
+                for port in 0..7usize {
+                    let is_conn = port < 4 && kernel.input.get_state(port).connected;
+                    if is_conn {
+                        let _ = mem.write_u32(addr + 0x0C + (port as u32) * 4, 1); // CELL_PAD_STATUS_CONNECTED
+                        let _ = mem.write_u32(addr + 0x28 + (port as u32) * 4, 0x06); // PRESS_ON | SENSOR_ON
+                        let _ = mem.write_u32(addr + 0x44 + (port as u32) * 4, 0x1F); // Full DualShock 3 capabilities
+                    }
+                }
+                CELL_OK
+            };
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret;
             SyscallOutcome::Continue
         }
@@ -1811,8 +1927,11 @@ fn dispatch_hle(
                 }
             }
             if let Ok(dir_ptr) = u32::try_from(args[3]) {
-                if dir_ptr != 0 && mem.is_mapped(dir_ptr, 16) {
-                    let _ = mem.write_bytes(dir_ptr, b"BLES01863\0");
+                let (tid_str, _) = kernel.game_title_info();
+                let mut tid_bytes = tid_str.as_bytes().to_vec();
+                tid_bytes.push(0);
+                if dir_ptr != 0 && mem.is_mapped(dir_ptr, tid_bytes.len() as u32) {
+                    let _ = mem.write_bytes(dir_ptr, &tid_bytes);
                 }
             }
             kernel.last_game_data_dir = None;
@@ -2108,6 +2227,7 @@ fn dispatch_hle(
             drain_gcm_fifo(kernel, mem);
             let buf_id = u32::from(args[1] as u8);
             let _ = kernel.rsx.flip(mem, buf_id);
+            kernel.on_frame_flip();
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             // Invoke registered cellGcmSetFlipHandler(head=0) callback if set
             if kernel.gcm_flip_handler_opd != 0 && mem.is_mapped(kernel.gcm_flip_handler_opd, 8) {
@@ -2282,12 +2402,17 @@ fn dispatch_hle(
         }
         HleFunction::CellGameGetParamString => {
             // (id, char* buf, u32 bufsize)
-            let s: &[u8] = match args[0] as u32 {
-                100 => b"BLES01863\0",      // CELL_GAME_PARAMID_TITLE_ID
-                101 => b"Rayman Legends\0", // CELL_GAME_PARAMID_TITLE
-                106 => b"01.00\0",          // CELL_GAME_PARAMID_APP_VER
-                _ => b"\0",
+            let (tid_str, title_str) = {
+                let (a, b) = kernel.game_title_info();
+                (a.to_owned(), b.to_owned())
             };
+            let mut s: Vec<u8> = match args[0] as u32 {
+                100 => tid_str.into_bytes(),   // CELL_GAME_PARAMID_TITLE_ID
+                101 => title_str.into_bytes(), // CELL_GAME_PARAMID_TITLE
+                106 => b"01.00".to_vec(),      // CELL_GAME_PARAMID_APP_VER
+                _ => Vec::new(),
+            };
+            s.push(0);
             let max_len = (args[2] as usize).min(s.len());
             if let Ok(dst) = u32::try_from(args[1]) {
                 if dst != 0 && max_len > 0 && mem.is_mapped(dst, max_len as u32) {
@@ -2329,6 +2454,24 @@ fn dispatch_hle(
                     && mem.is_mapped(src_ea, src_len)
                     && mem.is_mapped(dst_ea, dst_len)
                 {
+                    // Defer heavy background EdgeZlib decompression (tid != 1) out of active
+                    // 60 FPS render frames into the free 60 Hz frame-pace idle gap (0 ms frame spike!).
+                    if dst_len >= 16_384
+                        && tid != 1
+                        && kernel.last_flip_draws >= 80
+                        && !kernel.in_idle_io_service
+                        && !kernel.lfq_bypass_tids.remove(&tid)
+                    {
+                        if let Some(th) = kernel.threads.threads.get_mut(&tid) {
+                            th.state.pc = th.state.pc.wrapping_sub(4);
+                        }
+                        let wake_step = kernel.current_step.saturating_add(12_000_000);
+                        kernel.threads.block_current(WaitReason::LwCondTimed {
+                            addr: 0xFFFF_FFFC,
+                            wake_step,
+                        });
+                        return SyscallOutcome::Continue;
+                    }
                     let mut src_data = vec![0u8; src_len as usize];
                     if mem.read_bytes(src_ea, &mut src_data).is_ok() {
                         // Direct raw DMA copy (e.g. UbiArt SPU 64KB chunk upload to RSX VRAM 0xC000_0000+)
@@ -2337,11 +2480,23 @@ fn dispatch_hle(
                         } else {
                             use std::io::Read;
                             let mut out = Vec::with_capacity(dst_len as usize);
-                            let _ = flate2::read::DeflateDecoder::new(&src_data[..])
-                                .read_to_end(&mut out);
-                            if out.is_empty() {
+                            let is_zlib = src_data.len() >= 2
+                                && (src_data[0] & 0x0F) == 8
+                                && (((u16::from(src_data[0]) << 8) | u16::from(src_data[1])) % 31 == 0);
+                            if is_zlib {
                                 let _ = flate2::read::ZlibDecoder::new(&src_data[..])
                                     .read_to_end(&mut out);
+                                if out.is_empty() {
+                                    let _ = flate2::read::DeflateDecoder::new(&src_data[..])
+                                        .read_to_end(&mut out);
+                                }
+                            } else {
+                                let _ = flate2::read::DeflateDecoder::new(&src_data[..])
+                                    .read_to_end(&mut out);
+                                if out.is_empty() {
+                                    let _ = flate2::read::ZlibDecoder::new(&src_data[..])
+                                        .read_to_end(&mut out);
+                                }
                             }
                             if !out.is_empty() {
                                 let write_len = out.len().min(dst_len as usize);
@@ -2351,6 +2506,17 @@ fn dispatch_hle(
                                 let _ = mem.write_bytes(dst_ea, &src_data);
                             }
                         }
+                    }
+                    // After completing one chunk during idle service, yield back so we check remaining
+                    // frame-pace deadline before starting another chunk.
+                    if dst_len >= 16_384 && tid != 1 && kernel.last_flip_draws >= 80 {
+                        kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+                        let wake_step = kernel.current_step.saturating_add(12_000_000);
+                        kernel.threads.block_current(WaitReason::LwCondTimed {
+                            addr: 0xFFFF_FFFC,
+                            wake_step,
+                        });
+                        return SyscallOutcome::Continue;
                     }
                 }
             }
@@ -2397,12 +2563,24 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 0x8061_0703;
             SyscallOutcome::Continue
         }
-        HleFunction::CellSaveDataAutoLoad2 => {
-            // (version, dirName, errDialog, setBuf, funcStat_opd, funcFile_opd, container, userdata)
+        HleFunction::CellSaveDataAutoLoad2 | HleFunction::CellSaveDataUserAutoLoad => {
+            // AutoLoad2/AutoSave2: (version, dirName, errDialog, setBuf, funcStat, funcFile, container, userdata)
+            // UserAutoLoad/UserAutoSave: (version, userId, dirName, errDialog, setBuf, funcStat, funcFile, container, userdata@sp+0x70)
             const SAVEDATA_SCRATCH: u32 = 0x2F93_0000;
-            let func_stat_opd = args[4] as u32;
-            let func_file_opd = args[5] as u32;
-            let userdata = kernel.threads.threads[&tid].state.gpr[10] as u32;
+            let is_user = matches!(func, HleFunction::CellSaveDataUserAutoLoad);
+            let dir_ptr = if is_user { args[2] } else { args[1] };
+            let func_stat_opd = if is_user { args[5] as u32 } else { args[4] as u32 };
+            let func_file_opd = if is_user {
+                kernel.threads.threads[&tid].state.gpr[9] as u32
+            } else {
+                args[5] as u32
+            };
+            let userdata = if is_user {
+                let sp = kernel.threads.threads[&tid].state.gpr[1] as u32;
+                mem.read_u64(sp.wrapping_add(0x70)).unwrap_or(0) as u32
+            } else {
+                kernel.threads.threads[&tid].state.gpr[10] as u32
+            };
             if func_stat_opd != 0 && mem.is_mapped(func_stat_opd, 8) {
                 let opd_pc = mem.read_u32(func_stat_opd).unwrap_or(0);
                 let opd_toc = mem.read_u32(func_stat_opd + 4).unwrap_or(0);
@@ -2415,14 +2593,11 @@ fn dispatch_hle(
                         let _ = mem.map_region(SAVEDATA_SCRATCH, PAGE_SIZE);
                     }
                     let _ = mem.write_bytes(SAVEDATA_SCRATCH, &[0u8; 0x1400]);
-                    // CellSaveDataCBResult @ +0x0000: result(i32)=0, progressBarInc(u32)=0, errNeedSizeKB(i32)=0, invalidMsg(u32)=0, userdata(u32)
                     let _ = mem.write_u32(SAVEDATA_SCRATCH + 16, userdata);
-                    // CellSaveDataStatGet @ +0x0100 (size ~0x670 bytes):
-                    // +0x00: hddFreeSizeKB, +0x04: isNewData, +0x08: dirName[32], +0x650: sysSizeKB
                     let stat_get = SAVEDATA_SCRATCH + 0x0100;
                     let _ = mem.write_u32(stat_get, 10_000_000);
                     let _ = mem.write_u32(stat_get + 4, 1); // isNewData = TRUE
-                    if let Ok(dir_name) = read_guest_cstring(mem, args[1], 31) {
+                    if let Ok(dir_name) = read_guest_cstring(mem, dir_ptr, 31) {
                         let _ = mem.write_bytes(stat_get + 8, dir_name.as_bytes());
                     }
                     let _ = mem.write_u32(stat_get + 0x650, 35); // sysSizeKB
@@ -2433,6 +2608,7 @@ fn dispatch_hle(
                             crate::SaveDataCallState {
                                 orig_lr: t.state.lr,
                                 orig_r2: t.state.gpr[2],
+                                func_stat_opd: 0,
                                 func_file_opd,
                                 scratch: SAVEDATA_SCRATCH,
                                 file_steps: 0,
@@ -2451,9 +2627,522 @@ fn dispatch_hle(
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
         }
+        HleFunction::CellSaveDataListAutoLoad => {
+            // (version, errDialog, setList, setBuf, funcFixed, funcStat, funcFile, container, userdata@sp+0x70)
+            const SAVEDATA_SCRATCH: u32 = 0x2F93_0000;
+            let func_fixed_opd = args[4] as u32;
+            let func_stat_opd = args[5] as u32;
+            let func_file_opd = kernel.threads.threads[&tid].state.gpr[9] as u32;
+            let sp = kernel.threads.threads[&tid].state.gpr[1] as u32;
+            let userdata = mem.read_u64(sp.wrapping_add(0x70)).unwrap_or(0) as u32;
+            if func_fixed_opd != 0 && mem.is_mapped(func_fixed_opd, 8) {
+                let opd_pc = mem.read_u32(func_fixed_opd).unwrap_or(0);
+                let opd_toc = mem.read_u32(func_fixed_opd + 4).unwrap_or(0);
+                let step_stub = kernel
+                    .hle
+                    .lookup_stub_addr("cellSysutil", 0xFFFF_0002)
+                    .unwrap_or(0);
+                if opd_pc != 0 && step_stub != 0 {
+                    if !mem.is_mapped(SAVEDATA_SCRATCH, PAGE_SIZE) {
+                        let _ = mem.map_region(SAVEDATA_SCRATCH, PAGE_SIZE);
+                    }
+                    let _ = mem.write_bytes(SAVEDATA_SCRATCH, &[0u8; 0x1400]);
+                    let _ = mem.write_u32(SAVEDATA_SCRATCH + 16, userdata);
+                    // CellSaveDataListGet at +0x0040: { dirNum=0, dirListNum=0, dirList=0 }
+                    let list_get = SAVEDATA_SCRATCH + 0x0040;
+                    // CellSaveDataFixedSet at +0x0080: { dirName, newData, option }
+                    let fixed_set = SAVEDATA_SCRATCH + 0x0080;
+                    if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                        kernel.savedata_active.insert(
+                            tid,
+                            crate::SaveDataCallState {
+                                orig_lr: t.state.lr,
+                                orig_r2: t.state.gpr[2],
+                                func_stat_opd,
+                                func_file_opd,
+                                scratch: SAVEDATA_SCRATCH,
+                                file_steps: 0,
+                            },
+                        );
+                        t.state.gpr[3] = u64::from(SAVEDATA_SCRATCH);
+                        t.state.gpr[4] = u64::from(list_get);
+                        t.state.gpr[5] = u64::from(fixed_set);
+                        t.state.gpr[2] = u64::from(opd_toc);
+                        t.state.lr = u64::from(step_stub);
+                        t.state.pc = u64::from(opd_pc);
+                    }
+                    return SyscallOutcome::Continue;
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellRtcGetCurrentClock => {
+            let dst = args[0] as u32;
+            if dst != 0 && mem.is_mapped(dst, 16) {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let total_s = secs.as_secs();
+                let _ = mem.write_u16(dst, 2026);
+                let _ = mem.write_u16(dst + 2, 12);
+                let _ = mem.write_u16(dst + 4, 22);
+                let _ = mem.write_u16(dst + 6, ((total_s / 3600) % 24) as u16);
+                let _ = mem.write_u16(dst + 8, ((total_s / 60) % 60) as u16);
+                let _ = mem.write_u16(dst + 10, (total_s % 60) as u16);
+                let _ = mem.write_u32(dst + 12, secs.subsec_micros());
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellRtcGetTimeT => {
+            let out = args[1] as u32;
+            if out != 0 && mem.is_mapped(out, 8) {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let _ = mem.write_u64(out, secs);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmGetTimeStamp => {
+            let ns = kernel.current_step.wrapping_mul(12);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ns;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursGetWorkloadInfo => {
+            let spurs = args[0] as u32;
+            let wid = args[1] as u32;
+            let info_ptr = args[2] as u32;
+            if info_ptr != 0 && mem.is_mapped(info_ptr, 0x28) {
+                let _ = mem.write_bytes(info_ptr, &[0u8; 0x28]);
+                if let Some((pm, size, data, _)) = kernel.spurs_workloads.get(&(spurs, wid)) {
+                    let _ = mem.write_u32(info_ptr + 0x08, *pm);
+                    let _ = mem.write_u32(info_ptr + 0x0C, *size);
+                    let _ = mem.write_u64(info_ptr + 0x10, *data);
+                }
+                let _ = mem.write_u8(info_ptr + 0x19, 2); // CELL_SPURS_WKL_STATE_RUNNABLE
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellNetCtlNetStartDialogLoadAsync => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 0x8013_0104; // CELL_NET_CTL_ERROR_DIALOG_CANCELED
+            SyscallOutcome::Continue
+        }
+        HleFunction::SceNpManagerGetStatus => {
+            let status_ptr = args[0] as u32;
+            if status_ptr != 0 && mem.is_mapped(status_ptr, 4) {
+                let _ = mem.write_u32(status_ptr, (-1i32) as u32); // SCE_NP_MANAGER_STATUS_OFFLINE
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysNetErrnoLoc => {
+            const NET_ERRNO_ADDR: u32 = 0x2F94_0000;
+            if !mem.is_mapped(NET_ERRNO_ADDR, PAGE_SIZE) {
+                let _ = mem.map_region(NET_ERRNO_ADDR, PAGE_SIZE);
+            }
+            let _ = mem.write_u32(NET_ERRNO_ADDR, 35); // SYS_NET_EWOULDBLOCK
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = u64::from(NET_ERRNO_ADDR);
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysNetRecvFrom => {
+            let s = args[0] as i32;
+            let buf_ptr = args[1] as u32;
+            let len = args[2] as usize;
+            let from_ptr = args[4] as u32;
+            let fromlen_ptr = args[5] as u32;
+            let ret: i64 = if let Some(pkt) = kernel.net_sockets.get_mut(&s).and_then(|sk| sk.rx_queue.pop_front()) {
+                let (payload, src_addr) = pkt;
+                let n = payload.len().min(len);
+                if n > 0 && buf_ptr != 0 && mem.is_mapped(buf_ptr, n as u32) {
+                    let _ = mem.write_bytes(buf_ptr, &payload[..n]);
+                }
+                if from_ptr != 0 && mem.is_mapped(from_ptr, 16) {
+                    let _ = mem.write_bytes(from_ptr, &src_addr);
+                }
+                if fromlen_ptr != 0 && mem.is_mapped(fromlen_ptr, 4) {
+                    let _ = mem.write_u32(fromlen_ptr, 16);
+                }
+                n as i64
+            } else {
+                -1
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = ret as u64;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SceNpUtilCmpNpId => {
+            let np1 = args[0] as u32;
+            let np2 = args[1] as u32;
+            let res: i32 = if np1 == 0 || np2 == 0 || !mem.is_mapped(np1, 36) || !mem.is_mapped(np2, 36) {
+                0x8002_AB02u32 as i32 // SCE_NP_UTIL_ERROR_INVALID_ARGUMENT
+            } else {
+                let mut b1 = [0u8; 16];
+                let mut b2 = [0u8; 16];
+                for i in 0..16 {
+                    b1[i] = mem.read_u8(np1 + i as u32).unwrap_or(0);
+                    b2[i] = mem.read_u8(np2 + i as u32).unwrap_or(0);
+                }
+                if b1[0] == 0 || b2[0] == 0 {
+                    0x8002_AB06u32 as i32 // SCE_NP_UTIL_ERROR_INVALID_NPID
+                } else {
+                    let mut cmp = 0i32;
+                    for i in 0..16 {
+                        let c1 = b1[i].to_ascii_lowercase();
+                        let c2 = b2[i].to_ascii_lowercase();
+                        if c1 != c2 {
+                            cmp = if c1 < c2 { -1 } else { 1 };
+                            break;
+                        }
+                        if c1 == 0 {
+                            break;
+                        }
+                    }
+                    cmp
+                }
+            };
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = res as i64 as u64;
+            if std::env::var_os("CELLFORGE_TRACE_NP").is_some() {
+                let (lr, sp) = kernel.threads.threads.get(&tid).map(|t| (t.state.lr as u32, t.state.gpr[1] as u32)).unwrap_or((0, 0));
+                let caller_lr = if lr == 0x00D1_38B0 || lr == 0x0002_6C9C {
+                    mem.read_u64(sp.wrapping_add(160)).unwrap_or(0) as u32
+                } else {
+                    lr
+                };
+                let caller_sp = if lr == 0x00D1_38B0 || lr == 0x0002_6C9C {
+                    sp.wrapping_add(144)
+                } else {
+                    sp
+                };
+                if (0x002B_0168..=0x002B_0B00).contains(&caller_lr) {
+                    let s1 = read_guest_cstring(mem, u64::from(np1), 32).unwrap_or_default();
+                    let s2 = read_guest_cstring(mem, u64::from(np2), 32).unwrap_or_default();
+                    let res_ptr = mem.read_u32(caller_sp.wrapping_add(284)).unwrap_or(0);
+                    let st61 = if res_ptr != 0 { mem.read_u8(res_ptr.wrapping_add(61)).unwrap_or(0xFF) } else { 0xFF };
+                    let r21 = kernel.threads.threads.get(&tid).map(|t| t.state.gpr[21] as u32).unwrap_or(0);
+                    let r21_ptr = if r21 != 0 { mem.read_u32(r21).unwrap_or(0) } else { 0 };
+                    let r21_cnt = if r21 != 0 { mem.read_u32(r21.wrapping_add(4)).unwrap_or(0xFFFF) } else { 0xFFFF };
+                    let f60 = if r21_ptr != 0 { mem.read_u32(r21_ptr.wrapping_add(60)).unwrap_or(0xDEAD) } else { 0xDEAD };
+                    let f80 = if r21_ptr != 0 { mem.read_u32(r21_ptr.wrapping_add(80)).unwrap_or(0xDEAD) } else { 0xDEAD };
+                    let f84 = if r21_ptr != 0 { mem.read_u32(r21_ptr.wrapping_add(84)).unwrap_or(0xDEAD) } else { 0xDEAD };
+                    eprintln!("[NP-CMP tid={tid} clr=0x{caller_lr:08X}] '{s1}' vs '{s2}' -> {res} (sp284=0x{res_ptr:08X} st61={st61} r21_cnt={r21_cnt} f60=0x{f60:08X} f80={f80} f84={f84})");
+                }
+            }
+            // Throttle background PSN polling threads ONLY when they hold NO lwmutexes
+            // (so game host thread never times out tid=1 on 0xEE34F8 and stays alive!).
+            if tid != 1 && !kernel.lwmutex_owners.values().any(|&(owner, _)| owner == tid) {
+                static NP_CMP_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if (NP_CMP_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 63) == 63 {
+                    let has_other_active = kernel.threads.threads.iter().any(|(&other_tid, t)| {
+                        other_tid != tid
+                            && matches!(
+                                t.status,
+                                ThreadStatus::Ready | ThreadStatus::Blocked(WaitReason::LwCondTimed { .. })
+                            )
+                    });
+                    if has_other_active {
+                        kernel.threads.block_current(WaitReason::LwCondTimed {
+                            addr: 0xFFFF_FFFD,
+                            wake_step: kernel.current_step.saturating_add(500_000),
+                        });
+                    }
+                }
+            }
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellNetCtlGetState => {
+            let state_ptr = args[0] as u32;
+            if state_ptr != 0 && mem.is_mapped(state_ptr, 4) {
+                let _ = mem.write_u32(state_ptr, 0); // CELL_NET_CTL_STATE_Disconnected
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellNetCtlGetInfo => {
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = 0x8013_0108; // CELL_NET_CTL_ERROR_NOT_AVAIL
+            SyscallOutcome::Continue
+        }
+        HleFunction::SceNpManagerGetNpId => {
+            let npid_ptr = args[0] as u32;
+            if npid_ptr != 0 && mem.is_mapped(npid_ptr, 36) {
+                let _ = mem.write_bytes(npid_ptr, &[0u8; 36]);
+                let _ = mem.write_bytes(npid_ptr, b"CellForge");
+                let _ = mem.write_u8(npid_ptr + 20, 1); // opt[0] non-zero
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysNetSocket => {
+            let fd = (3..1024i32)
+                .find(|f| !kernel.net_sockets.contains_key(f))
+                .unwrap_or_else(|| {
+                    let f = kernel.next_sock_fd;
+                    kernel.next_sock_fd += 1;
+                    f
+                });
+            kernel.net_sockets.insert(fd, crate::NetSocket::default());
+            if std::env::var_os("CELLFORGE_TRACE_NET").is_some() {
+                eprintln!("[NET tid={tid}] socket() -> fd={fd}");
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = fd as i64 as u64;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysNetBind => {
+            let s = args[0] as i32;
+            let addr_ptr = args[1] as u32;
+            let mut port = 0u16;
+            if addr_ptr != 0 && mem.is_mapped(addr_ptr, 8) {
+                port = mem.read_u16(addr_ptr + 2).unwrap_or(0);
+            }
+            if let Some(sk) = kernel.net_sockets.get_mut(&s) {
+                sk.bound_port = port;
+            }
+            if std::env::var_os("CELLFORGE_TRACE_NET").is_some() {
+                eprintln!("[NET tid={tid}] bind(fd={s}, port={port})");
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysNetSendTo => {
+            let s = args[0] as i32;
+            let buf_ptr = args[1] as u32;
+            let len = (args[2] as usize).min(65536);
+            let to_ptr = args[4] as u32;
+            let mut payload = vec![0u8; len];
+            if len > 0 && buf_ptr != 0 && mem.is_mapped(buf_ptr, len as u32) {
+                let _ = mem.read_bytes(buf_ptr, &mut payload);
+            }
+            let mut dst_sa = [0u8; 16];
+            if to_ptr != 0 && mem.is_mapped(to_ptr, 16) {
+                let _ = mem.read_bytes(to_ptr, &mut dst_sa);
+            }
+            let dst_port = u16::from_be_bytes([dst_sa[2], dst_sa[3]]);
+            let dst_ip = u32::from_be_bytes([dst_sa[4], dst_sa[5], dst_sa[6], dst_sa[7]]);
+            if std::env::var_os("CELLFORGE_TRACE_NET").is_some() {
+                static SEND_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SEND_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("[NET tid={tid}] sendto(fd={s}, len={len}, ip=0x{dst_ip:08X}, port={dst_port})");
+                }
+            }
+            if dst_ip == 0x7F00_0001 || dst_ip == 0 {
+                let sender_port = kernel.net_sockets.get(&s).map(|sk| sk.bound_port).unwrap_or(0);
+                let mut src_sa = dst_sa;
+                src_sa[0] = 16;
+                src_sa[1] = 2; // AF_INET
+                let sp = if sender_port != 0 { sender_port } else { dst_port };
+                src_sa[2..4].copy_from_slice(&sp.to_be_bytes());
+                src_sa[4..8].copy_from_slice(&0x7F00_0001u32.to_be_bytes());
+                let target_fd = kernel
+                    .net_sockets
+                    .iter()
+                    .find(|(_, sk)| dst_port != 0 && sk.bound_port == dst_port)
+                    .map(|(&fd, _)| fd)
+                    .unwrap_or(s);
+                if let Some(sk) = kernel.net_sockets.get_mut(&target_fd) {
+                    if sk.rx_queue.len() < 256 {
+                        sk.rx_queue.push_back((payload, src_sa));
+                    }
+                }
+                // Immediately wake any thread waiting in SysNetSocketSelect so loopback RPCs have 0 latency!
+                let to_wake: Vec<u64> = kernel
+                    .threads
+                    .threads
+                    .iter()
+                    .filter(|(_, t)| {
+                        matches!(
+                            t.status,
+                            ThreadStatus::Blocked(WaitReason::LwCondTimed { addr: 0xFFFF_FFFD, .. })
+                        )
+                    })
+                    .map(|(&id, _)| id)
+                    .collect();
+                for wtid in to_wake {
+                    kernel.threads.wake(wtid);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = len as u64;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysNetSocketSelect => {
+            let nfds = (args[0] as usize).min(1024);
+            let readfds_ptr = args[1] as u32;
+            let writefds_ptr = args[2] as u32;
+            let exceptfds_ptr = args[3] as u32;
+            let mut ready = 0u32;
+            if readfds_ptr != 0 && mem.is_mapped(readfds_ptr, 128) {
+                let mut out_bits = [0u32; 32];
+                for fd in 0..nfds {
+                    let word_idx = fd / 32;
+                    let bit = 1u32 << (fd % 32);
+                    let w = mem.read_u32(readfds_ptr + (word_idx as u32) * 4).unwrap_or(0);
+                    if (w & bit) != 0 {
+                        let has_data = kernel
+                            .net_sockets
+                            .get(&(fd as i32))
+                            .is_some_and(|sk| !sk.rx_queue.is_empty());
+                        if has_data {
+                            out_bits[word_idx] |= bit;
+                            ready += 1;
+                        }
+                    }
+                }
+                for (i, &w) in out_bits.iter().enumerate() {
+                    let _ = mem.write_u32(readfds_ptr + (i as u32) * 4, w);
+                }
+            }
+            if writefds_ptr != 0 && mem.is_mapped(writefds_ptr, 128) {
+                let mut out_bits = [0u32; 32];
+                for fd in 0..nfds {
+                    let word_idx = fd / 32;
+                    let bit = 1u32 << (fd % 32);
+                    let w = mem.read_u32(writefds_ptr + (word_idx as u32) * 4).unwrap_or(0);
+                    if (w & bit) != 0 && kernel.net_sockets.contains_key(&(fd as i32)) {
+                        out_bits[word_idx] |= bit;
+                        ready += 1;
+                    }
+                }
+                for (i, &w) in out_bits.iter().enumerate() {
+                    let _ = mem.write_u32(writefds_ptr + (i as u32) * 4, w);
+                }
+            }
+            if exceptfds_ptr != 0 && mem.is_mapped(exceptfds_ptr, 128) {
+                for i in 0..32u32 {
+                    let _ = mem.write_u32(exceptfds_ptr + i * 4, 0);
+                }
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = u64::from(ready);
+            // When no socket is ready, honor select() blocking timeout so networking threads
+            // (e.g. LBP3 PSN poller tid=24) don't spin at 90% CPU in a tight lock/select/unlock loop.
+            if ready == 0 {
+                let has_other_active = kernel.threads.threads.iter().any(|(&other_tid, t)| {
+                    other_tid != tid
+                        && matches!(
+                            t.status,
+                            ThreadStatus::Ready | ThreadStatus::Blocked(WaitReason::LwCondTimed { .. })
+                        )
+                });
+                if has_other_active {
+                    kernel.threads.block_current(WaitReason::LwCondTimed {
+                        addr: 0xFFFF_FFFD,
+                        wake_step: kernel.current_step.saturating_add(2_000_000),
+                    });
+                } else {
+                    kernel.threads.yield_current();
+                }
+            }
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysNetSocketClose => {
+            let s = args[0] as i32;
+            kernel.net_sockets.remove(&s);
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::SysSpuImageImport => {
+            let img_ptr = args[0] as u32;
+            let src_ptr = args[1] as u32;
+            let mut segs_out: Vec<(u32, u32, u32, u64)> = Vec::new();
+            let mut entry_point = 0u32;
+            if src_ptr != 0 && mem.is_mapped(src_ptr, 52) {
+                let mut hdr = [0u8; 52];
+                if mem.read_bytes(src_ptr, &mut hdr).is_ok() && &hdr[0..4] == b"\x7FELF" {
+                    entry_point = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+                    let phoff = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+                    let phentsize = u16::from_be_bytes([hdr[42], hdr[43]]) as u32;
+                    let phnum = u16::from_be_bytes([hdr[44], hdr[45]]) as u32;
+                    for i in 0..phnum.min(32) {
+                        let poff = src_ptr.wrapping_add(phoff).wrapping_add(i * phentsize);
+                        let mut ph = [0u8; 32];
+                        if mem.is_mapped(poff, 32) && mem.read_bytes(poff, &mut ph).is_ok() {
+                            let p_type = u32::from_be_bytes([ph[0], ph[1], ph[2], ph[3]]);
+                            if p_type == 1 {
+                                let p_offset = u32::from_be_bytes([ph[4], ph[5], ph[6], ph[7]]);
+                                let p_vaddr = u32::from_be_bytes([ph[8], ph[9], ph[10], ph[11]]);
+                                let p_filesz = u32::from_be_bytes([ph[16], ph[17], ph[18], ph[19]]);
+                                let p_memsz = u32::from_be_bytes([ph[20], ph[21], ph[22], ph[23]]);
+                                if p_filesz > 0 {
+                                    segs_out.push((
+                                        1, // SYS_SPU_SEGMENT_TYPE_COPY
+                                        p_vaddr,
+                                        p_filesz,
+                                        u64::from(src_ptr.wrapping_add(p_offset)),
+                                    ));
+                                }
+                                if p_memsz > p_filesz {
+                                    segs_out.push((
+                                        2, // SYS_SPU_SEGMENT_TYPE_FILL
+                                        p_vaddr.wrapping_add(p_filesz),
+                                        p_memsz - p_filesz,
+                                        0,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let segs_bytes = ((segs_out.len() * 24).max(24) as u32 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            let segs_addr = kernel.next_alloc;
+            kernel.next_alloc = kernel.next_alloc.wrapping_add(segs_bytes);
+            let _ = mem.map_region(segs_addr, segs_bytes);
+            for (idx, &(stype, ls_start, size, src)) in segs_out.iter().enumerate() {
+                let a = segs_addr + (idx as u32) * 24;
+                let _ = mem.write_u32(a, stype);
+                let _ = mem.write_u32(a + 4, ls_start);
+                let _ = mem.write_u32(a + 8, size);
+                let _ = mem.write_u32(a + 12, 0);
+                let _ = mem.write_u64(a + 16, src);
+            }
+            if img_ptr != 0 && mem.is_mapped(img_ptr, 16) {
+                let _ = mem.write_u32(img_ptr, 1); // SYS_SPU_IMAGE_TYPE_USER
+                let _ = mem.write_u32(img_ptr + 4, entry_point);
+                let _ = mem.write_u32(img_ptr + 8, segs_addr);
+                let _ = mem.write_u32(img_ptr + 12, segs_out.len() as u32);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
         HleFunction::CellSaveDataStep => {
             if let Some(mut st) = kernel.savedata_active.remove(&tid) {
                 let cb_res = mem.read_u32(st.scratch).unwrap_or(1) as i32;
+                // Phase 1 -> Phase 2 for ListAutoLoad: after funcFixed returns OK_NEXT (0), invoke funcStat
+                if cb_res == 0 && st.func_stat_opd != 0 && mem.is_mapped(st.func_stat_opd, 8) {
+                    let opd_pc = mem.read_u32(st.func_stat_opd).unwrap_or(0);
+                    let opd_toc = mem.read_u32(st.func_stat_opd + 4).unwrap_or(0);
+                    let step_stub = kernel
+                        .hle
+                        .lookup_stub_addr("cellSysutil", 0xFFFF_0002)
+                        .unwrap_or(0);
+                    if opd_pc != 0 && step_stub != 0 {
+                        let fixed_set = st.scratch + 0x0080;
+                        let dir_ptr = mem.read_u32(fixed_set).unwrap_or(0);
+                        let stat_get = st.scratch + 0x0100;
+                        let stat_set = st.scratch + 0x0900;
+                        let _ = mem.write_u32(stat_get, 10_000_000);
+                        let _ = mem.write_u32(stat_get + 4, 1); // isNewData = TRUE
+                        if dir_ptr != 0 {
+                            if let Ok(dir_name) = read_guest_cstring(mem, u64::from(dir_ptr), 31) {
+                                let _ = mem.write_bytes(stat_get + 8, dir_name.as_bytes());
+                            }
+                        }
+                        let _ = mem.write_u32(stat_get + 0x650, 35);
+                        let scratch = st.scratch;
+                        st.func_stat_opd = 0;
+                        kernel.savedata_active.insert(tid, st);
+                        if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                            t.state.gpr[3] = u64::from(scratch);
+                            t.state.gpr[4] = u64::from(stat_get);
+                            t.state.gpr[5] = u64::from(stat_set);
+                            t.state.gpr[2] = u64::from(opd_toc);
+                            t.state.lr = u64::from(step_stub);
+                            t.state.pc = u64::from(opd_pc);
+                        }
+                        return SyscallOutcome::Continue;
+                    }
+                }
                 let file_get = st.scratch + 0x1100;
                 let file_set = st.scratch + 0x1200;
                 if cb_res == 0
@@ -2595,6 +3284,10 @@ fn dispatch_hle(
             // cellSpursCreateTaskset(spurs, taskset, args, priority, maxContention)
             let taskset = args[1] as u32;
             let ts_args = args[2];
+            if taskset != 0 && mem.is_mapped(taskset, 0x80) {
+                let _ = mem.write_bytes(taskset, &[0u8; 0x80]);
+                let _ = mem.write_u64(taskset + 0x60, u64::from(taskset));
+            }
             kernel.spurs_tasksets.insert(taskset, (ts_args, 0));
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
@@ -2604,6 +3297,10 @@ fn dispatch_hle(
             let taskset = args[1] as u32;
             let attr = args[2] as u32;
             let ts_args = kernel.spurs_taskset_attrs.get(&attr).copied().unwrap_or(0);
+            if taskset != 0 && mem.is_mapped(taskset, 0x80) {
+                let _ = mem.write_bytes(taskset, &[0u8; 0x80]);
+                let _ = mem.write_u64(taskset + 0x60, u64::from(taskset));
+            }
             kernel.spurs_tasksets.insert(taskset, (ts_args, 0));
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
@@ -2623,10 +3320,10 @@ fn dispatch_hle(
             if id_out != 0 && mem.is_mapped(id_out, 4) {
                 let _ = mem.write_u32(id_out, task_id);
             }
-            if let Some(mut task) = load_spurs_task(mem, taskset, task_id, elf_ea, ts_args, arg_ptr) {
+            if let Some(mut task) = load_spurs_task(mem, taskset, task_id, elf_ea, ts_args, arg_ptr, false) {
                 if let Some(arc_mem) = kernel.spurs_async_mem.as_ref().cloned() {
                     if let Some(spu_box) = task.spu.take() {
-                        task.async_worker = Some(spawn_spurs_async_worker(spu_box, arc_mem, task_id));
+                        task.async_worker = Some(spawn_spurs_async_worker(spu_box, arc_mem, taskset, task_id, true));
                     }
                 }
                 kernel.spurs_tasks.insert((taskset, task_id), task);
@@ -2638,6 +3335,12 @@ fn dispatch_hle(
             // _cellSpursSendSignal(taskset, idTask)
             let taskset = args[0] as u32;
             let task_id = args[1] as u32;
+            if taskset == 0x27BA_9580 {
+                static SS_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SS_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                    eprintln!("[SPURS-SIG] sendSignal ts=0x{taskset:08X} id={task_id}");
+                }
+            }
             let mut dispatched_async = false;
             if let Some(task) = kernel.spurs_tasks.get_mut(&(taskset, task_id)) {
                 if let Some(worker) = &task.async_worker {
@@ -2672,10 +3375,21 @@ fn dispatch_hle(
             SyscallOutcome::Continue
         }
         HleFunction::CellSpursEventFlagInitialize => {
-            // _cellSpursEventFlagInitialize(spurs, flag, clearMode, direction)
-            let flag = args[1] as u32;
-            if flag != 0 && mem.is_mapped(flag, 16) {
-                let _ = mem.write_bytes(flag, &[0u8; 16]);
+            // Support both 4-arg `_cellSpursEventFlagInitialize(spurs, flag, clearMode, direction)`
+            // and 5-arg `_cellSpursEventFlagInitializeIWL(spurs, taskset, flag, clearMode, direction)`.
+            let spurs = args[0] as u32;
+            let (taskset, flag, clear_mode, direction) =
+                if args[2] >= 0x10000 && mem.is_mapped(args[2] as u32, 128) {
+                    (args[1] as u32, args[2] as u32, args[3] as u8, args[4] as u8)
+                } else {
+                    (0u32, args[1] as u32, args[2] as u8, args[3] as u8)
+                };
+            if flag != 0 && mem.is_mapped(flag, 128) {
+                let _ = mem.write_bytes(flag, &[0u8; 128]);
+                let _ = mem.write_u8(flag + 0x0E, direction);
+                let _ = mem.write_u8(flag + 0x0F, clear_mode);
+                let addr = if taskset != 0 { taskset } else { spurs };
+                let _ = mem.write_u64(flag + 0x30, u64::from(addr));
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
             SyscallOutcome::Continue
@@ -2687,9 +3401,77 @@ fn dispatch_hle(
             if !kernel.spurs_tasks.is_empty() {
                 poll_spurs_tasks(kernel, mem);
             }
-            if flag != 0 && mask_ptr != 0 && mem.is_mapped(flag, 4) && mem.is_mapped(mask_ptr, 2) {
-                let cur = mem.read_u16(flag).unwrap_or(0);
+            if flag != 0 && mask_ptr != 0 && mem.is_mapped(flag, 0x38) && mem.is_mapped(mask_ptr, 2) {
                 let wanted = mem.read_u16(mask_ptr).unwrap_or(0);
+                let mut cur = mem.read_u16(flag).unwrap_or(0);
+                if (cur & wanted) == 0 {
+                    // Wait for the owning SPURS 1.x async SPU worker (if busy) to finish its
+                    // current DMA/event-flag batch so PPU never races ahead of SPU audio/MP3 decode.
+                    // If another PPU thread (e.g. main render thread tid=1) is Ready, yield this
+                    // thread and re-execute the syscall instead of stalling the whole PPU scheduler!
+                    let owner_ts = mem.read_u64(flag + 0x30).unwrap_or(0) as u32;
+                    let mut worker_busy = false;
+                    for task in kernel.spurs_tasks.values() {
+                        if task.spurs2 {
+                            continue;
+                        }
+                        if owner_ts != 0 && task.taskset != owner_ts {
+                            continue;
+                        }
+                        if let Some(worker) = &task.async_worker {
+                            let ctrl = worker.ctrl.0.lock().unwrap();
+                            if (ctrl.busy || ctrl.pending_signals > 0) && !ctrl.shutdown {
+                                worker_busy = true;
+                                break;
+                            }
+                        }
+                    }
+                    if worker_busy {
+                        let other_runnable_or_timed = kernel.threads.threads.iter().any(|(&id, t)| {
+                            id != tid
+                                && matches!(
+                                    t.status,
+                                    ThreadStatus::Ready
+                                        | ThreadStatus::Blocked(WaitReason::LwCondTimed { .. })
+                                        | ThreadStatus::Blocked(WaitReason::SemaphoreTimed { .. })
+                                        | ThreadStatus::Blocked(WaitReason::MutexTimed { .. })
+                                )
+                        });
+                        if other_runnable_or_timed {
+                            if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                                t.state.pc = t.state.pc.wrapping_sub(4);
+                                t.status = ThreadStatus::Blocked(WaitReason::LwCondTimed {
+                                    addr: 0xFFFF_FFFE,
+                                    wake_step: kernel.current_step.saturating_add(65_536),
+                                });
+                            }
+                            kernel.threads.yield_current();
+                            return SyscallOutcome::Continue;
+                        }
+                        // No other PPU thread can run: wait briefly on the SPU worker condvar.
+                        for task in kernel.spurs_tasks.values() {
+                            if task.spurs2 {
+                                continue;
+                            }
+                            if owner_ts != 0 && task.taskset != owner_ts {
+                                continue;
+                            }
+                            if let Some(worker) = &task.async_worker {
+                                let mut ctrl = worker.ctrl.0.lock().unwrap();
+                                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+                                while (ctrl.busy || ctrl.pending_signals > 0) && !ctrl.shutdown {
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (g, _) = worker.ctrl.1.wait_timeout(ctrl, deadline - now).unwrap();
+                                    ctrl = g;
+                                }
+                            }
+                        }
+                        cur = mem.read_u16(flag).unwrap_or(0);
+                    }
+                }
                 let matched = cur & wanted;
                 if matched != 0 {
                     let _ = mem.write_u16(mask_ptr, matched);
@@ -2697,6 +3479,146 @@ fn dispatch_hle(
                 }
             }
             kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursEventFlagSet => {
+            // cellSpursEventFlagSet(flag, flagBits)
+            let flag = args[0] as u32;
+            let bits = args[1] as u16;
+            let mut owner_ts = 0u32;
+            if flag != 0 && mem.is_mapped(flag, 0x38) {
+                let cur = mem.read_u16(flag).unwrap_or(0);
+                let _ = mem.write_u16(flag, cur | bits);
+                owner_ts = mem.read_u64(flag + 0x30).unwrap_or(0) as u32;
+            }
+            if owner_ts != 0 {
+                for task in kernel.spurs_tasks.values() {
+                    if !task.spurs2 || task.taskset != owner_ts {
+                        continue;
+                    }
+                    if let Some(worker) = &task.async_worker {
+                        let mut ctrl = worker.ctrl.0.lock().unwrap();
+                        if !ctrl.shutdown {
+                            if ctrl.pending_signals == 0 {
+                                ctrl.pending_signals = 1;
+                            }
+                            ctrl.busy = true;
+                            worker.ctrl.1.notify_all();
+                        }
+                    }
+                }
+            }
+            if !kernel.spurs_tasks.is_empty() {
+                poll_spurs_tasks(kernel, mem);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursTaskAttributeInitialize => {
+            // _cellSpursTaskAttributeInitialize(attr, revision, sdkVersion, eaElf, saveConfig, argument)
+            let attr = args[0] as u32;
+            let elf_ea = args[3] as u32;
+            let arg_ptr = args[5] as u32;
+            if attr != 0 {
+                kernel.spurs_task_attrs.insert(attr, (elf_ea, arg_ptr));
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursCreateTaskWithAttribute => {
+            // cellSpursCreateTaskWithAttribute(taskset, *idTask, attr)
+            let taskset = args[0] as u32;
+            let id_out = args[1] as u32;
+            let attr = args[2] as u32;
+            let (elf_ea, arg_ptr) = kernel.spurs_task_attrs.get(&attr).copied().unwrap_or((0, 0));
+            let (ts_args, task_id) = {
+                let entry = kernel.spurs_tasksets.entry(taskset).or_insert((0, 0));
+                let id = entry.1;
+                entry.1 += 1;
+                (entry.0, id)
+            };
+            if id_out != 0 && mem.is_mapped(id_out, 4) {
+                let _ = mem.write_u32(id_out, task_id);
+            }
+            if taskset != 0 && task_id < 128 && mem.is_mapped(taskset, 0x80) {
+                let word_addr = taskset + 0x30 + (task_id / 32) * 4;
+                let bit = 0x8000_0000u32 >> (task_id & 31);
+                let cur = mem.read_u32(word_addr).unwrap_or(0);
+                let _ = mem.write_u32(word_addr, cur | bit);
+            }
+            eprintln!(
+                "[SPURS-TASK] createWithAttr ts=0x{taskset:08X} id={task_id} elf=0x{elf_ea:08X} arg=0x{arg_ptr:08X}"
+            );
+            if let Some(mut task) = load_spurs_task(mem, taskset, task_id, elf_ea, ts_args, arg_ptr, true) {
+                if let Some(arc_mem) = kernel.spurs_async_mem.as_ref().cloned() {
+                    if let Some(spu_box) = task.spu.take() {
+                        let worker = spawn_spurs_async_worker(spu_box, arc_mem, taskset, task_id, false);
+                        {
+                            let mut ctrl = worker.ctrl.0.lock().unwrap();
+                            ctrl.pending_signals = 1;
+                            ctrl.busy = true;
+                            worker.ctrl.1.notify_all();
+                        }
+                        task.async_worker = Some(worker);
+                    }
+                }
+                kernel.spurs_tasks.insert((taskset, task_id), task);
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellSpursBarrierInitialize => {
+            // cellSpursBarrierInitialize(taskset, barrier, total)
+            // CellSpursBarrier layout: +0x00 count(u32), +0x04 total(u32), +0x10 wait_list(u128), +0x20 notify_list(u128), +0x30 taskset(u64)
+            let taskset = args[0] as u32;
+            let barrier = args[1] as u32;
+            let total = args[2] as u32;
+            if barrier != 0 && mem.is_mapped(barrier, 128) {
+                let _ = mem.write_bytes(barrier, &[0u8; 128]);
+                let _ = mem.write_u32(barrier + 0x04, total);
+                let _ = mem.write_u64(barrier + 0x30, u64::from(taskset));
+            }
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmSetUserHandler => {
+            kernel.gcm_user_handler_opd = args[0] as u32;
+            kernel.threads.threads.get_mut(&tid).unwrap().state.gpr[3] = CELL_OK;
+            SyscallOutcome::Continue
+        }
+        HleFunction::CellGcmUserHandlerReturn => {
+            if let Some(cause) = kernel.rsx.pending_user_commands.pop_front() {
+                if kernel.gcm_user_handler_opd != 0 && mem.is_mapped(kernel.gcm_user_handler_opd, 8) {
+                    let opd_pc = mem.read_u32(kernel.gcm_user_handler_opd).unwrap_or(0);
+                    let opd_toc = mem.read_u32(kernel.gcm_user_handler_opd + 4).unwrap_or(0);
+                    let ret_stub = kernel
+                        .hle
+                        .lookup_stub_addr("cellGcmSys", 0xFFFF_0004)
+                        .unwrap_or(0);
+                    if opd_pc != 0 && ret_stub != 0 {
+                        if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                            t.state.gpr[3] = u64::from(cause);
+                            t.state.gpr[2] = u64::from(opd_toc);
+                            t.state.lr = u64::from(ret_stub);
+                            t.state.pc = u64::from(opd_pc);
+                            return SyscallOutcome::Continue;
+                        }
+                    }
+                }
+            }
+            if let Some(t) = kernel.threads.threads.get_mut(&tid) {
+                t.status = ThreadStatus::Exited(0);
+            }
+            if kernel.gcm_user_handler_tid == Some(tid) {
+                kernel.gcm_user_handler_tid = None;
+            }
+            // Reap previous exited user-handler threads so the thread table doesn't grow unbounded.
+            kernel.threads.threads.retain(|&id, t| {
+                id == tid
+                    || !matches!(t.status, ThreadStatus::Exited(0))
+                    || t.stack_addr != kernel.gcm_user_handler_stack
+                    || kernel.gcm_user_handler_stack == 0
+            });
             SyscallOutcome::Continue
         }
     }
@@ -2864,15 +3786,29 @@ fn run_spurs_spu_job(mem: &MemoryBus, job_ea: u32, jc: u32, flip: u64) {
     spu.gpr[4] = [desc_ls, 0, 0, 0];
     spu.pc = JOB_BASE + entry_off;
 
-    let (steps, reason, detail) = match spu_jit.run_batch(spu, mem, MAX_SPU_STEPS as usize, false) {
+    let use_interp = std::env::var_os("CELLFORGE_SPU_INTERP").is_some();
+    let res = if use_interp {
+        SpuInterpreter.run_batch(spu, mem, MAX_SPU_STEPS as usize, false)
+    } else {
+        spu_jit.run_batch(spu, mem, MAX_SPU_STEPS as usize, false)
+    };
+    let (steps, reason, detail) = match res {
         Ok((ran, SpuStepOutcome::Continue)) => (ran as u32, "max_steps", 0u32),
         Ok((ran, SpuStepOutcome::Stop(code))) => (ran as u32, "stop", code),
         Ok((ran, SpuStepOutcome::Unimplemented(insn))) => (ran as u32, "unimplemented", insn),
         Err(_) => (0u32, "mem_err", 0u32),
     };
+    if reason != "stop" || detail != 0x100 {
+        static JOB_ERR_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if JOB_ERR_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+            eprintln!(
+                "[SPURS-JOB] flip={flip} jc=0x{jc:08X} job=0x{job_ea:08X} bin=0x{ea_bin:08X} reason={reason} detail=0x{detail:X} pc=0x{:04X} steps={steps}",
+                spu.pc
+            );
+        }
+    }
 
     mem.clear_reservation(0x8000_0000);
-    let _ = (jc, flip, reason, detail, steps);
     });
 }
 
@@ -2937,6 +3873,7 @@ fn load_spurs_task(
     elf_ea: u32,
     ts_args: u64,
     arg_ptr: u32,
+    spurs2: bool,
 ) -> Option<crate::SpursTask> {
     if elf_ea == 0 || !mem.is_mapped(elf_ea, 52) {
         return None;
@@ -2982,10 +3919,29 @@ fn load_spurs_task(
     spu.ls_write_u32(0x0000, 0x0000_2001);
     spu.ls_write_u32(0x0100, 0x0000_2000);
     spu.ls_write_u32(0x0104, 0x0000_2000);
-    // SPURS kernel LS info slots (0x0170: task_id/spu_num, 0x01C0: taskset EA)
+    // SPURS 1.x/2.x kernel LS info slots
     spu.ls_write_u32(0x0170, task_id);
     spu.ls_write_u32(0x01C0, 0);
     spu.ls_write_u32(0x01C4, taskset);
+    if spurs2 {
+        // SPURS 2.x Task Kernel header: LS[0x01E8..0x01E9] = "TK" (0x544B)
+        spu.ls_write_u32(0x01E8, 0x544B_0000);
+        // SPURS 2.x Taskset Kernel Info at 0x2E00 and syscall trap at 0x2F80 (well clear of 0x0080..0x01FF DMA scratch)
+        const KERNEL_INFO_LS: u32 = 0x2E00;
+        const SYSCALL_TRAP_LS: u32 = 0x2F80;
+        spu.ls_write_u32(SYSCALL_TRAP_LS, 0x0000_2000);
+        spu.ls_write_u32(0x2FB8, KERNEL_INFO_LS);
+        // kernel_info + 0x98: non-zero context-save flag; +0xA0..0xAF: lsPattern; +0xB8: eaTaskset; +0xC4: syscall entry; +0xD4: task_id
+        spu.ls_write_u32(KERNEL_INFO_LS + 0x98, 1);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xA0, 0xFFFF_FFFF);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xA4, 0xFFFF_FFFF);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xA8, 0xFFFF_FFFF);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xAC, 0xFFFF_FFFF);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xB8, 0);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xBC, taskset);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xC4, SYSCALL_TRAP_LS);
+        spu.ls_write_u32(KERNEL_INFO_LS + 0xD4, task_id);
+    }
 
     spu.pc = e_entry & 0x3FFFC;
     spu.gpr[0] = [0x0100, 0, 0, 0]; // return to SPURS exit trap
@@ -3004,6 +3960,12 @@ fn load_spurs_task(
     }
     // r4 = taskset args (u64 in word 0..1)
     spu.gpr[4] = [(ts_args >> 32) as u32, ts_args as u32, 0, 0];
+    if task_id == 0 {
+        eprintln!(
+            "[SPURS-TASK] init ts=0x{taskset:08X} elf=0x{elf_ea:08X} r3={:08X?} r4={:08X?}",
+            spu.gpr[3], spu.gpr[4]
+        );
+    }
 
     Some(crate::SpursTask {
         taskset,
@@ -3016,13 +3978,36 @@ fn load_spurs_task(
         exited: false,
         steps_total: 0,
         logged_fault: false,
+        spurs2,
     })
+}
+
+fn atomic_update_u32(
+    mem: &MemoryBus,
+    res_tid: u32,
+    addr: u32,
+    mut f: impl FnMut(u32) -> Option<u32>,
+) -> Option<u32> {
+    for _ in 0..1024 {
+        let cur = mem.reserve_line(res_tid, addr).ok()?;
+        let Some(next) = f(cur) else {
+            mem.clear_reservation(res_tid);
+            return None;
+        };
+        if mem.store_conditional_u32(res_tid, addr, next).unwrap_or(false) {
+            return Some(cur);
+        }
+        std::hint::spin_loop();
+    }
+    None
 }
 
 fn spawn_spurs_async_worker(
     mut spu: Box<SpuThreadState>,
     mem: std::sync::Arc<MemoryBus>,
+    taskset: u32,
     task_id: u32,
+    stop_on_audio_pair: bool,
 ) -> crate::SpursAsyncWorker {
     let ctrl = std::sync::Arc::new((
         std::sync::Mutex::new(crate::SpursWorkerControl {
@@ -3041,11 +4026,56 @@ fn spawn_spurs_async_worker(
             let mut steps_total = 0u64;
             let mut exited = false;
             let mut logged_fault = false;
+            let ts_word_off = (task_id / 32) * 4;
+            let ts_bit = 0x8000_0000u32 >> (task_id & 31);
+            let ts_res_tid = 0x9000_0000u32.wrapping_add(task_id);
+            let ts_mapped = !stop_on_audio_pair && taskset != 0 && task_id < 128 && mem.is_mapped(taskset, 0x80);
             loop {
                 {
                     let mut c = worker_ctrl.0.lock().unwrap();
                     while c.pending_signals == 0 && !c.shutdown {
-                        c = worker_ctrl.1.wait(c).unwrap();
+                        if ts_mapped {
+                            let sig_addr = taskset + 0x40 + ts_word_off;
+                            if atomic_update_u32(&mem, ts_res_tid, sig_addr, |sig| {
+                                if (sig & ts_bit) != 0 {
+                                    Some(sig & !ts_bit)
+                                } else {
+                                    None
+                                }
+                            })
+                            .is_some()
+                            {
+                                let wait_addr = taskset + 0x50 + ts_word_off;
+                                let _ = atomic_update_u32(&mem, ts_res_tid, wait_addr, |w| {
+                                    if (w & ts_bit) != 0 { Some(w & !ts_bit) } else { None }
+                                });
+                                c.pending_signals = 1;
+                                c.busy = true;
+                                break;
+                            }
+                            // Fast spin-poll (~40 us) before sleeping on Condvar (Windows wait_timeout
+                            // sleeps 1-2 ms even for 150 us, stalling Bink SPU slice handoffs 100x/frame!)
+                            drop(c);
+                            let mut got_sig = false;
+                            for _ in 0..512 {
+                                if (mem.read_u32(sig_addr).unwrap_or(0) & ts_bit) != 0 {
+                                    got_sig = true;
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                            c = worker_ctrl.0.lock().unwrap();
+                            if got_sig || c.pending_signals > 0 || c.shutdown {
+                                continue;
+                            }
+                            let (guard, _) = worker_ctrl
+                                .1
+                                .wait_timeout(c, std::time::Duration::from_micros(150))
+                                .unwrap();
+                            c = guard;
+                        } else {
+                            c = worker_ctrl.1.wait(c).unwrap();
+                        }
                     }
                     if c.shutdown || exited {
                         c.busy = false;
@@ -3055,27 +4085,73 @@ fn spawn_spurs_async_worker(
                     }
                     c.pending_signals -= 1;
                 }
+                if ts_mapped {
+                    let wait_addr = taskset + 0x50 + ts_word_off;
+                    let _ = atomic_update_u32(&mem, ts_res_tid, wait_addr, |w| {
+                        if (w & ts_bit) != 0 { Some(w & !ts_bit) } else { None }
+                    });
+                }
+                let t_pair = std::time::Instant::now();
                 spu.audio_dma_puts = 0;
-                let mut remaining = 8_000_000usize;
+                let mut remaining = if stop_on_audio_pair { 32_000_000usize } else { usize::MAX };
                 while remaining > 0 {
-                    match spu_jit.run_batch(&mut spu, &mem, remaining, true) {
+                    let slice = if stop_on_audio_pair {
+                        remaining
+                    } else {
+                        remaining.min(2_000_000)
+                    };
+                    match spu_jit.run_batch(&mut spu, &mem, slice, stop_on_audio_pair) {
                         Ok((ran, SpuStepOutcome::Continue)) => {
                             steps_total += ran;
-                            break;
+                            if stop_on_audio_pair {
+                                break;
+                            }
+                            let prev = steps_total - ran;
+                            if prev < 5_000_000 && steps_total >= 5_000_000 {
+                                eprintln!(
+                                    "[SPURS-TASK] id={task_id} alive pc=0x{:04X} r3={:08X?} r4={:08X?} steps={steps_total}",
+                                    spu.pc, spu.gpr[3], spu.gpr[4]
+                                );
+                            }
+                            if worker_ctrl.0.lock().unwrap().shutdown {
+                                break;
+                            }
                         }
                         Ok((ran, SpuStepOutcome::Stop(0x2000))) => {
                             steps_total += ran;
                             remaining = remaining.saturating_sub(ran as usize);
+                            spu.stopped = false;
+                            spu.stop_code = 0;
                             let sc = spu.gpr[3][0];
                             let ret_pc = spu.gpr[0][0] & 0x3FFFC;
+                            if !stop_on_audio_pair && steps_total > 133 && ret_pc == 0xA5F0 {
+                                static MLAA_DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                if MLAA_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                                    eprintln!("[MLAA-DONE] id={task_id} ret=0x{ret_pc:04X} steps={steps_total}");
+                                }
+                            }
                             match sc {
                                 0 => {
                                     exited = true;
                                     break;
                                 }
-                                1 | 2 => {
+                                1 => {
                                     spu.gpr[3] = [0; 4];
                                     spu.pc = ret_pc;
+                                    if stop_on_audio_pair {
+                                        break;
+                                    }
+                                    std::thread::yield_now();
+                                }
+                                2 => {
+                                    spu.gpr[3] = [0; 4];
+                                    spu.pc = ret_pc;
+                                    if ts_mapped {
+                                        let wait_addr = taskset + 0x50 + ts_word_off;
+                                        let _ = atomic_update_u32(&mem, ts_res_tid, wait_addr, |w| {
+                                            Some(w | ts_bit)
+                                        });
+                                    }
                                     break;
                                 }
                                 3 => {
@@ -3083,6 +4159,13 @@ fn spawn_spurs_async_worker(
                                     spu.pc = ret_pc;
                                 }
                                 _ => {
+                                    static UNK_SC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                    if UNK_SC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                                        eprintln!(
+                                            "[SPURS-TASK] id={task_id} unknown sc={sc} r4={:08X?} ret=0x{ret_pc:04X}",
+                                            spu.gpr[4]
+                                        );
+                                    }
                                     spu.gpr[3] = [0; 4];
                                     spu.pc = ret_pc;
                                     break;
@@ -3091,11 +4174,25 @@ fn spawn_spurs_async_worker(
                         }
                         Ok((ran, SpuStepOutcome::Stop(code))) => {
                             steps_total += ran;
+                            // Unattached optional FMOD SPU PIC plugin (DMA'd from EA=0 -> zeroed LS):
+                            // treat calling from .text into a zeroed PIC overlay slot or NULL vtable
+                            // as a clean `bi $lr` no-op so the FMOD SPU mixer stays alive.
+                            let lr = spu.gpr[0][0];
+                            if (code == 0 && (0x03000..0x14F80).contains(&lr) && (0x14F80..0x38000).contains(&spu.pc))
+                                || (code == 0x2001 && spu.pc == 0x0004 && (0x03000..0x14F80).contains(&lr))
+                            {
+                                if lr == 0xA1AC {
+                                    spu.gpr[3] = [0; 4];
+                                }
+                                spu.stopped = false;
+                                spu.pc = lr & 0x3FFF_FFFC;
+                                continue;
+                            }
                             if !logged_fault {
                                 logged_fault = true;
                                 eprintln!(
-                                    "[SPURS-TASK] id={task_id} stop=0x{code:X} pc=0x{:04X} steps={steps_total}",
-                                    spu.pc
+                                    "[SPURS-TASK] id={task_id} stop=0x{code:X} pc=0x{:04X} lr=0x{:04X} sp=0x{:04X} r3={:08X?} steps={steps_total}",
+                                    spu.pc, spu.gpr[0][0], spu.gpr[1][0], spu.gpr[3]
                                 );
                             }
                             exited = true;
@@ -3124,6 +4221,15 @@ fn spawn_spurs_async_worker(
                             exited = true;
                             break;
                         }
+                    }
+                }
+                if stop_on_audio_pair {
+                    let pair_ms = t_pair.elapsed().as_secs_f64() * 1000.0;
+                    if pair_ms > 7.5 || spu.audio_dma_puts < 2 {
+                        eprintln!(
+                            "[AUDIO-DIAG] spu_pair_slow={pair_ms:.2}ms puts={} steps={steps_total}",
+                            spu.audio_dma_puts
+                        );
                     }
                 }
                 let mut c = worker_ctrl.0.lock().unwrap();
@@ -3173,6 +4279,8 @@ fn step_spurs_tasks_inner(
                 Ok((ran, SpuStepOutcome::Stop(0x2000))) => {
                     task.steps_total += ran;
                     remaining = remaining.saturating_sub(ran as usize);
+                    spu.stopped = false;
+                    spu.stop_code = 0;
                     let sc = spu.gpr[3][0];
                     let ret_pc = spu.gpr[0][0] & 0x3FFFC;
                     match sc {
@@ -3580,9 +4688,64 @@ pub(crate) fn drain_gcm_fifo(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
     let new_get_addr = kernel.rsx.process_fifo(mem, get_addr, put_addr, 250_000);
     let new_get_off = new_get_addr.wrapping_sub(io_base);
     let _ = mem.write_u32(GCM_CTRL_ADDR + 4, new_get_off);
+    dispatch_gcm_user_handler(kernel, mem);
     if let Some(t) = t0 {
         kernel.prof_gcm_ns += t.elapsed().as_nanos() as u64;
     }
+}
+
+fn dispatch_gcm_user_handler(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    if kernel.gcm_user_handler_opd == 0
+        || kernel.gcm_user_handler_tid.is_some()
+        || kernel.rsx.pending_user_commands.is_empty()
+        || !mem.is_mapped(kernel.gcm_user_handler_opd, 8)
+    {
+        return;
+    }
+    let opd_pc = mem.read_u32(kernel.gcm_user_handler_opd).unwrap_or(0);
+    let opd_toc = mem.read_u32(kernel.gcm_user_handler_opd + 4).unwrap_or(0);
+    let ret_stub = kernel
+        .hle
+        .lookup_stub_addr("cellGcmSys", 0xFFFF_0004)
+        .unwrap_or(0);
+    if opd_pc == 0 || ret_stub == 0 {
+        return;
+    }
+    let Some(cause) = kernel.rsx.pending_user_commands.pop_front() else {
+        return;
+    };
+    const STACK_SIZE: u32 = 0x10000;
+    if kernel.gcm_user_handler_stack == 0 {
+        if let Some(addr) = kernel.threads.alloc_stack_addr(STACK_SIZE) {
+            if mem.map_region(addr, STACK_SIZE).is_ok() {
+                kernel.gcm_user_handler_stack = addr;
+            }
+        }
+    }
+    if kernel.gcm_user_handler_stack == 0 {
+        return;
+    }
+    if kernel.gcm_user_handler_tls == 0 {
+        if let Some(r13) = kernel.alloc_thread_tls(mem) {
+            kernel.gcm_user_handler_tls = r13;
+        }
+    }
+    // Reuse a previously exited user-handler thread slot if present, or spawn once.
+    let new_tid = kernel.threads.spawn_with_stack_ownership(
+        u64::from(opd_pc),
+        u64::from(opd_toc),
+        u64::from(cause),
+        kernel.gcm_user_handler_stack,
+        STACK_SIZE,
+        false,
+    );
+    if let Some(nt) = kernel.threads.threads.get_mut(&new_tid) {
+        if kernel.gcm_user_handler_tls != 0 {
+            nt.state.gpr[13] = kernel.gcm_user_handler_tls;
+        }
+        nt.state.lr = u64::from(ret_stub);
+    }
+    kernel.gcm_user_handler_tid = Some(new_tid);
 }
 
 fn hle_gcm_init(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
@@ -3686,7 +4849,11 @@ fn hle_pad_get_info2(kernel: &Lv2Kernel, out_ptr: u64, mem: &MemoryBus) -> u64 {
         let st = kernel.input.get_state(port);
         if st.connected {
             let off = 12 + port * 4;
-            buf[off..off + 4].copy_from_slice(&1u32.to_be_bytes());
+            buf[off..off + 4].copy_from_slice(&1u32.to_be_bytes()); // port_status = CONNECTED
+            let set_off = 12 + 28 + port * 4;
+            buf[set_off..set_off + 4].copy_from_slice(&0x06u32.to_be_bytes()); // port_setting = PRESS_ON | SENSOR_ON
+            let cap_off = 12 + 56 + port * 4;
+            buf[cap_off..cap_off + 4].copy_from_slice(&0x1Fu32.to_be_bytes()); // device_capability = DS3
         }
     }
     if mem.write_bytes(addr, &buf).is_err() {
@@ -3709,6 +4876,12 @@ fn sys_fs_open(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
     }
     match kernel.vfs.open(&path, flags) {
         Ok(fd) => {
+            if kernel.rsx.stats.flip_count >= 3500 {
+                static FS_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if FS_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    eprintln!("[FS-OPEN f={}] OK fd={fd} flags=0x{flags:X} {path}", kernel.rsx.stats.flip_count);
+                }
+            }
             if kernel.opened_files.len() < 128 {
                 kernel.opened_files.push((path, true));
             } else if let Some(last) = kernel.opened_files.last_mut() {
@@ -3721,6 +4894,12 @@ fn sys_fs_open(kernel: &mut Lv2Kernel, args: [u64; 6], mem: &MemoryBus) -> u64 {
             CELL_OK
         }
         Err(code) => {
+            if kernel.rsx.stats.flip_count >= 3500 {
+                static FS_ERR_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if FS_ERR_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    eprintln!("[FS-OPEN f={}] ERR=0x{code:X} flags=0x{flags:X} {path}", kernel.rsx.stats.flip_count);
+                }
+            }
             if kernel.opened_files.len() < 128 {
                 kernel.opened_files.push((path, false));
             } else if let Some(last) = kernel.opened_files.last_mut() {
@@ -3870,6 +5049,33 @@ fn sys_fs_stat(kernel: &Lv2Kernel, path_ptr: u64, out_ptr: u64, mem: &MemoryBus)
     }
 }
 
+pub(crate) fn poll_spurs_workloads(kernel: &mut Lv2Kernel, mem: &MemoryBus) {
+    if kernel.spurs_workloads.is_empty() {
+        return;
+    }
+    let pending: Vec<(u32, u32, u32, u32, u64, String)> = kernel
+        .spurs_workloads
+        .iter()
+        .filter_map(|(&(spurs_ea, wid), (pm_ea, pm_size, data, name))| {
+            let d = *data as u32;
+            if d == 0 || !mem.is_mapped(d.wrapping_add(0x70), 4) {
+                return None;
+            }
+            let s0 = mem.read_u16(d.wrapping_add(0x70)).unwrap_or(0);
+            let s1 = mem.read_u16(d.wrapping_add(0x72)).unwrap_or(0);
+            if s0 != s1 {
+                Some((spurs_ea, wid, *pm_ea, *pm_size, *data, name.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (spurs_ea, wid, pm_ea, pm_size, data, name) in pending {
+        let rc = mem.read_u8(spurs_ea.wrapping_add(0x10 + wid)).unwrap_or(1).max(1);
+        run_spurs_workload(spurs_ea, wid, u32::from(rc), pm_ea, pm_size, data, &name, mem);
+    }
+}
+
 fn run_spurs_workload(
     spurs_ea: u32,
     wid: u32,
@@ -3885,73 +5091,146 @@ fn run_spurs_workload(
     if pm_ea == 0 || sz == 0 || !mem.is_mapped(pm_ea, sz as u32) {
         return;
     }
-    let mut spu = SpuThreadState::new(wid);
-    if mem
-        .read_bytes(pm_ea, &mut spu.ls[PM_LS_BASE..PM_LS_BASE + sz])
-        .is_err()
-    {
-        return;
+    thread_local! {
+        static WWS_SPU: std::cell::RefCell<(Box<SpuThreadState>, cellforge_spu::SpuJit, u32, u32)> =
+            std::cell::RefCell::new((Box::new(SpuThreadState::new(0)), cellforge_spu::SpuJit::new(), 0, 0));
     }
-    // SPURS 2.x Kernel entry traps at LS 0x0200..0x0280 (keeping LS 0x0100..0x0180 free
-    // as SPURS atomic GETLLAR/PUTLLC scratch buffer!).
-    for slot in 0..32u32 {
-        let stop_insn = 0x0000_0100u32 | slot;
-        let off = 0x0200 + (slot as usize) * 4;
-        spu.ls[off..off + 4].copy_from_slice(&stop_insn.to_be_bytes());
-    }
-    // Sony SPURS 2.x Kernel Context at LS 0x1C0..0x1F0:
-    //   0x1C0..0x1C8: u64 spurs_ea
-    //   0x1C8..0x1CC: u32 spu_num (0)
-    //   0x1DC..0x1E0: u32 wid
-    //   0x1E0..0x1E4: u32 kernel_entry (0x0200 -> cellSpursModuleExit)
-    //   0x1E4..0x1E8: u32 kernel_poll  (0x0204 -> cellSpursModulePollStatus)
-    spu.ls[0x1C0..0x1C8].copy_from_slice(&u64::from(spurs_ea).to_be_bytes());
-    spu.ls[0x1C8..0x1CC].copy_from_slice(&0u32.to_be_bytes());
-    spu.ls[0x1DC..0x1E0].copy_from_slice(&wid.to_be_bytes());
-    spu.ls[0x1E0..0x1E4].copy_from_slice(&0x0000_0200u32.to_be_bytes());
-    spu.ls[0x1E4..0x1E8].copy_from_slice(&0x0000_0204u32.to_be_bytes());
-
-    spu.pc = PM_LS_BASE as u32;
-    spu.gpr[0] = [0x0000_0200, 0, 0, 0]; // $lr -> cellSpursModuleExit
-    spu.gpr[1] = [0x0003_FFE0, 0x0003_FFE0, 0, 0]; // $sp
-    spu.gpr[3] = [0x0000_01C0, 0, 0, 0]; // kernel context
-    spu.gpr[4] = [(data >> 32) as u32, data as u32, 0, 0]; // uint64_t data
-    spu.gpr[5] = [0, 0, 0, 0]; // is_preempted = 0
-
-    let mut interp = SpuInterpreter;
-    let mut total_steps = 0u64;
-    let mut last_outcome = SpuStepOutcome::Continue;
-    while total_steps < 50_000_000 {
-        match interp.step(&mut spu, mem) {
-            Ok(SpuStepOutcome::Continue) => {
-                total_steps += 1;
-            }
-            Ok(SpuStepOutcome::Stop(0x101)) => {
-                // cellSpursModulePollStatus / kernel syscall -> return 0 (no preemption)
-                spu.gpr[3] = [0, 0, 0, 0];
-                spu.pc = spu.gpr[0][0] & 0x3FFFC;
-                spu.stopped = false;
-                total_steps += 1;
-            }
-            Ok(SpuStepOutcome::Stop(code)) => {
-                last_outcome = SpuStepOutcome::Stop(code);
-                break;
-            }
-            Ok(other) => {
-                last_outcome = other;
-                break;
-            }
-            Err(e) => {
-                eprintln!("[SPURS-WL] {name} wid={wid} err={e:?} at pc=0x{:X} steps={total_steps}", spu.pc);
+    WWS_SPU.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (spu, spu_jit, last_pm_ea, last_pm_sz) = &mut *guard;
+        if *last_pm_ea != pm_ea || *last_pm_sz != sz as u32 {
+            spu.ls.fill(0);
+            if mem
+                .read_bytes(pm_ea, &mut spu.ls[PM_LS_BASE..PM_LS_BASE + sz])
+                .is_err()
+            {
                 return;
             }
+            spu.ls_dma_dirty = [u64::MAX; 4];
+            *last_pm_ea = pm_ea;
+            *last_pm_sz = sz as u32;
+        } else {
+            let mut tmp = vec![0u8; sz];
+            if mem.read_bytes(pm_ea, &mut tmp).is_err() {
+                return;
+            }
+            // Only mark the specific 1 KiB pages that actually changed (e.g. .data/.bss)
+            // so Wws_Job's immutable .text pages stay hot in the SPU JIT cache!
+            let mut rel = 0usize;
+            while rel < sz {
+                let ls_off = PM_LS_BASE + rel;
+                let page_end = ((ls_off + 1024) & !1023).min(PM_LS_BASE + sz);
+                let chunk = page_end - ls_off;
+                if spu.ls[ls_off..page_end] != tmp[rel..rel + chunk] {
+                    spu.ls[ls_off..page_end].copy_from_slice(&tmp[rel..rel + chunk]);
+                    spu.mark_ls_dma_dirty(ls_off, chunk);
+                }
+                rel += chunk;
+            }
         }
-    }
-    static LOG_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-        eprintln!(
-            "[SPURS-WL] {name} wid={wid} val={ready_val} ran {total_steps} steps -> {last_outcome:?} (pc=0x{:X})",
-            spu.pc
-        );
-    }
+        let use_jit = std::env::var_os("CELLFORGE_NO_WWS_SPU_JIT").is_none();
+        let mut interp = SpuInterpreter;
+        let mut total_steps = 0u64;
+        let mut last_outcome = SpuStepOutcome::Continue;
+        {
+            let spu_num = 0u32;
+            spu.gpr.fill([0; 4]);
+            spu.spu_id = wid;
+            spu.stopped = false;
+            spu.stop_code = 0;
+            spu.mfc_lsa = 0;
+            spu.mfc_eah = 0;
+            spu.mfc_eal = 0;
+            spu.mfc_size = 0;
+            spu.mfc_tag_id = 0;
+            spu.mfc_tag_mask = 0;
+            spu.mfc_atomic_stat = 0;
+            spu.mfc_list_stall_stat = 0;
+            spu.mfc_list_stall_cnt = 0;
+            spu.event_mask = 0;
+            spu.event_stat = 0;
+            spu.interrupts_enabled = false;
+            spu.stalled_dma_lists.clear();
+            spu.in_mbox.clear();
+            spu.out_mbox.clear();
+
+            for slot in 0..32u32 {
+                let stop_insn = 0x0000_0100u32 | slot;
+                let off = 0x0200 + (slot as usize) * 4;
+                spu.ls[off..off + 4].copy_from_slice(&stop_insn.to_be_bytes());
+            }
+            spu.ls[0x1C0..0x1C8].copy_from_slice(&u64::from(spurs_ea).to_be_bytes());
+            spu.ls[0x1C8..0x1CC].copy_from_slice(&spu_num.to_be_bytes());
+            spu.ls[0x1DC..0x1E0].copy_from_slice(&wid.to_be_bytes());
+            spu.ls[0x1E0..0x1E4].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+            spu.ls[0x1E4..0x1E8].copy_from_slice(&0x0000_0204u32.to_be_bytes());
+
+            spu.pc = PM_LS_BASE as u32;
+            spu.gpr[0] = [0x0000_0200, 0, 0, 0];
+            spu.gpr[1] = [0x0003_FFE0, 0x0003_FFE0, 0, 0];
+            spu.gpr[3] = [0x0000_01C0, 0, 0, 0];
+            spu.gpr[4] = [(data >> 32) as u32, data as u32, 0, 0];
+            spu.gpr[5] = [0, 0, 0, 0];
+
+            let t_wws = std::time::Instant::now();
+            let mut spu_steps = 0u64;
+            while spu_steps < 50_000_000 {
+                let step_res = if use_jit {
+                    let rem = (50_000_000 - spu_steps).min(1_000_000) as usize;
+                    spu_jit.run_batch(spu, mem, rem, false)
+                } else {
+                    interp.step(spu, mem).map(|o| (1u64, o))
+                };
+                match step_res {
+                    Ok((ran, SpuStepOutcome::Continue)) => {
+                        spu_steps += ran.max(1);
+                    }
+                    Ok((ran, SpuStepOutcome::Stop(0x101))) => {
+                        spu.gpr[3] = [0, 0, 0, 0];
+                        spu.pc = spu.gpr[0][0] & 0x3FFFC;
+                        spu.stopped = false;
+                        spu_steps += ran.max(1);
+                    }
+                    Ok((ran, other)) => {
+                        spu_steps += ran;
+                        last_outcome = other;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[SPURS-WL] {name} wid={wid} spu={spu_num} err={e:?} at pc=0x{:X} steps={spu_steps}",
+                            spu.pc
+                        );
+                        return;
+                    }
+                }
+            }
+            total_steps += spu_steps;
+            if std::env::var_os("CELLFORGE_TRACE_WWS").is_some() && spu_steps > 100_000 {
+                static WWS_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if WWS_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 15 {
+                    eprintln!(
+                        "[WWS-PROF] {name} wid={wid} steps={spu_steps} dt={:.2}ms out={last_outcome:?}",
+                        t_wws.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            if matches!(last_outcome, SpuStepOutcome::Unimplemented(_)) {
+                eprintln!(
+                    "[SPURS-WL] {name} wid={wid} spu={spu_num} UNIMPL {last_outcome:?} at pc=0x{:X}",
+                    spu.pc
+                );
+            }
+        }
+        static LOG_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            let rc_after = mem.read_u8(spurs_ea.wrapping_add(0x10 + wid)).unwrap_or(0);
+            let s0 = mem.read_u16((data as u32).wrapping_add(0x70)).unwrap_or(0);
+            let s1 = mem.read_u16((data as u32).wrapping_add(0x72)).unwrap_or(0);
+            eprintln!(
+                "[SPURS-WL] {name} wid={wid} val={ready_val} rc_after={rc_after} s=({s0},{s1}) ran {total_steps} steps -> {last_outcome:?} (pc=0x{:X})",
+                spu.pc
+            );
+        }
+    });
 }

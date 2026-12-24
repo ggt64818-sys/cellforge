@@ -1,0 +1,12 @@
+[package]
+name = "cellforge-recomp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+cellforge-memory = { path = "../cellforge-memory" }
+cellforge-ppu = { path = "../cellforge-ppu" }
+clap = { workspace = true }
+windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }

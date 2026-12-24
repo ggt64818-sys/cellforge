@@ -39,6 +39,7 @@ pub enum SyscallOutcome {
 pub struct SaveDataCallState {
     pub orig_lr: u64,
     pub orig_r2: u64,
+    pub func_stat_opd: u32,
     pub func_file_opd: u32,
     pub scratch: u32,
     pub file_steps: u32,
@@ -57,8 +58,14 @@ pub struct Lv2Kernel {
     pub(crate) gcm_io_size: u32,
     pub(crate) gcm_flip_handler_opd: u32,
     pub(crate) flip_handler_ret: HashMap<u64, (u64, u64)>,
+    pub(crate) gcm_user_handler_opd: u32,
+    pub(crate) gcm_user_handler_tid: Option<u64>,
+    pub(crate) gcm_user_handler_stack: u32,
+    pub(crate) gcm_user_handler_tls: u64,
     pub(crate) logged_unresolved: HashSet<u64>,
     pub opened_files: Vec<(String, bool)>,
+    pub title_id: Option<String>,
+    pub title_name: Option<String>,
     pub current_step: u64,
     pub(crate) lwmutex_owners: HashMap<u32, (u64, u32)>,
     pub(crate) savedata_active: HashMap<u64, SaveDataCallState>,
@@ -80,12 +87,17 @@ pub struct Lv2Kernel {
     pub(crate) spurs_jobchains: HashMap<u32, (u32, String, bool)>,
     pub(crate) spurs_taskset_attrs: HashMap<u32, u64>,
     pub(crate) spurs_tasksets: HashMap<u32, (u64, u32)>,
+    pub(crate) spurs_task_attrs: HashMap<u32, (u32, u32)>,
     pub(crate) spurs_tasks: HashMap<(u32, u32), SpursTask>,
     pub(crate) spurs_workload_attrs: HashMap<u32, (u32, u32, u64, String)>,
     pub(crate) spurs_workloads: HashMap<(u32, u32), (u32, u32, u64, String)>,
     pub(crate) next_workload_id: u32,
     pub bench_prof: bool,
     pub prof_spu_ns: u64,
+    pub(crate) prev_flip_draw_calls: u64,
+    pub(crate) last_flip_draws: u64,
+    pub in_idle_io_service: bool,
+    pub(crate) lfq_bypass_tids: HashSet<u64>,
     pub prof_spu_jobs: u64,
     pub prof_gcm_ns: u64,
     pub audio_notify_eq_id: Option<u32>,
@@ -96,6 +108,14 @@ pub struct Lv2Kernel {
     pub(crate) next_port_id: u32,
     pub(crate) last_game_data_dir: Option<String>,
     pub(crate) spurs_async_mem: Option<std::sync::Arc<MemoryBus>>,
+    pub(crate) net_sockets: HashMap<i32, NetSocket>,
+    pub(crate) next_sock_fd: i32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NetSocket {
+    pub bound_port: u16,
+    pub rx_queue: std::collections::VecDeque<(Vec<u8>, [u8; 16])>,
 }
 
 pub struct SpursWorkerControl {
@@ -134,6 +154,7 @@ pub struct SpursTask {
     pub exited: bool,
     pub steps_total: u64,
     pub logged_fault: bool,
+    pub spurs2: bool,
 }
 
 impl Default for Lv2Kernel {
@@ -157,8 +178,14 @@ impl Lv2Kernel {
             gcm_io_size: 0x0010_0000,
             gcm_flip_handler_opd: 0,
             flip_handler_ret: HashMap::new(),
+            gcm_user_handler_opd: 0,
+            gcm_user_handler_tid: None,
+            gcm_user_handler_stack: 0,
+            gcm_user_handler_tls: 0,
             logged_unresolved: HashSet::new(),
             opened_files: Vec::new(),
+            title_id: None,
+            title_name: None,
             current_step: 0,
             lwmutex_owners: HashMap::new(),
             savedata_active: HashMap::new(),
@@ -180,14 +207,21 @@ impl Lv2Kernel {
             spurs_jobchains: HashMap::new(),
             spurs_taskset_attrs: HashMap::new(),
             spurs_tasksets: HashMap::new(),
+            spurs_task_attrs: HashMap::new(),
             spurs_tasks: HashMap::new(),
             spurs_workload_attrs: HashMap::new(),
             spurs_workloads: HashMap::new(),
             next_workload_id: 0,
             bench_prof: std::env::var_os("CELLFORGE_BENCH").is_some(),
             prof_spu_ns: 0,
+            prev_flip_draw_calls: 0,
+            last_flip_draws: 0,
+            in_idle_io_service: false,
+            lfq_bypass_tids: HashSet::new(),
             prof_spu_jobs: 0,
             prof_gcm_ns: 0,
+            net_sockets: HashMap::new(),
+            next_sock_fd: 3,
             audio_notify_eq_id: None,
             audio_notify_pending: 0,
             event_queues: HashMap::new(),
@@ -245,6 +279,53 @@ impl Lv2Kernel {
         self.threads.current
     }
 
+    /// Reads `TITLE_ID` and `TITLE` from `/dev_bdvd/PS3_GAME/PARAM.SFO` (cached).
+    pub fn game_title_info(&mut self) -> (&str, &str) {
+        if self.title_id.is_none() {
+            let mut tid = String::from("BLES01863");
+            let mut title = String::from("CellForge PS3");
+            if let Ok(host_path) = self.vfs.resolve("/dev_bdvd/PS3_GAME/PARAM.SFO") {
+                if let Ok(data) = std::fs::read(&host_path) {
+                    if data.len() >= 20 && &data[0..4] == b"\0PSF" {
+                        let key_table = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+                        let data_table = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
+                        let count = u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
+                        for i in 0..count.min(128) {
+                            let e = 20 + i * 16;
+                            if e + 16 > data.len() {
+                                break;
+                            }
+                            let k_off = u16::from_le_bytes([data[e], data[e + 1]]) as usize;
+                            let d_len = u32::from_le_bytes([data[e + 4], data[e + 5], data[e + 6], data[e + 7]]) as usize;
+                            let d_off = u32::from_le_bytes([data[e + 12], data[e + 13], data[e + 14], data[e + 15]]) as usize;
+                            let ks = key_table.saturating_add(k_off);
+                            let ds = data_table.saturating_add(d_off);
+                            if ks >= data.len() || ds.saturating_add(d_len) > data.len() {
+                                continue;
+                            }
+                            let ke = data[ks..].iter().position(|&b| b == 0).map(|p| ks + p).unwrap_or(data.len());
+                            let key = std::str::from_utf8(&data[ks..ke]).unwrap_or("");
+                            let val_bytes = &data[ds..ds + d_len];
+                            let val_end = val_bytes.iter().position(|&b| b == 0).unwrap_or(val_bytes.len());
+                            let val = std::str::from_utf8(&val_bytes[..val_end]).unwrap_or("").trim();
+                            if key == "TITLE_ID" && !val.is_empty() {
+                                tid = val.to_owned();
+                            } else if key == "TITLE" && !val.is_empty() {
+                                title = val.to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            self.title_id = Some(tid);
+            self.title_name = Some(title);
+        }
+        (
+            self.title_id.as_deref().unwrap_or("BLES01863"),
+            self.title_name.as_deref().unwrap_or("CellForge PS3"),
+        )
+    }
+
     pub fn current_thread_mut(&mut self) -> Option<&mut Lv2Thread> {
         self.threads.current_mut()
     }
@@ -267,6 +348,9 @@ impl Lv2Kernel {
 
     pub fn poll_rsx_fifo(&mut self, mem: &MemoryBus) {
         syscalls::drain_gcm_fifo(self, mem);
+        if !self.spurs_workloads.is_empty() {
+            syscalls::poll_spurs_workloads(self, mem);
+        }
         if !self.spurs_jobchains.is_empty() {
             syscalls::poll_spurs_jobchains(self, mem);
         }
@@ -285,7 +369,7 @@ impl Lv2Kernel {
     /// Wakes any thread blocked on `sys_event_queue_receive` for the registered `cellAudio`
     /// notify event queue (`WaitReason::LwCond(0xFFFF_FFFA)`), or queues a pending event if
     /// the audio thread is currently running so no notify tick is ever lost.
-    pub fn wake_audio_notify_waiters(&mut self) {
+    pub fn wake_audio_notify_waiters(&mut self) -> Vec<u64> {
         let mut to_wake: Vec<u64> = Vec::new();
         for (&tid, t) in &self.threads.threads {
             if matches!(
@@ -300,10 +384,77 @@ impl Lv2Kernel {
                 self.audio_notify_pending = (self.audio_notify_pending + 1).min(8);
             }
         } else {
-            for tid in to_wake {
-                self.threads.wake(tid);
+            for &tid in &to_wake {
+                self.threads.wake_front(tid);
             }
         }
+        to_wake
+    }
+
+    /// Returns true if any SPURS 1.x async SPU audio worker is currently executing a batch.
+    pub fn any_spurs_audio_worker_busy(&self) -> bool {
+        for task in self.spurs_tasks.values() {
+            if task.spurs2 {
+                continue;
+            }
+            if let Some(worker) = &task.async_worker {
+                if let Ok(ctrl) = worker.ctrl.0.try_lock() {
+                    if (ctrl.busy || ctrl.pending_signals > 0) && !ctrl.shutdown {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Wakes any thread currently waiting in `CellSpursEventFlagWait`/`CellSpursSendSignal`
+    /// (`0xFFFF_FFFE`) so it can re-check its SPURS SPU worker during 60 Hz frame-pace idle waits.
+    pub fn wake_spurs_efw_waiters(&mut self) -> Vec<u64> {
+        let mut to_wake: Vec<u64> = Vec::new();
+        for (&tid, t) in &self.threads.threads {
+            if matches!(
+                t.status,
+                ThreadStatus::Blocked(WaitReason::LwCondTimed { addr: 0xFFFF_FFFE, .. })
+            ) {
+                to_wake.push(tid);
+            }
+        }
+        for &tid in &to_wake {
+            self.threads.wake_front(tid);
+        }
+        to_wake
+    }
+
+    /// Records draw count for active-gameplay detection on each frame flip.
+    pub fn on_frame_flip(&mut self) {
+        let cur_draws = self.rsx.stats.draw_calls;
+        self.last_flip_draws = cur_draws.saturating_sub(self.prev_flip_draw_calls);
+        self.prev_flip_draw_calls = cur_draws;
+        // On loading screens (< 80 draws), immediately wake any paced background EdgeZlib thread.
+        if self.last_flip_draws < 80 {
+            let _ = self.wake_lfq_pace_waiters();
+        }
+    }
+
+    /// Wakes background EdgeZlib/LFQueue decompression threads (`0xFFFF_FFFC`) so they can run
+    /// during the free 60 Hz frame-pace idle gap without adding latency to active render frames.
+    pub fn wake_lfq_pace_waiters(&mut self) -> Vec<u64> {
+        let mut to_wake: Vec<u64> = Vec::new();
+        for (&tid, t) in &self.threads.threads {
+            if matches!(
+                t.status,
+                ThreadStatus::Blocked(WaitReason::LwCondTimed { addr: 0xFFFF_FFFC, .. })
+            ) {
+                to_wake.push(tid);
+            }
+        }
+        for &tid in &to_wake {
+            self.threads.wake_front(tid);
+        }
+        to_wake
     }
 
     pub fn tick_timers(&mut self, step: u64) {
@@ -313,6 +464,7 @@ impl Lv2Kernel {
         let now = self.current_step;
         let mut to_wake: Vec<(u64, u32)> = Vec::new();
         let mut to_wake_sem: Vec<(u64, u32)> = Vec::new();
+        let mut to_wake_mtx: Vec<(u64, u32)> = Vec::new();
         for (&tid, t) in &self.threads.threads {
             match t.status {
                 ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step })
@@ -325,11 +477,18 @@ impl Lv2Kernel {
                 {
                     to_wake_sem.push((tid, sid));
                 }
+                ThreadStatus::Blocked(WaitReason::MutexTimed { mid, wake_step })
+                    if now >= wake_step =>
+                {
+                    to_wake_mtx.push((tid, mid));
+                }
                 _ => {}
             }
         }
         for (tid, addr) in to_wake {
-            if addr < 0xFFFF_FFFC {
+            if addr == 0xFFFF_FFFC {
+                self.lfq_bypass_tids.insert(tid);
+            } else if addr < 0xFFFF_FFFB {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }
@@ -339,6 +498,15 @@ impl Lv2Kernel {
         for (tid, sid) in to_wake_sem {
             if let Some(sem) = self.sync.semaphores.get_mut(&sid) {
                 sem.waiters.retain(|&w| w != tid);
+            }
+            if let Some(t) = self.threads.threads.get_mut(&tid) {
+                t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+            }
+            self.threads.wake(tid);
+        }
+        for (tid, mid) in to_wake_mtx {
+            if let Some(mtx) = self.sync.mutexes.get_mut(&mid) {
+                mtx.waiters.retain(|&w| w != tid);
             }
             if let Some(t) = self.threads.threads.get_mut(&tid) {
                 t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
@@ -356,26 +524,38 @@ impl Lv2Kernel {
             .iter()
             .filter_map(|(&tid, t)| match t.status {
                 ThreadStatus::Blocked(WaitReason::LwCondTimed { addr, wake_step }) => {
-                    Some((wake_step, tid, addr, false))
+                    Some((wake_step, tid, addr, 0u8))
                 }
                 ThreadStatus::Blocked(WaitReason::SemaphoreTimed { sid, wake_step }) => {
-                    Some((wake_step, tid, sid, true))
+                    Some((wake_step, tid, sid, 1u8))
+                }
+                ThreadStatus::Blocked(WaitReason::MutexTimed { mid, wake_step }) => {
+                    Some((wake_step, tid, mid, 2u8))
                 }
                 _ => None,
             })
             .min_by_key(|&(w, _, _, _)| w);
-        if let Some((wake_step, tid, id, is_sem)) = earliest {
+        if let Some((wake_step, tid, id, kind)) = earliest {
             if wake_step > self.current_step {
                 self.current_step = wake_step;
             }
-            if is_sem {
+            if kind == 1 {
                 if let Some(sem) = self.sync.semaphores.get_mut(&id) {
                     sem.waiters.retain(|&w| w != tid);
                 }
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }
-            } else if id < 0xFFFF_FFFC {
+            } else if kind == 2 {
+                if let Some(mtx) = self.sync.mutexes.get_mut(&id) {
+                    mtx.waiters.retain(|&w| w != tid);
+                }
+                if let Some(t) = self.threads.threads.get_mut(&tid) {
+                    t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
+                }
+            } else if id == 0xFFFF_FFFC {
+                self.lfq_bypass_tids.insert(tid);
+            } else if id < 0xFFFF_FFFB {
                 if let Some(t) = self.threads.threads.get_mut(&tid) {
                     t.state.gpr[3] = 0x8001_000B; // CELL_ETIMEDOUT
                 }

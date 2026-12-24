@@ -8,6 +8,7 @@ use crate::{RsxEngine, RSX_CTRL_ADDR, RSX_LABELS_ADDR, RSX_VRAM_BASE};
 pub const NV406E_SET_REFERENCE: u32 = 0x0050;
 pub const NV406E_SEMAPHORE_OFFSET: u32 = 0x0064;
 pub const NV406E_SEMAPHORE_RELEASE: u32 = 0x006C;
+pub const GCM_DRIVER_QUEUE_USER_COMMAND: u32 = 0xEB00; // cellGcmSetUserCommand (0x0004EB00, subch 7 + 0x0B00)
 pub const NV4097_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0200;
 pub const NV4097_SET_SURFACE_CLIP_VERTICAL: u32 = 0x0204;
 pub const NV4097_SET_SURFACE_FORMAT: u32 = 0x0208;
@@ -26,9 +27,9 @@ pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x08C4;
 pub const NV4097_SET_SHADER_PROGRAM: u32 = 0x08E4;
 pub const NV4097_SET_VIEWPORT_OFFSET: u32 = 0x0A20;
 pub const NV4097_SET_VIEWPORT_SCALE: u32 = 0x0A30;
-pub const NV4097_SET_DEPTH_FUNC: u32 = 0x0A68;
-pub const NV4097_SET_DEPTH_TEST_ENABLE: u32 = 0x0A6C;
-pub const NV4097_SET_DEPTH_MASK: u32 = 0x0A74;
+pub const NV4097_SET_DEPTH_FUNC: u32 = 0x0A6C;
+pub const NV4097_SET_DEPTH_MASK: u32 = 0x0A70;
+pub const NV4097_SET_DEPTH_TEST_ENABLE: u32 = 0x0A74;
 pub const NV4097_SET_CULL_FACE_ENABLE: u32 = 0x183C;
 pub const NV4097_SET_TRANSFORM_PROGRAM: u32 = 0x0B80;
 pub const NV4097_SET_VERTEX_DATA_ARRAY_OFFSET: u32 = 0x1680;
@@ -220,6 +221,9 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         NV406E_SEMAPHORE_RELEASE | NV4097_TEXTURE_READ_SEMAPHORE_RELEASE => {
             let addr = RSX_LABELS_ADDR.wrapping_add(rsx.semaphore_offset);
             let _ = mem.write_u32(addr, arg);
+        }
+        GCM_DRIVER_QUEUE_USER_COMMAND => {
+            rsx.pending_user_commands.push_back(arg);
         }
         NV4097_SET_SURFACE_CLIP_HORIZONTAL => {
             rsx.surface_clip_x = arg & 0xFFFF;
@@ -526,16 +530,8 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
         NV0039_LINE_COUNT => rsx.dma_line_count = arg,
         NV0039_FORMAT => {}
         NV0039_BUFFER_NOTIFY => {
-            let src_base = if rsx.dma_in_loc == 1 && rsx.io_base != 0 {
-                rsx.io_base
-            } else {
-                RSX_VRAM_BASE
-            };
-            let dst_base = if rsx.dma_out_loc == 1 && rsx.io_base != 0 {
-                rsx.io_base
-            } else {
-                RSX_VRAM_BASE
-            };
+            let src_base = rsx_loc_base(rsx, rsx.dma_in_loc, rsx.dma_offset_in);
+            let dst_base = rsx_loc_base(rsx, rsx.dma_out_loc, rsx.dma_offset_out);
             let len = rsx.dma_line_len.min(16 * 1024 * 1024) as usize;
             let lines = rsx.dma_line_count.min(4096);
             if len > 0 && lines > 0 {
@@ -548,8 +544,21 @@ fn execute_method(rsx: &mut RsxEngine, mem: &MemoryBus, method: u32, arg: u32) {
                         let _ = mem.write_bytes(dst_base.wrapping_add(d_off), &buf);
                     }
                 }
+                if rsx.dma_out_loc == 0 && !rsx.hw_uploaded_textures.is_empty() {
+                    let dst_start = rsx.dma_offset_out;
+                    let dst_end = dst_start.saturating_add(rsx.dma_pitch_out.saturating_mul(lines).max(len as u32));
+                    rsx.hw_uploaded_textures.retain(|k| {
+                        k.location != 0 || k.offset >= dst_end || k.offset.saturating_add(k.pitch.saturating_mul(k.height)) <= dst_start
+                    });
+                }
                 rsx.dma_transfers += 1;
                 rsx.prof_blit_ns += t_dma.elapsed().as_nanos() as u64;
+            }
+        }
+        0x1FD8 => {
+            // NV4097_INVALIDATE_L2: Main RAM textures (e.g. dynamic font atlases) may have been updated by CPU/SPU
+            if !rsx.hw_uploaded_textures.is_empty() {
+                rsx.hw_uploaded_textures.retain(|k| k.location == 0);
             }
         }
         NV3062_SET_CONTEXT_DMA_IMAGE_DESTIN => {
@@ -746,6 +755,46 @@ fn upload_hw_tex(
     Some(key)
 }
 
+/// Uploads texture unit 0, automatically detecting 3-plane YUV420 Bink video (`tex0=Y`,
+/// `tex1=cR`, `tex2=cB` at half resolution, `0xA1 = B8|LN`) and decoding full-color RGB.
+fn upload_hw_tex0(rsx: &mut RsxEngine, mem: &MemoryBus) -> Option<crate::HwTexKey> {
+    let tex0 = rsx.textures[0];
+    if !tex0.enabled || tex0.width == 0 || tex0.height == 0 {
+        return None;
+    }
+    let tex1 = rsx.textures[1];
+    let tex2 = rsx.textures[2];
+    let b8_ln = crate::texture::CELL_GCM_TEXTURE_B8 | crate::texture::CELL_GCM_TEXTURE_LN;
+    if (tex0.format & 0xBF) == b8_ln
+        && tex1.enabled
+        && tex2.enabled
+        && (tex1.format & 0xBF) == b8_ln
+        && (tex2.format & 0xBF) == b8_ln
+        && tex1.width * 2 == tex0.width
+        && tex1.height * 2 == tex0.height
+        && tex2.width == tex1.width
+        && tex2.height == tex1.height
+    {
+        let key = crate::HwTexKey {
+            offset: tex0.offset,
+            location: tex0.location,
+            format: tex0.format,
+            width: tex0.width,
+            height: tex0.height,
+            pitch: tex0.pitch,
+            remap: tex0.remap & 0xFFFF,
+            wrap_s: tex0.wrap_s,
+            wrap_t: tex0.wrap_t,
+        };
+        if let Some(rgba) = crate::texture::decode_yuv420_rgba8(&tex0, &tex1, &tex2, rsx.io_base, mem) {
+            rsx.hw_uploaded_textures.insert(key);
+            rsx.hw_pending_textures.push((key, rgba));
+        }
+        return Some(key);
+    }
+    upload_hw_tex(rsx, mem, &tex0)
+}
+
 fn fp_uses_t4_mask(rsx: &mut RsxEngine, mem: &MemoryBus) -> bool {
     let off = rsx.fp_program_offset;
     if off == 0 {
@@ -796,6 +845,16 @@ fn record_hw_draw(
         return;
     }
     let tex0 = rsx.textures[0];
+    // Skip opaque fullscreen blit/overwrite from an offscreen RT whose VRAM copy is empty in HW Vulkan
+    if !rsx.blend.enabled
+        && tex0.enabled
+        && tex0.offset != rsx.surface_color_offset
+        && (rsx.hw_skipped_rts.contains(&tex0.offset)
+            || rsx.hw_primary_rt == Some(tex0.offset))
+    {
+        return;
+    }
+    rsx.hw_drawn_rts.insert(rsx.surface_color_offset);
     // Skip half-res lightmap/bloom fullscreen overwrite pass (scene is already rendered directly to swapchain)
     if !rsx.blend.enabled
         && tex0.enabled
@@ -806,7 +865,7 @@ fn record_hw_draw(
         return;
     }
 
-    let tex_key = upload_hw_tex(rsx, mem, &tex0);
+    let tex_key = upload_hw_tex0(rsx, mem);
     let mask_tex_key = if rsx.textures[4].enabled && fp_uses_t4_mask(rsx, mem) {
         let tex4 = rsx.textures[4];
         upload_hw_tex(rsx, mem, &tex4)
@@ -916,6 +975,37 @@ fn record_hw_draw(
         None
     };
 
+    if trace_rsx_flip() == Some(rsx.stats.flip_count) {
+        let v0 = verts.first().copied().unwrap_or_default();
+        eprintln!(
+            "[RSX-TRACE f={}] CPU-DRAW #{} rt=0x{:X} clip={}x{} mode={} v={} v0=({:.1},{:.1},{:.2},{:.2}) col=({:.2},{:.2},{:.2},{:.2}) uv=({:.2},{:.2}) tex0=({} 0x{:X} {}x{} fmt=0x{:X}) fp=0x{:X} blend={:?} dt={}",
+            rsx.stats.flip_count,
+            rsx.hw_draws.len(),
+            rsx.surface_color_offset,
+            rsx.surface_clip_w,
+            rsx.surface_clip_h,
+            mode,
+            vertex_count,
+            v0.pos[0],
+            v0.pos[1],
+            v0.pos[2],
+            v0.pos[3],
+            v0.color[0],
+            v0.color[1],
+            v0.color[2],
+            v0.color[3],
+            v0.uv[0],
+            v0.uv[1],
+            tex0.enabled as u8,
+            tex0.offset,
+            tex0.width,
+            tex0.height,
+            tex0.format,
+            rsx.fp_program_offset,
+            blend,
+            rsx.depth_test_enable as u8,
+        );
+    }
     rsx.hw_draws.push(crate::HwDrawCmd {
         kind: crate::HwDrawKind::Cpu {
             first_vertex,
@@ -927,6 +1017,7 @@ fn record_hw_draw(
         scissor,
         depth_test: rsx.depth_test_enable,
         depth_write: rsx.depth_write_enable,
+        depth_func: rsx.depth_func,
     });
 }
 
@@ -1118,7 +1209,18 @@ fn emit_gpu_vp_draw_cmd(
     }
 
     let tex0 = rsx.textures[0];
-    let tex_key = upload_hw_tex(rsx, mem, &tex0);
+    if !rsx.blend.enabled
+        && tex0.enabled
+        && tex0.offset != rsx.surface_color_offset
+        && (rsx.hw_skipped_rts.contains(&tex0.offset)
+            || rsx.hw_primary_rt == Some(tex0.offset))
+    {
+        rsx.gpu_data.truncate(data_rollback);
+        rsx.gpu_indices.truncate(first_index as usize);
+        return true;
+    }
+    rsx.hw_drawn_rts.insert(rsx.surface_color_offset);
+    let tex_key = upload_hw_tex0(rsx, mem);
     let mask_tex_key = if rsx.textures[4].enabled && fp_uses_t4_mask(rsx, mem) {
         let tex4 = rsx.textures[4];
         upload_hw_tex(rsx, mem, &tex4)
@@ -1159,6 +1261,26 @@ fn emit_gpu_vp_draw_cmd(
 
     rsx.stats.draw_calls += 1;
     rsx.stats.drawn_vertices += raw_indices.len() as u64;
+    if trace_rsx_flip() == Some(rsx.stats.flip_count) {
+        eprintln!(
+            "[RSX-TRACE f={}] GPU-DRAW #{} rt=0x{:X} clip={}x{} idx={} tex0=({} 0x{:X} {}x{} fmt=0x{:X}) blend={:?} dt={} dw={} cm=0x{:X}",
+            rsx.stats.flip_count,
+            rsx.hw_draws.len(),
+            rsx.surface_color_offset,
+            rsx.surface_clip_w,
+            rsx.surface_clip_h,
+            index_count,
+            tex0.enabled as u8,
+            tex0.offset,
+            tex0.width,
+            tex0.height,
+            tex0.format,
+            blend,
+            rsx.depth_test_enable as u8,
+            rsx.depth_write_enable as u8,
+            rsx.color_mask,
+        );
+    }
     rsx.hw_draws.push(crate::HwDrawCmd {
         kind: crate::HwDrawKind::GpuVp {
             vp_hash,
@@ -1173,6 +1295,7 @@ fn emit_gpu_vp_draw_cmd(
         scissor,
         depth_test: rsx.depth_test_enable,
         depth_write: rsx.depth_write_enable,
+        depth_func: rsx.depth_func,
     });
     true
 }
@@ -1452,24 +1575,54 @@ fn try_record_gpu_vp_indexed(
     )
 }
 
+fn trace_rsx_flip() -> Option<u64> {
+    static FLIP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FLIP.get_or_init(|| {
+        std::env::var("CELLFORGE_TRACE_RSX_FLIP")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+    })
+}
+
 fn clear_surface_color(rsx: &mut RsxEngine, mem: &MemoryBus) {
+    if trace_rsx_flip() == Some(rsx.stats.flip_count) {
+        eprintln!(
+            "[RSX-TRACE f={}] CLEAR color=0x{:08X} rt=0x{:X} clip={}x{} prev_draws={}",
+            rsx.stats.flip_count,
+            rsx.clear_color_argb,
+            rsx.surface_color_offset,
+            rsx.surface_clip_w,
+            rsx.surface_clip_h,
+            rsx.hw_draws.len()
+        );
+    }
     if rsx.hw_vulkan {
         if rsx.surface_clip_w >= 640 && rsx.surface_clip_h >= 480 {
-            let [a, r, g, b] = rsx.clear_color_argb.to_be_bytes();
-            rsx.hw_clear_color = [
-                f32::from(r) / 255.0,
-                f32::from(g) / 255.0,
-                f32::from(b) / 255.0,
-                f32::from(a) / 255.0,
-            ];
-            rsx.hw_vertices.clear();
-            rsx.hw_draws.clear();
-            rsx.gpu_consts.clear();
-            rsx.gpu_data.clear();
-            rsx.gpu_indices.clear();
-            rsx.gpu_uniforms.clear();
-            rsx.gpu_consts_dirty = true;
-            rsx.gpu_last_const_len = 0;
+            let rt = rsx.surface_color_offset;
+            let skip_secondary_black_clear = !rsx.hw_draws.is_empty()
+                && rsx.hw_primary_rt.is_some()
+                && rsx.hw_primary_rt != Some(rt)
+                && rsx.clear_color_argb == 0x0000_0000;
+            if !skip_secondary_black_clear {
+                rsx.hw_primary_rt = Some(rt);
+                let [a, r, g, b] = rsx.clear_color_argb.to_be_bytes();
+                rsx.hw_clear_color = [
+                    f32::from(r) / 255.0,
+                    f32::from(g) / 255.0,
+                    f32::from(b) / 255.0,
+                    f32::from(a) / 255.0,
+                ];
+                rsx.hw_vertices.clear();
+                rsx.hw_draws.clear();
+                rsx.hw_drawn_rts.clear();
+                rsx.gpu_consts.clear();
+                rsx.gpu_data.clear();
+                rsx.gpu_indices.clear();
+                rsx.gpu_uniforms.clear();
+                rsx.gpu_consts_dirty = true;
+                rsx.gpu_last_const_len = 0;
+            }
+            rsx.hw_drawn_rts.insert(rt);
         }
         return;
     }
@@ -1990,11 +2143,29 @@ fn ensure_active_fp(rsx: &mut RsxEngine, mem: &MemoryBus) {
 }
 
 #[inline]
-fn hw_should_skip_draw(rsx: &RsxEngine) -> bool {
-    rsx.hw_vulkan
+fn hw_should_skip_draw(rsx: &mut RsxEngine) -> bool {
+    let skip = rsx.hw_vulkan
         && ((rsx.color_mask & 0x0101_0101) == 0
             || rsx.surface_clip_w < 640
-            || rsx.surface_clip_h < 480)
+            || rsx.surface_clip_h < 480);
+    if skip {
+        if (rsx.color_mask & 0x0101_0101) != 0 {
+            rsx.hw_skipped_rts.insert(rsx.surface_color_offset);
+        }
+        if trace_rsx_flip() == Some(rsx.stats.flip_count) {
+            eprintln!(
+                "[RSX-TRACE f={}] SKIP-DRAW rt=0x{:X} clip={}x{} cm=0x{:X} dt={} dw={}",
+                rsx.stats.flip_count,
+                rsx.surface_color_offset,
+                rsx.surface_clip_w,
+                rsx.surface_clip_h,
+                rsx.color_mask,
+                rsx.depth_test_enable as u8,
+                rsx.depth_write_enable as u8,
+            );
+        }
+    }
+    skip
 }
 
 #[inline(always)]

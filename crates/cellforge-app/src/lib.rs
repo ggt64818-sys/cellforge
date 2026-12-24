@@ -58,6 +58,7 @@ pub struct EmulatorSession {
     kernel: Lv2Kernel,
     ppu: PpuInterpreter,
     jit: Option<PpuJit>,
+    recomp: Option<cellforge_recomp::RecompModule>,
     trace: bool,
     bench_prof: bool,
     prof_ppu_ns: u64,
@@ -148,7 +149,29 @@ impl EmulatorSession {
         }
         let _ = prx::PT_PROC_PRXPARAM;
 
-        let jit = if std::env::var_os("CELLFORGE_NO_JIT").is_some() {
+        let recomp = if let Some(dll_path) = std::env::var_os("CELLFORGE_RECOMP_DLL") {
+            let p = std::path::PathBuf::from(dll_path);
+            match cellforge_recomp::RecompModule::load(&p) {
+                Ok(m) => {
+                    eprintln!(
+                        "[RECOMP] Loaded native DLL '{}' ({} funcs, .text 0x{:08X}..0x{:08X})",
+                        p.display(),
+                        m.func_count,
+                        m.text_start,
+                        m.text_end
+                    );
+                    Some(m)
+                }
+                Err(e) => {
+                    eprintln!("[RECOMP] Failed to load '{}': {e}", p.display());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let jit = if recomp.is_some() || std::env::var_os("CELLFORGE_NO_JIT").is_some() {
             None
         } else {
             Some(PpuJit::new())
@@ -159,6 +182,7 @@ impl EmulatorSession {
             kernel,
             ppu: PpuInterpreter,
             jit,
+            recomp,
             trace: cfg.trace,
             bench_prof: std::env::var_os("CELLFORGE_BENCH").is_some(),
             prof_ppu_ns: 0,
@@ -183,6 +207,27 @@ impl EmulatorSession {
 
     pub fn rsx_stats(&self) -> RsxStats {
         self.kernel.rsx.stats
+    }
+
+    pub fn read_lbp3_fsm(&self) -> (u32, u32, u32, u32, u32, u32, String) {
+        let t22 = 0x00EE_3940u32;
+        let s576 = self.mem.read_u32(t22 + 576).unwrap_or(0);
+        let s580 = self.mem.read_u32(t22 + 580).unwrap_or(0);
+        let s584 = self.mem.read_u32(t22 + 584).unwrap_or(0);
+        let s600 = self.mem.read_u32(t22 + 600).unwrap_or(0);
+        let s1068 = self.mem.read_u32(t22 + 1068).unwrap_or(0);
+        let g = self.mem.read_u32(0x00EA_3C20).unwrap_or(0);
+        let n_players = if g != 0 { self.mem.read_u32(g.wrapping_add(740)).unwrap_or(0xFFFF) } else { 0xFFFF };
+        // Read UTF-16BE string from 0x00F0D010 (error/status message passed to fn_0028CEDC)
+        let mut msg = String::new();
+        for i in 0..48u32 {
+            let ch = self.mem.read_u16(0x00F0_D010 + i * 2).unwrap_or(0);
+            if ch == 0 { break; }
+            if let Some(c) = char::from_u32(ch as u32) {
+                msg.push(c);
+            }
+        }
+        (s576, s580, s584, s600, s1068, n_players, msg)
     }
 
     pub fn enable_hw_vulkan(&mut self, enable: bool) {
@@ -233,6 +278,128 @@ impl EmulatorSession {
                 "  tid={tid} status={:?} PC=0x{:08X} LR=0x{:08X} r3=0x{:X} r4=0x{:X} r5=0x{:X}\n",
                 t.status, t.state.pc, t.state.lr, t.state.gpr[3], t.state.gpr[4], t.state.gpr[5]
             ));
+            if tid == 1 && (0x0092_78B0..=0x0092_7940).contains(&t.state.pc) {
+                let r9 = t.state.gpr[9] as u32;
+                let r5 = t.state.gpr[5] as u32;
+                if r9 != 0 && self.mem.is_mapped(r9, 16) {
+                    let mut h = [0u16; 8];
+                    for i in 0..8 {
+                        h[i] = self.mem.read_u16(r9 + (i as u32) * 2).unwrap_or(0);
+                    }
+                    out.push_str(&format!(
+                        "  [WWS-WAIT] r9=0x{r9:08X} want={r5} slots={h:?}\n"
+                    ));
+                }
+            }
+            if tid == 1 && t.state.pc == 0x00D0_B714 {
+                if self.mem.is_mapped(0x27BA_9580, 0x60) {
+                    let mut w = [0u32; 24];
+                    for i in 0..24 {
+                        w[i] = self.mem.read_u32(0x27BA_9580 + (i as u32) * 4).unwrap_or(0);
+                    }
+                    out.push_str(&format!(
+                        "  [TS-DUMP] run={:08X} rdy={:08X} prdy={:08X} en={:08X} sig={:08X} wait={:08X}\n",
+                        w[0], w[4], w[8], w[12], w[16], w[20]
+                    ));
+                }
+                let bar = self.mem.read_u32(0x00EF_F018).unwrap_or(0);
+                if bar != 0 && self.mem.is_mapped(bar, 0x30) {
+                    let mut b = [0u32; 12];
+                    for i in 0..12 {
+                        b[i] = self.mem.read_u32(bar + (i as u32) * 4).unwrap_or(0);
+                    }
+                    out.push_str(&format!(
+                        "  [BAR-DUMP] @0x{bar:08X}: {:08X} {:08X} {:08X} {:08X} | {:08X} {:08X} {:08X} {:08X} | {:08X} {:08X}\n",
+                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]
+                    ));
+                }
+            }
+            if self.halted.is_some() && tid == 1 {
+                let g = &t.state.gpr;
+                out.push_str(&format!(
+                    "  [FAULT-GPR] r9=0x{:X} r10=0x{:X} r11=0x{:X} r12=0x{:X} r26=0x{:X} r27=0x{:X} r28=0x{:X} r29=0x{:X} r30=0x{:X} r31=0x{:X}\n",
+                    g[9], g[10], g[11], g[12], g[26], g[27], g[28], g[29], g[30], g[31]
+                ));
+                let r5 = g[5] as u32;
+                let base = r5.saturating_sub(0x74);
+                if self.mem.is_mapped(base, 0x90) {
+                    let mut vals = Vec::new();
+                    for off in (0..0x80).step_by(4) {
+                        vals.push(format!("{:08X}", self.mem.read_u32(base + off).unwrap_or(0)));
+                    }
+                    out.push_str(&format!("  [FAULT-MEM] 0x{base:08X}: {}\n", vals.join(" ")));
+                }
+            }
+            if tid == 2 && self.mem.is_mapped(0x00EC_2270, 0x100) {
+                let b_load = self.mem.read_u8(0x00E6_A150).unwrap_or(0xFF);
+                let obj = 0x00EC_2270u32;
+                let mut st = [0u32; 24];
+                for (i, s) in st.iter_mut().enumerate() {
+                    *s = self.mem.read_u32(obj.wrapping_add(0x68 + (i as u32) * 4)).unwrap_or(0xDEAD);
+                    if *s == 2 {
+                        let f_opd = self.mem.read_u32(obj.wrapping_add(0xC8 + (i as u32) * 8)).unwrap_or(0);
+                        let f_pc = self.mem.read_u32(f_opd).unwrap_or(0);
+                        let f_ctx = self.mem.read_u32(obj.wrapping_add(0xCC + (i as u32) * 8)).unwrap_or(0);
+                        out.push_str(&format!("    [LBP3-TASK#{i}] IN_PROGRESS opd=0x{f_opd:08X} pc=0x{f_pc:08X} ctx=0x{f_ctx:08X}\n"));
+                    }
+                }
+                let t22_obj = self.mem.read_u32(obj.wrapping_add(20)).unwrap_or(0);
+                let t22_576 = self.mem.read_u32(t22_obj.wrapping_add(576)).unwrap_or(0xDEAD);
+                let t22_580 = self.mem.read_u32(t22_obj.wrapping_add(580)).unwrap_or(0xDEAD);
+                let t22_584 = self.mem.read_u32(t22_obj.wrapping_add(584)).unwrap_or(0xDEAD);
+                let t22_588 = f32::from_bits(self.mem.read_u32(t22_obj.wrapping_add(588)).unwrap_or(0));
+                let t22_600 = self.mem.read_u32(t22_obj.wrapping_add(600)).unwrap_or(0xDEAD);
+                let t22_1020 = self.mem.read_u32(t22_obj.wrapping_add(1020)).unwrap_or(0xDEAD);
+                let t22_1015 = self.mem.read_u8(t22_obj.wrapping_add(1015)).unwrap_or(0xFF);
+                let t22_1016 = self.mem.read_u8(t22_obj.wrapping_add(1016)).unwrap_or(0xFF);
+                let cfg_ptr = self.mem.read_u32(obj.wrapping_add(84)).unwrap_or(0);
+                let _cfg_148 = if cfg_ptr != 0 { f32::from_bits(self.mem.read_u32(cfg_ptr.wrapping_add(148)).unwrap_or(0)) } else { -1.0 };
+                let c60 = self.mem.read_u32(obj.wrapping_add(60)).unwrap_or(0);
+                let mut c60_w = [0u32; 8];
+                for (i, w) in c60_w.iter_mut().enumerate() {
+                    *w = self.mem.read_u32(c60.wrapping_add((i as u32) * 4)).unwrap_or(0);
+                }
+                let peer_ip = self.mem.read_u32(0x28E6_7AE0 + 48).unwrap_or(0xDEAD);
+                let peer_port = self.mem.read_u16(0x28E6_7AE0 + 52).unwrap_or(0xDEAD);
+                let peer_ts = self.mem.read_u64(0x28E6_7AE0 + 296).unwrap_or(0xDEAD);
+                let g_ip0 = self.mem.read_u32(0x00F8_3800).unwrap_or(0xDEAD);
+                let g_ip4 = self.mem.read_u32(0x00F8_3804).unwrap_or(0xDEAD);
+                out.push_str(&format!(
+                    "    [LBP3-WAIT] *0x00E6A150={b_load} obj=0x{obj:08X} t22=0x{t22_obj:08X} (+576={t22_576}, +580={t22_580}, +584={t22_584}, +588={t22_588:.3}, +600={t22_600}, +1015={t22_1015}, +1016={t22_1016}, +1020={t22_1020}) peer(ip=0x{peer_ip:08X},port=0x{peer_port:04X},ts={peer_ts}) g_ip=(0x{g_ip0:08X},0x{g_ip4:08X})\n"
+                ));
+            }
+        }
+        if std::env::var("CELLFORGE_DUMP_DIALOG").is_ok() {
+            let pat16: Vec<u8> = "Returning to Pod".encode_utf16().flat_map(|c| c.to_be_bytes()).collect();
+            let mut found = 0usize;
+            let mut addr = 0x2000_0000u32;
+            let mut page = vec![0u8; 0x10000];
+            while addr < 0x2F00_0000 && found < 8 {
+                if self.mem.read_bytes(addr, &mut page).is_ok() {
+                    if let Some(pos) = page.windows(pat16.len()).position(|w| w == pat16.as_slice()) {
+                        found += 1;
+                        let start = pos.saturating_sub(128) & !1;
+                        let end = (pos + 256).min(page.len()) & !1;
+                        let mut s16 = String::new();
+                        for ch in page[start..end].chunks_exact(2) {
+                            let u = u16::from_be_bytes([ch[0], ch[1]]);
+                            if (0x20..0x7F).contains(&u) {
+                                s16.push(u as u8 as char);
+                            } else if u == 0 {
+                                s16.push('|');
+                            } else {
+                                s16.push('.');
+                            }
+                        }
+                        let s8: String = page[start..end]
+                            .iter()
+                            .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
+                            .collect();
+                        out.push_str(&format!("[DIALOG-UTF16 @0x{:08X}] {s16}\n[DIALOG-ASCII @0x{:08X}] {s8}\n", addr + pos as u32, addr + pos as u32));
+                    }
+                }
+                addr = addr.wrapping_add(0x10000);
+            }
         }
         if !self.kernel.opened_files.is_empty() {
             out.push_str(&format!("Opened files ({}):\n", self.kernel.opened_files.len()));
@@ -288,6 +455,31 @@ impl EmulatorSession {
         )
     }
 
+    pub fn audio_last_peak(&self) -> f32 {
+        self.kernel.audio.last_peak
+    }
+
+    pub fn audio_qa_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.kernel.audio.active_blocks,
+            self.kernel.audio.zero_dropouts,
+            self.kernel.audio.boundary_clicks,
+            self.kernel.audio.max_zero_run_in_active,
+        )
+    }
+
+    pub fn audio_wasapi_underruns(&self) -> u64 {
+        self.kernel.audio.wasapi_underruns()
+    }
+
+    pub fn start_simulated_wasapi_output(&mut self) {
+        self.kernel.audio.start_simulated_wasapi_output();
+    }
+
+    pub fn save_audio_wav(&self) {
+        self.kernel.audio.save_wav_if_requested();
+    }
+
     pub fn last_opened_file(&self) -> Option<(&str, bool)> {
         self.kernel
             .opened_files
@@ -297,37 +489,34 @@ impl EmulatorSession {
 
     pub fn mix_audio_block(&mut self) -> [f32; cellforge_audio::AUDIO_BLOCK_SAMPLES * 2] {
         let out = self.kernel.audio.mix_block(&self.mem).unwrap_or([0.0; 512]);
-        self.kernel.wake_audio_notify_waiters();
+        let _ = self.kernel.wake_audio_notify_waiters();
         out
     }
 
     /// Pumps one due 256-sample (5.333 ms) 48 kHz audio block into the host WASAPI ringbuffer
-    /// and wakes the guest's `cellAudio` notify thread.
-    ///
-    /// Mixing at most one block per call guarantees that the guest PPU audio thread gets scheduled
-    /// between consecutive `cellAudio` ticks to service the notify event and signal SPURS MultiStream.
-    /// When live WASAPI output is active, maintains an 8-block (~42.7 ms) jitter buffer so 60 Hz
-    /// VSync presentation never starves the host audio callback.
-    pub fn pump_audio(&mut self) -> bool {
+    /// and returns the woken `cellAudio` notify thread IDs (if a block was mixed).
+    fn pump_audio_woken(&mut self) -> Option<Vec<u64>> {
         if !self.kernel.audio.has_running_port() {
             self.last_audio_mix = std::time::Instant::now();
-            return false;
+            return None;
         }
-        const BLOCK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(5_333);
-        const MAX_LAG: std::time::Duration = std::time::Duration::from_micros(5_333 * 6);
+        // Exact 256 / 48000 s = 5,333,333 ns (prevents any long-term clock drift vs WASAPI)
+        const BLOCK_INTERVAL: std::time::Duration = std::time::Duration::from_nanos(5_333_333);
+        const MAX_LAG: std::time::Duration = std::time::Duration::from_millis(64);
         let now = std::time::Instant::now();
         let elapsed = now.saturating_duration_since(self.last_audio_mix);
 
         let interval = if self.kernel.audio.has_host_output() {
             let queued = self.kernel.audio.queued_stereo_frames();
-            let target_frames = cellforge_audio::AUDIO_BLOCK_SAMPLES * 10;
-            let high_water = cellforge_audio::AUDIO_BLOCK_SAMPLES * 16;
+            let low_water = cellforge_audio::AUDIO_BLOCK_SAMPLES * 14; // ~75 ms safety cushion
+            let high_water = cellforge_audio::AUDIO_BLOCK_SAMPLES * 28; // ~149 ms cap
             if queued >= high_water {
                 self.last_audio_mix = now;
-                return false;
+                return None;
             }
-            if queued < target_frames {
-                std::time::Duration::from_micros(4_200)
+            if queued < low_water {
+                // Gentle 11% catch-up (4.8 ms vs 5.333 ms) so queue refills smoothly without outrunning SPU
+                std::time::Duration::from_micros(4_800)
             } else {
                 BLOCK_INTERVAL
             }
@@ -336,15 +525,85 @@ impl EmulatorSession {
         };
 
         if elapsed < interval {
-            return false;
+            return None;
         }
-        if elapsed > MAX_LAG || interval != BLOCK_INTERVAL {
-            self.last_audio_mix = now;
+        // Never consume an unwritten zero block while MultiStream SPU is still finishing its DMA!
+        // Deferring by ~1 ms keeps `read_index` in exact lockstep with SPU (zero dropouts/clicks).
+        if elapsed < std::time::Duration::from_millis(18)
+            && self.kernel.any_spurs_audio_worker_busy()
+            && self.kernel.audio.is_next_block_silent(&self.mem)
+        {
+            return None;
+        }
+        // CRITICAL: Always preserve fractional elapsed time (`+= interval`) even during catch-up!
+        // Resetting `last_audio_mix = now` threw away 0.67ms/frame (600 vs 625 blocks / 3.33s = 4% starvation).
+        if elapsed > MAX_LAG {
+            self.last_audio_mix = now - MAX_LAG + interval;
         } else {
-            self.last_audio_mix += BLOCK_INTERVAL;
+            self.last_audio_mix += interval;
         }
-        let _ = self.mix_audio_block();
-        true
+        let _ = self.kernel.audio.mix_block(&self.mem);
+        Some(self.kernel.wake_audio_notify_waiters())
+    }
+
+    pub fn pump_audio(&mut self) -> bool {
+        self.pump_audio_woken().is_some()
+    }
+
+    /// Immediately schedules ONLY the specified woken audio/SPURS threads (never advancing
+    /// `tid=1` or unrelated background worker threads) so every 5.333 ms `cellAudio` tick is
+    /// serviced with sub-millisecond latency without stealing frame budget.
+    fn service_woken_audio_threads(&mut self, audio_tids: &[u64]) {
+        if audio_tids.is_empty() {
+            return;
+        }
+        if self.kernel.current_thread_id().is_some_and(|id| !audio_tids.contains(&id)) {
+            self.kernel.threads.yield_current();
+            self.slice_used = 0;
+        }
+        for _ in 0..32 {
+            let next_tid = match self.kernel.threads.current {
+                Some(id) => Some(id),
+                None => self.kernel.threads.ready_queue.front().copied(),
+            };
+            if !next_tid.is_some_and(|id| audio_tids.contains(&id)) {
+                break;
+            }
+            if self.step_slice(16_384).is_some() {
+                break;
+            }
+        }
+    }
+
+    /// Pumps ALL due 48 kHz audio blocks (up to 4 per call to handle slow frame spikes smoothly)
+    /// and immediately schedules ONLY the woken audio/SPURS threads (never advancing `tid=1`).
+    pub fn service_audio_during_wait(&mut self) {
+        for _ in 0..4 {
+            let pumped = self.pump_audio_woken();
+            let mut tids = pumped.clone().unwrap_or_default();
+            for id in self.kernel.wake_spurs_efw_waiters() {
+                if !tids.contains(&id) {
+                    tids.push(id);
+                }
+            }
+            if !tids.is_empty() {
+                self.service_woken_audio_threads(&tids);
+            }
+            if pumped.is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Runs paced background EdgeZlib decompression threads (`0xFFFF_FFFD`) during spare
+    /// 60 Hz frame-pace idle time so asset streaming costs 0 ms on active render frames.
+    pub fn service_background_io_during_wait(&mut self) {
+        let tids = self.kernel.wake_lfq_pace_waiters();
+        if !tids.is_empty() {
+            self.kernel.in_idle_io_service = true;
+            self.service_woken_audio_threads(&tids);
+            self.kernel.in_idle_io_service = false;
+        }
     }
 
     pub fn current_ppu_state(&self) -> Option<&PpuThreadState> {
@@ -525,10 +784,17 @@ impl EmulatorSession {
             let state = &mut self.kernel.threads.threads.get_mut(&tid).unwrap().state;
             let ppu = &mut self.ppu;
             let jit = &mut self.jit;
+            let recomp = &self.recomp;
             let mem = &self.mem;
             mem.with_batch_read_lock(|| {
                 while ran < budget {
-                    if let Some(jit_engine) = jit.as_mut() {
+                    if let Some(rc) = recomp.as_ref() {
+                        let executed = unsafe { rc.run(state, mem, budget - ran) };
+                        if executed > 0 {
+                            ran += executed;
+                            continue;
+                        }
+                    } else if let Some(jit_engine) = jit.as_mut() {
                         let executed = unsafe { jit_engine.run_block(state, mem, budget - ran) };
                         if executed > 0 {
                             ran += executed;
@@ -559,6 +825,30 @@ impl EmulatorSession {
 
         self.steps += ran;
         self.slice_used += ran;
+        if prof && std::env::var_os("CELLFORGE_THREAD_PROF").is_some() {
+            use std::sync::Mutex;
+            static TPROF: std::sync::OnceLock<Mutex<(u64, std::collections::HashMap<u64, (u64, u64)>)>> =
+                std::sync::OnceLock::new();
+            let m = TPROF.get_or_init(|| Mutex::new((0, std::collections::HashMap::new())));
+            if let Ok(mut g) = m.lock() {
+                g.0 += ran;
+                let e = g.1.entry(tid).or_insert((0, 0));
+                e.0 += ran;
+                e.1 = last_pc;
+                if g.0 >= 500_000_000 {
+                    let mut v: Vec<(u64, u64, u64)> = g.1.iter().map(|(&k, &(s, pc))| (k, s, pc)).collect();
+                    v.sort_by(|a, b| b.1.cmp(&a.1));
+                    let top: Vec<String> = v.iter().take(5).map(|(k, s, pc)| format!("t{k}={:.1}M@0x{pc:08X}", *s as f64 / 1e6)).collect();
+                    let mut hle_v: Vec<(&String, &u64)> = self.kernel.frame_hle_counts.iter().collect();
+                    hle_v.sort_by(|a, b| b.1.cmp(a.1));
+                    let hle_top: Vec<String> = hle_v.iter().take(4).map(|(n, c)| format!("{n}={c}")).collect();
+                    eprintln!("[TPROF f={}] {} | HLE: {}", self.kernel.rsx.stats.flip_count, top.join(" "), hle_top.join(" "));
+                    self.kernel.frame_hle_counts.clear();
+                    g.0 = 0;
+                    g.1.clear();
+                }
+            }
+        }
 
         if let Some(err) = mem_err {
             self.halted = Some(HaltReason::MemoryFault { pc: last_pc, err });
@@ -574,9 +864,22 @@ impl EmulatorSession {
             }
             StepOutcome::Syscall => {
                 let t_sys = if prof { Some(std::time::Instant::now()) } else { None };
+                let sys_r11 = if prof {
+                    self.kernel.threads.threads.get(&tid).map(|t| t.state.gpr[11]).unwrap_or(0)
+                } else {
+                    0
+                };
                 let sys_out = self.kernel.handle_current_syscall(&self.mem);
                 if let Some(t) = t_sys {
-                    self.prof_sys_ns += t.elapsed().as_nanos() as u64;
+                    let ns = t.elapsed().as_nanos() as u64;
+                    self.prof_sys_ns += ns;
+                    if ns >= 2_500_000 && std::env::var_os("CELLFORGE_TRACE_SPIKES").is_some() {
+                        eprintln!(
+                            "[SLOW-SYS f={}] tid={tid} pc=0x{last_pc:08X} r11={sys_r11} dt={:.2}ms",
+                            self.kernel.rsx.stats.flip_count,
+                            (ns as f64) / 1e6
+                        );
+                    }
                 }
                 match sys_out {
                     SyscallOutcome::Continue => {
@@ -623,14 +926,14 @@ impl EmulatorSession {
         while self.steps < target_steps {
             if self.steps.wrapping_sub(last_audio_check_step) >= 65_536 {
                 last_audio_check_step = self.steps;
-                self.pump_audio();
+                self.service_audio_during_wait();
             }
             let rem = target_steps - self.steps;
             if self.step_slice(rem).is_some() {
                 break;
             }
             if self.kernel.rsx.stats.flip_count > start_flips {
-                self.pump_audio();
+                self.service_audio_during_wait();
                 return self.kernel.rsx.take_latest_frame();
             }
             slices += 1;
@@ -638,7 +941,7 @@ impl EmulatorSession {
                 break;
             }
         }
-        self.pump_audio();
+        self.service_audio_during_wait();
         self.kernel.rsx.take_latest_frame()
     }
 }

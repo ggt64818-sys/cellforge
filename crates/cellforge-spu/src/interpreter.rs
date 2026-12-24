@@ -222,6 +222,7 @@ impl SpuInterpreter {
             0x041 => {
                 let ea = (i16_s << 2) as u32;
                 state.ls_write_qword(ea, state.gpr[rt]);
+                state.mark_ls_dma_dirty((ea & SPU_LS_MASK & !15) as usize, 16);
                 state.pc = next_pc;
                 return Ok(SpuStepOutcome::Continue);
             }
@@ -797,6 +798,20 @@ fn exec_ext(insn: u32, pc: u32, next_pc: u32, state: &mut SpuThreadState) -> Opt
             });
         }
         0x049 => state.gpr[rt] = std::array::from_fn(|i| !(a[i] | b[i])),
+        // absdb (0x053): 16x u8 absolute difference |a[k] - b[k]|
+        0x053 => {
+            let ab = gpr_to_bytes(a);
+            let bb = gpr_to_bytes(b);
+            state.gpr[rt] = bytes_to_gpr(std::array::from_fn(|k| ab[k].abs_diff(bb[k])));
+        }
+        // avgb (0x0D3): 16x u8 rounded average (a[k] + b[k] + 1) >> 1
+        0x0D3 => {
+            let ab = gpr_to_bytes(a);
+            let bb = gpr_to_bytes(b);
+            state.gpr[rt] = bytes_to_gpr(std::array::from_fn(|k| {
+                ((u16::from(ab[k]) + u16::from(bb[k]) + 1) >> 1) as u8
+            }));
+        }
         0x0C8 => {
             state.gpr[rt] = std::array::from_fn(|i| {
                 let hi = ((a[i] >> 16) as u16).wrapping_add((b[i] >> 16) as u16) as u32;
@@ -1010,9 +1025,10 @@ fn exec_ext(insn: u32, pc: u32, next_pc: u32, state: &mut SpuThreadState) -> Opt
         0x2B6 => state.gpr[rt] = map_halfwords(a, |h| ((h as i8) as i16) as u16),
         0x2C0 => state.gpr[rt] = std::array::from_fn(|i| if a[i] > b[i] { u32::MAX } else { 0 }),
         0x2C1 => state.gpr[rt] = std::array::from_fn(|i| a[i] & !b[i]),
+        // Cell SPU extended-range single-precision float compare (no NaN/Inf; exp=0xFF is largest finite; denormals -> 0).
         0x2C2 => {
             state.gpr[rt] = std::array::from_fn(|i| {
-                if f32::from_bits(a[i]) > f32::from_bits(b[i]) { u32::MAX } else { 0 }
+                if spu_f32_key(a[i]) > spu_f32_key(b[i]) { u32::MAX } else { 0 }
             });
         }
         // Double-precision FPD: dfcgt(0x2C3), dfcmgt(0x2CB), dfa(0x2CC), dfs(0x2CD), dfm(0x2CE),
@@ -1084,7 +1100,7 @@ fn exec_ext(insn: u32, pc: u32, next_pc: u32, state: &mut SpuThreadState) -> Opt
         0x2C9 => state.gpr[rt] = std::array::from_fn(|i| a[i] | !b[i]),
         0x2CA => {
             state.gpr[rt] = std::array::from_fn(|i| {
-                if f32::from_bits(a[i]).abs() > f32::from_bits(b[i]).abs() { u32::MAX } else { 0 }
+                if spu_f32_key(a[i]).unsigned_abs() > spu_f32_key(b[i]).unsigned_abs() { u32::MAX } else { 0 }
             });
         }
         0x2D0 => {
@@ -1126,12 +1142,12 @@ fn exec_ext(insn: u32, pc: u32, next_pc: u32, state: &mut SpuThreadState) -> Opt
         // Float cmp/interp & Int multiply & halt eq
         0x3C2 => {
             state.gpr[rt] = std::array::from_fn(|i| {
-                if f32::from_bits(a[i]) == f32::from_bits(b[i]) { u32::MAX } else { 0 }
+                if spu_f32_key(a[i]) == spu_f32_key(b[i]) { u32::MAX } else { 0 }
             });
         }
         0x3CA => {
             state.gpr[rt] = std::array::from_fn(|i| {
-                if f32::from_bits(a[i]).abs() == f32::from_bits(b[i]).abs() { u32::MAX } else { 0 }
+                if spu_f32_key(a[i]).unsigned_abs() == spu_f32_key(b[i]).unsigned_abs() { u32::MAX } else { 0 }
             });
         }
         0x3C4 => state.gpr[rt] = std::array::from_fn(|i| lo16_i(a[i]).wrapping_mul(lo16_i(b[i])) as u32),
@@ -1168,4 +1184,18 @@ fn exec_ext(insn: u32, pc: u32, next_pc: u32, state: &mut SpuThreadState) -> Opt
     }
     state.pc = next_pc;
     Some(SpuStepOutcome::Continue)
+}
+
+/// Cell SPU extended-range single-precision float ordering key.
+/// SPU single-precision has no NaN/Inf (exponent 0xFF is valid finite extended range,
+/// so 0x7FFF_FFFF is the maximum positive float) and flushes denormals (exp == 0) to +0.
+#[inline]
+fn spu_f32_key(u: u32) -> i32 {
+    if (u & 0x7F80_0000) == 0 {
+        0
+    } else if (u & 0x8000_0000) != 0 {
+        -((u & 0x7FFF_FFFF) as i32)
+    } else {
+        (u & 0x7FFF_FFFF) as i32
+    }
 }

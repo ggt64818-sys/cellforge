@@ -1,10 +1,16 @@
 /target/
+/target_build/
+/LBP3_PC/
+/LBP3_recomp_build/
+/RaymanLegends_PC/
+/recomp_rayman/
 /.superpowers/
 /tests_data/
 /dev_hdd0/
 /dev_flash/
 **/*.rs.bk
 *.pdb
+*.log
 *.iso
 *.pup
 *.PUP

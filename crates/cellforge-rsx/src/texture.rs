@@ -470,10 +470,126 @@ pub fn decode_texture_rgba8(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus)
         let _ = mem.with_mapped_atomic(RSX_VRAM_BASE, crate::RSX_VRAM_INITIAL_SIZE, |vram| {
             use rayon::prelude::*;
             let vram_len = vram.len();
+            let identity_remap = (tex.remap & 0xFFFF) == 0xAAE4;
+            // Fast 4-row block-wise DXT1/DXT3/DXT5 decode: decodes each 4x4 block ONCE (4x faster!)
+            if (w & 3) == 0
+                && (h & 3) == 0
+                && matches!(
+                    base_fmt,
+                    CELL_GCM_TEXTURE_COMPRESSED_DXT1
+                        | CELL_GCM_TEXTURE_COMPRESSED_DXT23
+                        | CELL_GCM_TEXTURE_COMPRESSED_DXT45
+                )
+            {
+                let blocks_x = (w >> 2) as usize;
+                let row_stride = (w as usize) * 4;
+                let block_bytes: usize = if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT1 { 8 } else { 16 };
+                let row_blocks_bytes = blocks_x * block_bytes;
+                let pitch = if is_linear && (tex.pitch as usize) >= row_blocks_bytes {
+                    tex.pitch as usize
+                } else {
+                    row_blocks_bytes
+                };
+                out.par_chunks_exact_mut(row_stride * 4)
+                    .enumerate()
+                    .for_each(|(by, band)| {
+                        let row_off = (tex.offset as usize).saturating_add(by.saturating_mul(pitch));
+                        let mut cache = TexBlockCache::default();
+                        for bx in 0..blocks_x {
+                            let off = row_off.saturating_add(bx * block_bytes);
+                            if off + block_bytes > vram_len {
+                                continue;
+                            }
+                            if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT1 {
+                                let mut blk8 = [0u8; 8];
+                                for i in 0..8 {
+                                    blk8[i] = vram[off + i].load(Ordering::Relaxed);
+                                }
+                                cache.load_color_block(&blk8, true);
+                                for ly in 0..4 {
+                                    let dst_row = ly * row_stride + bx * 16;
+                                    for lx in 0..4 {
+                                        let c = cache.sample_color(lx, ly);
+                                        let mapped = if identity_remap { c } else { apply_texture_remap(c, tex.remap) };
+                                        band[dst_row + lx * 4..dst_row + lx * 4 + 4].copy_from_slice(&mapped);
+                                    }
+                                }
+                            } else {
+                                for i in 0..8 {
+                                    cache.alpha_bytes[i] = vram[off + i].load(Ordering::Relaxed);
+                                }
+                                if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT45 {
+                                    cache.load_dxt5_alpha();
+                                }
+                                let mut blk8 = [0u8; 8];
+                                for i in 0..8 {
+                                    blk8[i] = vram[off + 8 + i].load(Ordering::Relaxed);
+                                }
+                                cache.load_color_block(&blk8, false);
+                                for ly in 0..4 {
+                                    let dst_row = ly * row_stride + bx * 16;
+                                    for lx in 0..4 {
+                                        let idx = ly * 4 + lx;
+                                        let alpha = if base_fmt == CELL_GCM_TEXTURE_COMPRESSED_DXT23 {
+                                            let byte = cache.alpha_bytes[idx >> 1];
+                                            let nibble = if (idx & 1) == 0 { byte & 0xF } else { byte >> 4 };
+                                            (nibble << 4) | nibble
+                                        } else {
+                                            let a_code = ((cache.dxt5_alpha_bits >> (idx * 3)) & 0x7) as usize;
+                                            cache.dxt5_alpha_lut[a_code]
+                                        };
+                                        let mut c = cache.sample_color(lx, ly);
+                                        c[3] = alpha;
+                                        let mapped = if identity_remap { c } else { apply_texture_remap(c, tex.remap) };
+                                        band[dst_row + lx * 4..dst_row + lx * 4 + 4].copy_from_slice(&mapped);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                return;
+            }
+            let log_w = w.next_power_of_two().trailing_zeros().min(16);
+            let log_h = h.next_power_of_two().trailing_zeros().min(16);
+            let common = log_w.min(log_h);
+            let common_mask = if common >= 32 { u32::MAX } else { (1u32 << common) - 1 };
+            let x_rem_mask = if log_w > common { (1u32 << (log_w - common)) - 1 } else { 0 };
+            let y_rem_mask = if log_h > common { (1u32 << (log_h - common)) - 1 } else { 0 };
+            let morton_fast = |tx: u32, y_part: u32, y_high: u32| -> u32 {
+                let mut idx = part1by1(tx & common_mask) | y_part;
+                if log_w > common {
+                    idx |= ((tx >> common) & x_rem_mask) << (2 * common);
+                } else {
+                    idx |= y_high;
+                }
+                idx
+            };
             out.par_chunks_exact_mut((w as usize) * 4)
                 .enumerate()
                 .for_each(|(ty_usize, row)| {
                     let ty = ty_usize as u32;
+                    let y_part = part1by1(ty & common_mask) << 1;
+                    let y_high = if log_h > common {
+                        ((ty >> common) & y_rem_mask) << (2 * common)
+                    } else {
+                        0
+                    };
+                    // Fast path for linear A8R8G8B8 with identity remap
+                    if is_linear && base_fmt == CELL_GCM_TEXTURE_A8R8G8B8 && identity_remap {
+                        let pitch = tex.pitch.max(w.saturating_mul(4)) as usize;
+                        let row_off = (tex.offset as usize) + (ty as usize) * pitch;
+                        if row_off + (w as usize) * 4 <= vram_len {
+                            for tx in 0..(w as usize) {
+                                let o = row_off + tx * 4;
+                                let d = tx * 4;
+                                row[d] = vram[o + 1].load(Ordering::Relaxed);
+                                row[d + 1] = vram[o + 2].load(Ordering::Relaxed);
+                                row[d + 2] = vram[o + 3].load(Ordering::Relaxed);
+                                row[d + 3] = vram[o].load(Ordering::Relaxed);
+                            }
+                            return;
+                        }
+                    }
                     let mut cache = TexBlockCache::default();
                     for tx in 0..w {
                         let rgba = match base_fmt {
@@ -553,7 +669,7 @@ pub fn decode_texture_rgba8(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus)
                                     let pitch = tex.pitch.max(w) as usize;
                                     (tex.offset as usize) + (ty as usize) * pitch + (tx as usize)
                                 } else {
-                                    (tex.offset as usize) + morton_index(tx, ty, w, h) as usize
+                                    (tex.offset as usize) + morton_fast(tx, y_part, y_high) as usize
                                 };
                                 if off < vram_len {
                                     let v = vram[off].load(Ordering::Relaxed);
@@ -567,7 +683,7 @@ pub fn decode_texture_rgba8(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus)
                                     let pitch = tex.pitch.max(w.saturating_mul(2)) as usize;
                                     (tex.offset as usize) + (ty as usize) * pitch + (tx as usize) * 2
                                 } else {
-                                    (tex.offset as usize) + (morton_index(tx, ty, w, h) as usize) * 2
+                                    (tex.offset as usize) + (morton_fast(tx, y_part, y_high) as usize) * 2
                                 };
                                 if off + 2 <= vram_len {
                                     let px = u16::from_be_bytes([
@@ -603,7 +719,7 @@ pub fn decode_texture_rgba8(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus)
                                     let pitch = tex.pitch.max(w.saturating_mul(4)) as usize;
                                     (tex.offset as usize) + (ty as usize) * pitch + ((tx as usize) << 2)
                                 } else {
-                                    (tex.offset as usize) + ((morton_index(tx, ty, w, h) as usize) << 2)
+                                    (tex.offset as usize) + ((morton_fast(tx, y_part, y_high) as usize) << 2)
                                 };
                                 if off + 4 <= vram_len {
                                     [
@@ -617,13 +733,78 @@ pub fn decode_texture_rgba8(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus)
                                 }
                             }
                         };
-                        let mapped = apply_texture_remap(rgba, tex.remap);
+                        let mapped = if identity_remap {
+                            rgba
+                        } else {
+                            apply_texture_remap(rgba, tex.remap)
+                        };
                         let d = (tx as usize) * 4;
                         row[d..d + 4].copy_from_slice(&mapped);
                     }
                 });
         });
     } else {
+        // Fast parallel Main RAM (`location == 1`) path for linear B8 (e.g. LBP3 1024x2048 font atlas)
+        // and linear A8R8G8B8: single bulk `mem.read_bytes` + rayon (~0.4 ms vs 45 ms per-pixel!).
+        let base_addr = if tex.offset >= 0x1000_0000 {
+            tex.offset
+        } else {
+            io_base.wrapping_add(tex.offset)
+        };
+        let identity_remap = (tex.remap & 0xFFFF) == 0xAAE4;
+        if is_linear && base_fmt == CELL_GCM_TEXTURE_B8 {
+            let pitch = (tex.pitch as usize).max(w as usize);
+            if let Some(total) = pitch.checked_mul(h as usize) {
+                let mut src = vec![0u8; total];
+                if mem.read_bytes(base_addr, &mut src).is_ok() {
+                    use rayon::prelude::*;
+                    let remap = tex.remap;
+                    out.par_chunks_exact_mut((w as usize) * 4)
+                        .enumerate()
+                        .for_each(|(ty, row)| {
+                            let row_off = ty * pitch;
+                            for tx in 0..(w as usize) {
+                                let v = src[row_off + tx];
+                                let rgba = [v, v, v, v];
+                                let mapped = if identity_remap {
+                                    rgba
+                                } else {
+                                    apply_texture_remap(rgba, remap)
+                                };
+                                let d = tx * 4;
+                                row[d..d + 4].copy_from_slice(&mapped);
+                            }
+                        });
+                    return Some(out);
+                }
+            }
+        } else if is_linear && base_fmt == CELL_GCM_TEXTURE_A8R8G8B8 {
+            let pitch = (tex.pitch as usize).max((w as usize) * 4);
+            if let Some(total) = pitch.checked_mul(h as usize) {
+                let mut src = vec![0u8; total];
+                if mem.read_bytes(base_addr, &mut src).is_ok() {
+                    use rayon::prelude::*;
+                    let remap = tex.remap;
+                    out.par_chunks_exact_mut((w as usize) * 4)
+                        .enumerate()
+                        .for_each(|(ty, row)| {
+                            let row_off = ty * pitch;
+                            for tx in 0..(w as usize) {
+                                let o = row_off + tx * 4;
+                                let rgba = [src[o + 1], src[o + 2], src[o + 3], src[o]];
+                                let mapped = if identity_remap {
+                                    rgba
+                                } else {
+                                    apply_texture_remap(rgba, remap)
+                                };
+                                let d = tx * 4;
+                                row[d..d + 4].copy_from_slice(&mapped);
+                            }
+                        });
+                    return Some(out);
+                }
+            }
+        }
         for ty in 0..h {
             for tx in 0..w {
                 let u = (tx as f32 + 0.5) / (w as f32);
@@ -637,6 +818,74 @@ pub fn decode_texture_rgba8(tex: &RsxTextureUnit, io_base: u32, mem: &MemoryBus)
             }
         }
     }
+    Some(out)
+}
+
+/// Decodes a 3-plane planar YUV420 video frame (e.g. PS3 Bink video: `Y` at `w x h` B8 linear,
+/// `cR` and `cB` at `(w/2) x (h/2)` B8 linear) into full-color BT.601 RGBA8 using `rayon`.
+pub fn decode_yuv420_rgba8(
+    y_tex: &RsxTextureUnit,
+    v_tex: &RsxTextureUnit,
+    u_tex: &RsxTextureUnit,
+    io_base: u32,
+    mem: &MemoryBus,
+) -> Option<Vec<u8>> {
+    let w = y_tex.width as usize;
+    let h = y_tex.height as usize;
+    if w < 16 || h < 16 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let cw = v_tex.width as usize;
+    let ch = v_tex.height as usize;
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let read_plane = |t: &RsxTextureUnit, pw: usize, ph: usize| -> Option<(Vec<u8>, usize)> {
+        let pitch = (t.pitch as usize).max(pw);
+        let total = pitch.checked_mul(ph)?;
+        let base = if t.location == 1 {
+            if t.offset >= 0x1000_0000 {
+                t.offset
+            } else if io_base != 0 {
+                io_base.wrapping_add(t.offset)
+            } else {
+                RSX_VRAM_BASE.wrapping_add(t.offset)
+            }
+        } else {
+            RSX_VRAM_BASE.wrapping_add(t.offset)
+        };
+        let mut buf = vec![0u8; total];
+        mem.read_bytes(base, &mut buf).ok()?;
+        Some((buf, pitch))
+    };
+    let (y_buf, y_pitch) = read_plane(y_tex, w, h)?;
+    let (v_buf, v_pitch) = read_plane(v_tex, cw, ch)?;
+    let (u_buf, u_pitch) = read_plane(u_tex, cw, ch)?;
+
+    use rayon::prelude::*;
+    let mut out = vec![0u8; w * h * 4];
+    out.par_chunks_exact_mut(w * 4)
+        .enumerate()
+        .for_each(|(py, row)| {
+            let cy = (py >> 1).min(ch - 1);
+            let y_row = py * y_pitch;
+            let v_row = cy * v_pitch;
+            let u_row = cy * u_pitch;
+            for px in 0..w {
+                let cx = (px >> 1).min(cw - 1);
+                let yv = (y_buf[y_row + px] as f32 - 16.0) * 1.164383;
+                let cv = v_buf[v_row + cx] as f32 - 128.0;
+                let cu = u_buf[u_row + cx] as f32 - 128.0;
+                let r = (yv + 1.596027 * cv).clamp(0.0, 255.0) as u8;
+                let g = (yv - 0.391762 * cu - 0.812968 * cv).clamp(0.0, 255.0) as u8;
+                let b = (yv + 2.017232 * cu).clamp(0.0, 255.0) as u8;
+                let d = px * 4;
+                row[d] = r;
+                row[d + 1] = g;
+                row[d + 2] = b;
+                row[d + 3] = 255;
+            }
+        });
     Some(out)
 }
 

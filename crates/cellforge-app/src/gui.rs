@@ -238,14 +238,39 @@ impl AppWindow {
                 KeyCode::ArrowRight | KeyCode::KeyD => {
                     input.set_button(0, false, buttons::CELL_PAD_CTRL_RIGHT, pressed)
                 }
-                KeyCode::Space | KeyCode::KeyZ => {
+                // Cross (Jump / Confirm)
+                KeyCode::Space | KeyCode::KeyZ | KeyCode::KeyK => {
                     input.set_button(0, true, buttons::CELL_PAD_CTRL_CROSS, pressed)
                 }
-                KeyCode::KeyX => {
+                // Square (Attack / Slap)
+                KeyCode::KeyF | KeyCode::KeyJ | KeyCode::KeyX => {
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_SQUARE, pressed)
+                }
+                // Circle (Murphy / Action / Back)
+                KeyCode::KeyE | KeyCode::KeyL | KeyCode::KeyC => {
                     input.set_button(0, true, buttons::CELL_PAD_CTRL_CIRCLE, pressed)
+                }
+                // Triangle
+                KeyCode::KeyQ | KeyCode::KeyI | KeyCode::KeyV => {
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_TRIANGLE, pressed)
+                }
+                // Sprint / Run (R2 + R1)
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_R2, pressed);
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_R1, pressed);
+                }
+                // L1 / L2
+                KeyCode::Tab => {
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_L1, pressed)
+                }
+                KeyCode::ControlLeft | KeyCode::ControlRight => {
+                    input.set_button(0, true, buttons::CELL_PAD_CTRL_L2, pressed)
                 }
                 KeyCode::Enter => {
                     input.set_button(0, false, buttons::CELL_PAD_CTRL_START, pressed)
+                }
+                KeyCode::Backspace => {
+                    input.set_button(0, false, buttons::CELL_PAD_CTRL_SELECT, pressed)
                 }
                 _ => {}
             }
@@ -386,6 +411,7 @@ impl ApplicationHandler for AppWindow {
                     let input = sess.input();
                     self.xbox_connected = self.xinput.poll(&input);
                     let steps_before = sess.steps;
+                    let t_emu = Instant::now();
                     if !self.paused {
                         if let Some(frame) = sess.step_until_flip_or_budget(45_000_000) {
                             got_flip = true;
@@ -397,6 +423,44 @@ impl ApplicationHandler for AppWindow {
                         if let Some(frame) = sess.take_latest_frame() {
                             got_flip = true;
                             self.latest_frame = Some(frame);
+                        }
+                    }
+                    let emu_ms = t_emu.elapsed().as_secs_f64() * 1000.0;
+                    if got_flip {
+                        static PREV_UR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        static PREV_ZD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let ur = sess.audio_wasapi_underruns();
+                        let (_, zd, clk, _) = sess.audio_qa_stats();
+                        let p_ur = PREV_UR.swap(ur, std::sync::atomic::Ordering::Relaxed);
+                        let p_zd = PREV_ZD.swap(zd, std::sync::atomic::Ordering::Relaxed);
+                        if ur > p_ur || zd > p_zd || emu_ms > 22.0 {
+                            if let Ok(exe) = std::env::current_exe() {
+                                if let Some(dir) = exe.parent() {
+                                    use std::io::Write;
+                                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(dir.join("audio_diag.log"))
+                                    {
+                                        let (nd, nt) = self.latest_frame.as_ref().and_then(|fr| fr.hw_frame.as_ref()).map(|h| (h.draws.len(), h.new_textures.len())).unwrap_or((0, 0));
+                                        let _ = writeln!(
+                                            f,
+                                            "t={:.2}s f={} emu={:.1}ms gpu={:.1}ms draws={} ntex={} ur={} (+{}) zd={} (+{}) clk={}",
+                                            self.start_time.elapsed().as_secs_f64(),
+                                            sess.rsx_stats().flip_count,
+                                            emu_ms,
+                                            self.last_gpu_ms,
+                                            nd,
+                                            nt,
+                                            ur,
+                                            ur.saturating_sub(p_ur),
+                                            zd,
+                                            zd.saturating_sub(p_zd),
+                                            clk
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     let flips_now = sess.rsx_stats().flip_count;
@@ -486,6 +550,7 @@ impl ApplicationHandler for AppWindow {
                         s.current_ppu_state().cloned(),
                         s.halted.as_ref().map(|h| format!("HALTED: {h:?}")),
                         s.audio_stats(),
+                        s.audio_wasapi_underruns(),
                         last_file,
                     )
                 });
@@ -560,6 +625,7 @@ impl ApplicationHandler for AppWindow {
                         ppu_snap,
                         halted_str,
                         (audio_blks, audio_peak, audio_on),
+                        audio_underruns,
                         last_file,
                     )) = &sess_snap
                     else {
@@ -605,10 +671,11 @@ impl ApplicationHandler for AppWindow {
                                 }
                             ));
                             ui.label(format!(
-                                "Audio: {} | blocks={} | peak={:.2}",
+                                "Audio: {} | blocks={} | peak={:.2} | underruns={}",
                                 if *audio_on { "RUNNING (48 kHz)" } else { "IDLE" },
                                 audio_blks,
-                                audio_peak
+                                audio_peak,
+                                audio_underruns
                             ));
                             if let Some(lf) = last_file {
                                 ui.label(format!("Last file: {lf}"));
@@ -633,11 +700,13 @@ impl ApplicationHandler for AppWindow {
                                 }
                             }
                             ui.separator();
-                            ui.checkbox(&mut fps_limit_60, "60 FPS Limit");
+                            let mut turbo_mode = !fps_limit_60;
+                            ui.checkbox(&mut turbo_mode, "Turbo / Fast-Forward (Uncapped Speed)");
+                            fps_limit_60 = !turbo_mode;
                             if ui.button("Stop / Back to Launcher").clicked() {
                                 action_stop = true;
                             }
-                            ui.small("Controls: Xbox Gamepad (XInput) | WASD/Arrows = D-Pad | Space = Cross | Esc = Quit");
+                            ui.small("Controls: Xbox Pad | WASD/Arrows=Move | Space/Z=Jump(X) | F/J/X=Attack(Sq) | E/C=Action(O) | Shift=Sprint | Enter=Start");
                         });
                 });
 
@@ -656,6 +725,11 @@ impl ApplicationHandler for AppWindow {
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
 
+                if let Some(sess) = &mut self.session {
+                    if !self.paused {
+                        sess.service_audio_during_wait();
+                    }
+                }
                 if let Some(renderer) = &mut self.renderer {
                     let t_gpu = Instant::now();
                     let _ = renderer.render_frame(
@@ -667,28 +741,40 @@ impl ApplicationHandler for AppWindow {
                     self.last_gpu_ms =
                         self.last_gpu_ms * 0.8 + (t_gpu.elapsed().as_secs_f32() * 1000.0) * 0.2;
                 }
+                if let Some(sess) = &mut self.session {
+                    if !self.paused {
+                        sess.service_audio_during_wait();
+                    }
+                }
 
-                // Accurate 60.0 FPS frame pacer ONLY after an actual game flip (never sleep on non-flip ticks)
+                // Accurate 60.0 Hz (1.0x speed) frame pacer after each flip:
+                // - Never speeds up to "catch up" after a slow frame (`max(after)`).
+                // - Never inserts an extra 16.67ms sleep after a slow frame (no 60 -> 30 FPS halving).
+                // - Keeps audio pumped during the wait with 8 PPU slices per audio block.
                 if self.fps_limit_60 && got_flip && !self.paused {
                     if let Some(sess) = &mut self.session {
                         const FRAME_PERIOD: std::time::Duration =
                             std::time::Duration::from_micros(16_667);
-                        let now = Instant::now();
-                        if now > self.next_frame_deadline + std::time::Duration::from_millis(50) {
-                            self.next_frame_deadline = now + FRAME_PERIOD;
-                        } else {
-                            self.next_frame_deadline += FRAME_PERIOD;
-                        }
+                        let cur_start = Instant::now();
+                        self.next_frame_deadline =
+                            (self.next_frame_deadline + FRAME_PERIOD).max(cur_start);
                         loop {
-                            if sess.pump_audio() {
-                                let _ = sess.step_slice(8_192);
-                            }
+                            sess.service_audio_during_wait();
                             let cur = Instant::now();
                             if cur >= self.next_frame_deadline {
                                 break;
                             }
                             let rem = self.next_frame_deadline - cur;
-                            if rem > std::time::Duration::from_millis(2) {
+                            if rem > std::time::Duration::from_millis(5) {
+                                sess.service_background_io_during_wait();
+                                sess.service_audio_during_wait();
+                            }
+                            let cur2 = Instant::now();
+                            if cur2 >= self.next_frame_deadline {
+                                break;
+                            }
+                            let rem2 = self.next_frame_deadline - cur2;
+                            if rem2 > std::time::Duration::from_millis(2) {
                                 std::thread::sleep(std::time::Duration::from_millis(1));
                             } else {
                                 std::hint::spin_loop();

@@ -1,0 +1,177 @@
+//! CLI entry point for `cellforge-recomp` (PS3 EBOOT.ELF -> native x86-64 DLL).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "cellforge-recomp",
+    about = "CellForge PS3 Static Recompiler (PowerPC-64 EBOOT.ELF -> native C -> x86-64 DLL)"
+)]
+struct Cli {
+    /// Path to decrypted PS3 EBOOT.ELF
+    elf: PathBuf,
+
+    /// Output directory for generated C files and compiled DLL
+    #[arg(short, long, default_value = "recomp_out")]
+    out_dir: PathBuf,
+
+    /// Output DLL filename (inside out_dir unless absolute)
+    #[arg(long, default_value = "game_recomp.dll")]
+    dll: PathBuf,
+
+    /// Number of PS3 functions per generated C translation unit
+    #[arg(long, default_value_t = 300)]
+    funcs_per_unit: usize,
+
+    /// Clang optimization flag (-O2 or -O3)
+    #[arg(long, default_value = "-O2")]
+    opt: String,
+
+    /// Only generate C source files without compiling to DLL
+    #[arg(long)]
+    emit_only: bool,
+
+    /// Package a standalone clickable Windows .exe (e.g. RaymanLegends.exe) alongside the DLL
+    #[arg(long)]
+    package_exe: Option<String>,
+
+    /// Path to PS3_GAME folder written into cellforge_game.ini for the standalone .exe
+    #[arg(long)]
+    game_dir: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let t0 = Instant::now();
+
+    let elf_bytes = match std::fs::read(&cli.elf) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[RECOMP] Failed to read '{}': {e}", cli.elf.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!(
+        "[RECOMP] Analyzing '{}' ({:.2} MB)...",
+        cli.elf.display(),
+        elf_bytes.len() as f64 / (1024.0 * 1024.0)
+    );
+    let analyzed = match cellforge_recomp::analyzer::analyze_elf(&elf_bytes) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[RECOMP] ELF analysis error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!(
+        "[RECOMP] Found {} functions in .text [0x{:08X}..0x{:08X}] ({:.2} MB, {} insns) in {:.2}s",
+        analyzed.funcs.len(),
+        analyzed.text_start,
+        analyzed.text_end,
+        (analyzed.text_end - analyzed.text_start) as f64 / (1024.0 * 1024.0),
+        analyzed.code.len(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    let t_gen = Instant::now();
+    let gen = match cellforge_recomp::codegen::generate_c_project(
+        &analyzed,
+        &cli.out_dir,
+        cli.funcs_per_unit,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("[RECOMP] C codegen error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let total_insns = (gen.translated_insns + gen.fallback_insns).max(1);
+    eprintln!(
+        "[RECOMP] Generated {} C files in {:.2}s ({} translated [{:.1}%], {} fallback)",
+        gen.c_files.len(),
+        t_gen.elapsed().as_secs_f64(),
+        gen.translated_insns,
+        100.0 * (gen.translated_insns as f64) / (total_insns as f64),
+        gen.fallback_insns,
+    );
+
+    if cli.emit_only {
+        return ExitCode::SUCCESS;
+    }
+
+    let dll_path = if cli.dll.is_absolute() {
+        cli.dll
+    } else {
+        cli.out_dir.join(&cli.dll)
+    };
+    let t_cc = Instant::now();
+    if let Err(e) = cellforge_recomp::compiler::compile_to_dll(
+        &cli.out_dir,
+        &gen.c_files,
+        &dll_path,
+        &cli.opt,
+    ) {
+        eprintln!("[RECOMP] Compile error: {e}");
+        return ExitCode::FAILURE;
+    }
+    eprintln!(
+        "[RECOMP] Built native DLL '{}' in {:.2}s (total {:.2}s)!",
+        dll_path.display(),
+        t_cc.elapsed().as_secs_f64(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    if let Some(exe_name) = cli.package_exe {
+        let exe_file = if exe_name.to_ascii_lowercase().ends_with(".exe") {
+            exe_name
+        } else {
+            format!("{exe_name}.exe")
+        };
+        let src_runtime = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("cellforge.exe")))
+            .filter(|p| p.is_file());
+        let Some(runtime_exe) = src_runtime else {
+            eprintln!("[RECOMP] Could not find cellforge.exe next to cellforge-recomp.exe");
+            return ExitCode::FAILURE;
+        };
+        let dst_exe = cli.out_dir.join(&exe_file);
+        if let Err(e) = std::fs::copy(&runtime_exe, &dst_exe) {
+            eprintln!("[RECOMP] Failed to copy runtime to '{}': {e}", dst_exe.display());
+            return ExitCode::FAILURE;
+        }
+        let game_dir = cli.game_dir.unwrap_or_else(|| {
+            cli.elf
+                .parent()
+                .and_then(|usrdir| usrdir.parent())
+                .unwrap_or(cli.elf.as_path())
+                .to_path_buf()
+        });
+        let dll_name = dll_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let ini = format!(
+            "# Auto-generated by cellforge-recomp\ngame_dir={}\nrecomp_dll={}\n",
+            game_dir.display(),
+            dll_name
+        );
+        let ini_path = cli.out_dir.join("cellforge_game.ini");
+        if let Err(e) = std::fs::write(&ini_path, ini) {
+            eprintln!("[RECOMP] Failed to write '{}': {e}", ini_path.display());
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "[RECOMP] Packaged standalone game executable: '{}' (double-click to play!)",
+            dst_exe.display()
+        );
+    }
+
+    ExitCode::SUCCESS
+}

@@ -1,6 +1,7 @@
 //! PS3 `cellAudio` 8-port 48 kHz f32 ring-buffer mixer + optional Windows WASAPI (`cpal`) output.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cellforge_memory::{MemoryBus, MemoryError, PAGE_SIZE};
@@ -73,10 +74,31 @@ pub struct AudioEngine {
     ports: [AudioPort; MAX_AUDIO_PORTS],
     output_queue: Arc<Mutex<VecDeque<f32>>>,
     _stream: Option<cpal::Stream>,
+    sim_wasapi_stop: Option<Arc<AtomicBool>>,
+    pub wasapi_underruns: Arc<AtomicU64>,
     pub host_sample_rate: u32,
     pub blocks_mixed: u64,
     pub last_peak: f32,
     pub max_peak: f32,
+    // Objective audio quality telemetry
+    pub active_blocks: u64,
+    pub zero_dropouts: u64,
+    pub boundary_clicks: u64,
+    pub max_zero_run_in_active: u64,
+    cur_zero_run: u64,
+    seen_audio: bool,
+    prev_peak: f32,
+    prev_last_l: f32,
+    prev_last_r: f32,
+    wav_samples: Option<Vec<i16>>,
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        if let Some(stop) = self.sim_wasapi_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Default for AudioEngine {
@@ -94,15 +116,58 @@ impl AudioEngine {
                 AUDIO_BLOCK_SAMPLES * 2 * 32,
             ))),
             _stream: None,
+            sim_wasapi_stop: None,
+            wasapi_underruns: Arc::new(AtomicU64::new(0)),
             host_sample_rate: AUDIO_SAMPLE_RATE,
             blocks_mixed: 0,
             last_peak: 0.0,
             max_peak: 0.0,
+            active_blocks: 0,
+            zero_dropouts: 0,
+            boundary_clicks: 0,
+            max_zero_run_in_active: 0,
+            cur_zero_run: 0,
+            seen_audio: false,
+            prev_peak: 0.0,
+            prev_last_l: 0.0,
+            prev_last_r: 0.0,
+            wav_samples: if std::env::var_os("CELLFORGE_DUMP_WAV").is_some() {
+                Some(Vec::with_capacity(48_000 * 2 * 60))
+            } else {
+                None
+            },
         }
     }
 
     pub fn has_running_port(&self) -> bool {
         self.initialized && self.ports.iter().any(|p| p.open && p.running)
+    }
+
+    /// Returns true if the next block to be consumed across all running ports is currently all-zero
+    /// in guest RAM (used to avoid racing ahead of an in-flight async SPU audio DMA write).
+    pub fn is_next_block_silent(&self, mem: &MemoryBus) -> bool {
+        if !self.initialized {
+            return true;
+        }
+        let mut probe = [0u8; 64];
+        for port in &self.ports {
+            if !port.open || !port.running {
+                continue;
+            }
+            let ch = port.channels as usize;
+            let block_bytes = AUDIO_BLOCK_SAMPLES * ch * 4;
+            let block_idx = (port.read_index % u64::from(port.blocks)) as u32;
+            let addr = port.port_addr + block_idx * (block_bytes as u32);
+            // Probe start, middle, and end of the 256-sample block (fast O(1) check)
+            for &off in &[0u32, (block_bytes / 2) as u32, (block_bytes.saturating_sub(64)) as u32] {
+                if mem.read_bytes(addr + off, &mut probe).is_ok()
+                    && probe.iter().any(|&b| b != 0)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn set_port_level(&mut self, port: u32, level: f32) -> Result<(), AudioError> {
@@ -127,7 +192,62 @@ impl AudioEngine {
     }
 
     pub fn has_host_output(&self) -> bool {
-        self._stream.is_some()
+        self._stream.is_some() || self.sim_wasapi_stop.is_some()
+    }
+
+    pub fn wasapi_underruns(&self) -> u64 {
+        self.wasapi_underruns.load(Ordering::Relaxed)
+    }
+
+    /// Starts a headless 48 kHz real-time consumer thread (480 stereo frames every 10 ms)
+    /// that mimics Windows WASAPI shared-mode draining so headless tests measure true
+    /// host-side underruns objectively.
+    pub fn start_simulated_wasapi_output(&mut self) {
+        if self.has_host_output() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let queue = Arc::clone(&self.output_queue);
+        let underruns = Arc::clone(&self.wasapi_underruns);
+        self.sim_wasapi_stop = Some(stop);
+        std::thread::spawn(move || {
+            const PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
+            const FRAMES_PER_PERIOD: usize = 480; // 10 ms at 48 kHz
+            const PREBUFFER_SAMPLES: usize = AUDIO_BLOCK_SAMPLES * 2 * 6; // 32 ms pre-buffer
+            let mut next = std::time::Instant::now() + PERIOD;
+            let mut buffering = true;
+            let mut ever_started = false;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let now = std::time::Instant::now();
+                if now < next {
+                    std::thread::sleep(next - now);
+                }
+                next += PERIOD;
+                let mut q = queue.lock().unwrap();
+                if buffering {
+                    if q.len() >= PREBUFFER_SAMPLES {
+                        buffering = false;
+                        ever_started = true;
+                    } else {
+                        continue;
+                    }
+                }
+                let mut had_underrun = false;
+                for _ in 0..FRAMES_PER_PERIOD {
+                    if q.len() >= 2 {
+                        let _ = q.pop_front();
+                        let _ = q.pop_front();
+                    } else {
+                        had_underrun = true;
+                    }
+                }
+                if had_underrun && ever_started {
+                    underruns.fetch_add(1, Ordering::Relaxed);
+                    buffering = true;
+                }
+            }
+        });
     }
 
     pub fn queued_stereo_frames(&self) -> usize {
@@ -147,6 +267,9 @@ impl AudioEngine {
     pub fn quit(&mut self) {
         self.initialized = false;
         self._stream = None;
+        if let Some(stop) = self.sim_wasapi_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
         for p in &mut self.ports {
             *p = AudioPort::default();
         }
@@ -172,6 +295,9 @@ impl AudioEngine {
         self.host_sample_rate = out_rate;
         let config: cpal::StreamConfig = def_cfg.into();
         let queue = Arc::clone(&self.output_queue);
+        let underruns = Arc::clone(&self.wasapi_underruns);
+        const STARTUP_PREBUFFER_SAMPLES: usize = AUDIO_BLOCK_SAMPLES * 2 * 6; // 32 ms initial pre-buffer
+        const RECOVER_PREBUFFER_SAMPLES: usize = AUDIO_BLOCK_SAMPLES * 2 * 3; // 16 ms fast recovery
         let ratio = (AUDIO_SAMPLE_RATE as f64) / (out_rate as f64);
         let mut frac: f64 = 0.0;
         let mut cur_l: f32 = 0.0;
@@ -181,12 +307,41 @@ impl AudioEngine {
         let mut last_l: f32 = 0.0;
         let mut last_r: f32 = 0.0;
         let mut primed = false;
+        let mut buffering = true;
+        let mut ever_started = false;
 
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
                     let mut q = queue.lock().unwrap();
+                    if buffering {
+                        let target = if ever_started {
+                            RECOVER_PREBUFFER_SAMPLES
+                        } else {
+                            STARTUP_PREBUFFER_SAMPLES
+                        };
+                        if q.len() >= target {
+                            buffering = false;
+                            ever_started = true;
+                        } else {
+                            for frame in data.chunks_exact_mut(out_channels) {
+                                last_l *= 0.992;
+                                last_r *= 0.992;
+                                if out_channels == 1 {
+                                    frame[0] = (last_l + last_r) * 0.5;
+                                } else {
+                                    frame[0] = last_l;
+                                    frame[1] = last_r;
+                                    for extra in &mut frame[2..] {
+                                        *extra = 0.0;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    let mut had_underrun = false;
                     if out_rate == AUDIO_SAMPLE_RATE {
                         for frame in data.chunks_exact_mut(out_channels) {
                             let (l, r) = if q.len() >= 2 {
@@ -196,6 +351,7 @@ impl AudioEngine {
                                 last_r = r;
                                 (l, r)
                             } else {
+                                had_underrun = true;
                                 // Smooth exponential fade-out on underrun prevents audible clicks/pops
                                 last_l *= 0.992;
                                 last_r *= 0.992;
@@ -223,6 +379,8 @@ impl AudioEngine {
                             let t = frac as f32;
                             let l = cur_l + (next_l - cur_l) * t;
                             let r = cur_r + (next_r - cur_r) * t;
+                            last_l = l;
+                            last_r = r;
                             if out_channels == 1 {
                                 frame[0] = (l + r) * 0.5;
                             } else {
@@ -241,11 +399,17 @@ impl AudioEngine {
                                     next_l = q.pop_front().unwrap();
                                     next_r = q.pop_front().unwrap();
                                 } else {
+                                    had_underrun = true;
                                     next_l *= 0.992;
                                     next_r *= 0.992;
                                 }
                             }
                         }
+                    }
+                    if had_underrun && ever_started {
+                        underruns.fetch_add(1, Ordering::Relaxed);
+                        buffering = true;
+                        primed = false;
                     }
                 },
                 |err| eprintln!("[cellAudio] host output error: {err}"),
@@ -452,15 +616,81 @@ impl AudioEngine {
         if peak > self.max_peak {
             self.max_peak = peak;
         }
+        // Objective audio continuity & click telemetry
+        if peak > 0.005 {
+            self.seen_audio = true;
+            self.active_blocks += 1;
+            if self.cur_zero_run > 0 && self.cur_zero_run <= 20 {
+                // Short silence gap (1..20 blocks = 5..106ms) surrounded by active audio = dropout!
+                self.zero_dropouts += self.cur_zero_run;
+                if self.cur_zero_run > self.max_zero_run_in_active {
+                    self.max_zero_run_in_active = self.cur_zero_run;
+                }
+            }
+            self.cur_zero_run = 0;
+            let dl = (mixed[0] - self.prev_last_l).abs();
+            let dr = (mixed[1] - self.prev_last_r).abs();
+            if self.prev_peak > 0.01 && (dl > 0.20 || dr > 0.20) {
+                self.boundary_clicks += 1;
+            }
+        } else if self.seen_audio {
+            self.cur_zero_run += 1;
+            if self.prev_peak > 0.05 && (self.prev_last_l.abs() > 0.15 || self.prev_last_r.abs() > 0.15) {
+                self.boundary_clicks += 1;
+            }
+        }
+        self.prev_peak = peak;
+        self.prev_last_l = mixed[AUDIO_BLOCK_SAMPLES * 2 - 2];
+        self.prev_last_r = mixed[AUDIO_BLOCK_SAMPLES * 2 - 1];
 
-        if self._stream.is_some() {
+        if let Some(wav) = self.wav_samples.as_mut() {
+            for &s in &mixed {
+                wav.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+            }
+        }
+
+        if self.has_host_output() {
             let mut q = self.output_queue.lock().unwrap();
-            // Cap queue at ~170ms (32 blocks = 16384 stereo samples) to prevent latency buildup
-            if q.len() < AUDIO_BLOCK_SAMPLES * 2 * 32 {
+            // Cap queue at ~213ms (40 blocks = 20480 stereo samples) to prevent latency buildup
+            if q.len() < AUDIO_BLOCK_SAMPLES * 2 * 40 {
                 q.extend(mixed.iter().copied());
             }
         }
         Ok(mixed)
+    }
+
+    pub fn save_wav_if_requested(&self) {
+        let (Ok(path), Some(samples)) = (std::env::var("CELLFORGE_DUMP_WAV"), self.wav_samples.as_ref()) else {
+            return;
+        };
+        if samples.is_empty() {
+            return;
+        }
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        buf.extend_from_slice(&AUDIO_SAMPLE_RATE.to_le_bytes());
+        buf.extend_from_slice(&(AUDIO_SAMPLE_RATE * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        if let Err(e) = std::fs::write(&path, &buf) {
+            eprintln!("[AUDIO-QA] Failed to write WAV {path}: {e}");
+        } else {
+            eprintln!(
+                "[AUDIO-QA] Saved {:.2}s WAV -> {path}",
+                (samples.len() as f64) / (AUDIO_SAMPLE_RATE as f64 * 2.0)
+            );
+        }
     }
 }
 
@@ -514,5 +744,27 @@ mod tests {
             audio.port_start(p),
             Err(AudioError::InvalidPort(_))
         ));
+    }
+
+    #[test]
+    fn test_is_next_block_silent_and_soft_limiter() {
+        let mem = MemoryBus::new().unwrap();
+        let mut audio = AudioEngine::new();
+        audio.init(&mem).unwrap();
+        let p = audio.port_open(&mem, 2, 8, 1.0).unwrap();
+        audio.port_start(p).unwrap();
+        assert!(audio.is_next_block_silent(&mem));
+
+        let cfg = audio.get_port_config(p).unwrap();
+        // Write hot sample 2.0 to verify soft-knee limiter stays strictly < 1.0
+        mem.write_bytes(cfg.port_addr, &2.0f32.to_be_bytes()).unwrap();
+        mem.write_bytes(cfg.port_addr + 4, &(-0.5f32).to_be_bytes()).unwrap();
+        assert!(!audio.is_next_block_silent(&mem));
+
+        let mixed = audio.mix_block(&mem).unwrap();
+        assert!(mixed[0] > 0.95 && mixed[0] < 1.0, "soft limiter output: {}", mixed[0]);
+        assert!((mixed[1] - (-0.5)).abs() < 1e-5, "linear region output: {}", mixed[1]);
+        // Consumed block is cleared and read_index advanced, so next block is silent again
+        assert!(audio.is_next_block_silent(&mem));
     }
 }

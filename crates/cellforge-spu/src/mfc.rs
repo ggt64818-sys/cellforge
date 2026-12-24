@@ -224,11 +224,11 @@ fn execute_dma(state: &mut SpuThreadState, mem: &MemoryBus, cmd: u32) -> Result<
             if size == 0 || lsa.saturating_add(size) > SPU_LS_SIZE {
                 return Ok(());
             }
-            if ea == 0 {
+            if ea < 0x10000 {
                 state.ls[lsa..lsa + size].fill(0);
-                // If an optional PIC plugin slot is NULL, place `bi $lr` (`0x35000000`) at entry
+                // If an optional FMOD PIC plugin slot is NULL, place `bi $lr` (`0x35000000`) at entry
                 // so calling an unattached DSP plugin acts as a clean no-op instead of `stop 0`.
-                if lsa == 0x1A900 && size >= 4 {
+                if ea == 0 && lsa == 0x1A900 && size >= 4 {
                     state.ls[lsa..lsa + 4].copy_from_slice(&0x3500_0000u32.to_be_bytes());
                 }
                 state.mark_ls_dma_dirty(lsa, size);

@@ -256,6 +256,14 @@ impl PpuBackend for PpuInterpreter {
                 let xo = bits(insn, 21, 30);
                 let lk = bits(insn, 31, 31) != 0;
                 match xo {
+                    // mcrf
+                    0 => {
+                        let bf = bits(insn, 6, 8) as u8;
+                        let bfa = bits(insn, 11, 13) as u8;
+                        let field = (state.cr >> ((7 - bfa) * 4)) & 0xF;
+                        state.set_cr_field(bf, field as u8);
+                        state.pc = next_pc;
+                    }
                     // bclr / bclrl
                     16 => {
                         let target = state.lr & !3;
@@ -264,6 +272,10 @@ impl PpuBackend for PpuInterpreter {
                             state.lr = next_pc;
                         }
                         state.pc = if taken { target } else { next_pc };
+                    }
+                    // isync
+                    150 => {
+                        state.pc = next_pc;
                     }
                     // crnor / crandc / crxor / crnand / crand / creqv / crorc / cror
                     33 | 129 | 193 | 225 | 257 | 289 | 417 | 449 => {
@@ -663,6 +675,56 @@ impl PpuBackend for PpuInterpreter {
                     149 => {
                         let addr = ea_indexed(state, ra, rb)?;
                         mem.write_u64(addr, state.gpr[rt])?;
+                    }
+                    // ldux
+                    53 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        let val = mem.read_u64(addr)?;
+                        state.gpr[rt] = val;
+                        state.gpr[ra] = u64::from(addr);
+                    }
+                    // stdux
+                    181 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        mem.write_u64(addr, state.gpr[rt])?;
+                        state.gpr[ra] = u64::from(addr);
+                    }
+                    // lwaux
+                    373 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        let val = mem.read_u32(addr)? as i32 as i64 as u64;
+                        state.gpr[rt] = val;
+                        state.gpr[ra] = u64::from(addr);
+                    }
+                    // ldbrx
+                    532 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        state.gpr[rt] = mem.read_u64(addr)?.swap_bytes();
+                    }
+                    // lwbrx
+                    534 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        state.gpr[rt] = u64::from(mem.read_u32(addr)?.swap_bytes());
+                    }
+                    // stdbrx
+                    660 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        mem.write_u64(addr, state.gpr[rt].swap_bytes())?;
+                    }
+                    // stwbrx
+                    662 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        mem.write_u32(addr, (state.gpr[rt] as u32).swap_bytes())?;
+                    }
+                    // lhbrx
+                    790 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        state.gpr[rt] = u64::from(mem.read_u16(addr)?.swap_bytes());
+                    }
+                    // sthbrx
+                    918 => {
+                        let addr = ea_indexed(state, ra, rb)?;
+                        mem.write_u16(addr, (state.gpr[rt] as u16).swap_bytes())?;
                     }
                     // stwcx. (strict Rc == 1)
                     150 => {

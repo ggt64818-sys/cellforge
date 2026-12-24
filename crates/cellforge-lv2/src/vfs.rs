@@ -162,6 +162,16 @@ impl VfsMountTable {
         file.write(data).map_err(|_| CELL_EINVAL)
     }
 
+    pub fn ftruncate(&mut self, fd: u32, size: u64) -> Result<(), u64> {
+        let file = self.fds.get_mut(&fd).ok_or(CELL_EBADF)?;
+        file.set_len(size).map_err(|_| CELL_EINVAL)
+    }
+
+    pub fn fsync(&mut self, fd: u32) -> Result<(), u64> {
+        let file = self.fds.get_mut(&fd).ok_or(CELL_EBADF)?;
+        file.flush().map_err(|_| CELL_EINVAL)
+    }
+
     pub fn lseek(&mut self, fd: u32, offset: i64, whence: u32) -> Result<u64, u64> {
         let file = self.fds.get_mut(&fd).ok_or(CELL_EBADF)?;
         let pos = match whence {

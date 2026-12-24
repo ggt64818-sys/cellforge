@@ -187,6 +187,73 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
 
     // VA-form instructions (6-bit opcode in bits 26..31)
     match xo6 {
+        // vmladduhm: 8x u16 (a*b + c) mod 2^16
+        34 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let c = state.vr[vc];
+            state.vr[vd] = std::array::from_fn(|i| {
+                let hi = (((a[i] >> 16) as u16).wrapping_mul((b[i] >> 16) as u16))
+                    .wrapping_add((c[i] >> 16) as u16);
+                let lo = ((a[i] as u16).wrapping_mul(b[i] as u16)).wrapping_add(c[i] as u16);
+                (u32::from(hi) << 16) | u32::from(lo)
+            });
+            return StepOutcome::Continue;
+        }
+        // vmsumubm / vmsummbm: 4x word sum of 4 byte products + c
+        36 | 37 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let c = state.vr[vc];
+            state.vr[vd] = std::array::from_fn(|i| {
+                let mut acc = c[i] as i32;
+                for k in 0..4 {
+                    let av = if xo6 == 36 {
+                        i32::from(a[i * 4 + k])
+                    } else {
+                        i32::from(a[i * 4 + k] as i8)
+                    };
+                    let bv = i32::from(b[i * 4 + k]);
+                    acc = acc.wrapping_add(av * bv);
+                }
+                acc as u32
+            });
+            return StepOutcome::Continue;
+        }
+        // vmsumuhm / vmsumuhs: 4x word sum of 2 u16 products + c
+        38 | 39 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let c = state.vr[vc];
+            state.vr[vd] = std::array::from_fn(|i| {
+                let p0 = u64::from(a[i] >> 16) * u64::from(b[i] >> 16);
+                let p1 = u64::from(a[i] & 0xFFFF) * u64::from(b[i] & 0xFFFF);
+                let sum = p0 + p1 + u64::from(c[i]);
+                if xo6 == 39 {
+                    sum.min(u64::from(u32::MAX)) as u32
+                } else {
+                    sum as u32
+                }
+            });
+            return StepOutcome::Continue;
+        }
+        // vmsumshm / vmsumshs: 4x word sum of 2 i16 products + c
+        40 | 41 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let c = state.vr[vc];
+            state.vr[vd] = std::array::from_fn(|i| {
+                let p0 = i64::from((a[i] >> 16) as i16) * i64::from((b[i] >> 16) as i16);
+                let p1 = i64::from(a[i] as i16) * i64::from(b[i] as i16);
+                let sum = p0 + p1 + i64::from(c[i] as i32);
+                if xo6 == 41 {
+                    sum.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 as u32
+                } else {
+                    sum as i32 as u32
+                }
+            });
+            return StepOutcome::Continue;
+        }
         // vsel
         42 => {
             let a = state.vr[va];
@@ -903,6 +970,43 @@ pub fn exec_op4(insn: u32, state: &mut PpuThreadState) -> StepOutcome {
             let a = state.vr[va];
             let b = state.vr[vb];
             state.vr[vd] = [!(a[0] | b[0]), !(a[1] | b[1]), !(a[2] | b[2]), !(a[3] | b[3])];
+        }
+        // vmuloub (8), vmulouh (72), vmulosb (136), vmulosh (200),
+        // vmuleub (264), vmuleuh (328), vmulesb (392), vmulesh (456)
+        8 | 136 | 264 | 392 => {
+            let a = vr_to_bytes(state.vr[va]);
+            let b = vr_to_bytes(state.vr[vb]);
+            let signed = xo11 == 136 || xo11 == 392;
+            let odd = xo11 == 8 || xo11 == 136;
+            let mut out = [0u8; 16];
+            for i in 0..8 {
+                let idx = i * 2 + usize::from(odd);
+                let prod = if signed {
+                    (i16::from(a[idx] as i8) * i16::from(b[idx] as i8)) as u16
+                } else {
+                    u16::from(a[idx]) * u16::from(b[idx])
+                };
+                out[i * 2..i * 2 + 2].copy_from_slice(&prod.to_be_bytes());
+            }
+            state.vr[vd] = bytes_to_vr(out);
+        }
+        72 | 200 | 328 | 456 => {
+            let a = state.vr[va];
+            let b = state.vr[vb];
+            let signed = xo11 == 200 || xo11 == 456;
+            let odd = xo11 == 72 || xo11 == 200;
+            state.vr[vd] = std::array::from_fn(|i| {
+                let (ah, bh) = if odd {
+                    (a[i] as u16, b[i] as u16)
+                } else {
+                    ((a[i] >> 16) as u16, (b[i] >> 16) as u16)
+                };
+                if signed {
+                    (i32::from(ah as i16) * i32::from(bh as i16)) as u32
+                } else {
+                    u32::from(ah) * u32::from(bh)
+                }
+            });
         }
         _ => return StepOutcome::Unimplemented(insn),
     }

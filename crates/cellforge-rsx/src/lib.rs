@@ -1,5 +1,6 @@
 pub mod fifo;
 pub mod fp;
+pub mod offscreen;
 pub mod raster;
 pub mod spirv;
 pub mod texture;
@@ -125,6 +126,7 @@ pub struct HwDrawCmd {
     pub scissor: Option<[u32; 4]>,
     pub depth_test: bool,
     pub depth_write: bool,
+    pub depth_func: u32,
 }
 
 /// Complete hardware-accelerated RSX frame ready for direct Vulkan submission on the host GPU.
@@ -282,6 +284,9 @@ pub struct RsxEngine {
     pub hw_clear_color: [f32; 4],
     pub hw_vertices: Vec<HwVertex>,
     pub hw_draws: Vec<HwDrawCmd>,
+    pub hw_drawn_rts: HashSet<u32>,
+    pub hw_skipped_rts: HashSet<u32>,
+    pub hw_primary_rt: Option<u32>,
     pub hw_uploaded_textures: HashSet<HwTexKey>,
     pub hw_pending_textures: Vec<(HwTexKey, Vec<u8>)>,
     // Per-frame GPU NV40 VP SSBO staging buffers
@@ -294,6 +299,7 @@ pub struct RsxEngine {
     pub gpu_consts_dirty: bool,
     pub gpu_last_const_base: u32,
     pub gpu_last_const_len: usize,
+    pub pending_user_commands: std::collections::VecDeque<u32>,
 }
 
 impl Default for RsxEngine {
@@ -413,6 +419,9 @@ impl RsxEngine {
             hw_clear_color: [0.0, 0.0, 0.0, 1.0],
             hw_vertices: Vec::new(),
             hw_draws: Vec::new(),
+            hw_drawn_rts: HashSet::new(),
+            hw_skipped_rts: HashSet::new(),
+            hw_primary_rt: None,
             hw_uploaded_textures: HashSet::new(),
             hw_pending_textures: Vec::new(),
             gpu_consts: Vec::new(),
@@ -424,6 +433,7 @@ impl RsxEngine {
             gpu_consts_dirty: true,
             gpu_last_const_base: 0,
             gpu_last_const_len: 0,
+            pending_user_commands: std::collections::VecDeque::new(),
         }
     }
 
@@ -496,10 +506,16 @@ impl RsxEngine {
             };
             self.gpu_consts_dirty = true;
             self.gpu_last_const_len = 0;
+            self.hw_drawn_rts.clear();
+            self.hw_skipped_rts.clear();
+            self.hw_primary_rt = None;
             (Vec::new(), Some(hw))
         } else if self.hw_vulkan && !self.hw_uploaded_textures.is_empty() {
             // Hardware Vulkan is active, and this flip landed on a FIFO wrap with 0 new draws:
             // keep the previous presented frame on screen instead of flashing an empty CPU VRAM buffer!
+            self.hw_drawn_rts.clear();
+            self.hw_skipped_rts.clear();
+            self.hw_primary_rt = None;
             emit_frame = false;
             (Vec::new(), None)
         } else {
@@ -512,6 +528,9 @@ impl RsxEngine {
             self.gpu_uniforms.clear();
             self.gpu_consts_dirty = true;
             self.gpu_last_const_len = 0;
+            self.hw_drawn_rts.clear();
+            self.hw_skipped_rts.clear();
+            self.hw_primary_rt = None;
             let mut rgba = vec![0u8; (buf.width as usize) * (buf.height as usize) * 4];
             let w_usize = buf.width as usize;
             let pitch_usize = buf.pitch as usize;

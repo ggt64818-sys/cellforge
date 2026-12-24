@@ -9,6 +9,7 @@ members = [
     "crates/cellforge-audio",
     "crates/cellforge-rsx",
     "crates/cellforge-lv2",
+    "crates/cellforge-recomp",
     "crates/cellforge-app",
 ]
 

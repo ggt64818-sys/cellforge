@@ -16,6 +16,7 @@ cellforge-input = { path = "../cellforge-input" }
 cellforge-audio = { path = "../cellforge-audio" }
 cellforge-rsx = { path = "../cellforge-rsx" }
 cellforge-lv2 = { path = "../cellforge-lv2" }
+cellforge-recomp = { path = "../cellforge-recomp" }
 clap.workspace = true
 winit.workspace = true
 egui.workspace = true

@@ -6,6 +6,10 @@ use cellforge_ppu::PpuThreadState;
 pub enum WaitReason {
     Join(u64),
     Mutex(u32),
+    MutexTimed {
+        mid: u32,
+        wake_step: u64,
+    },
     Cond {
         cond_id: u32,
         mutex_id: u32,
@@ -159,6 +163,19 @@ impl ThreadManager {
                 t.status = ThreadStatus::Ready;
                 if self.current != Some(tid) && !self.ready_queue.contains(&tid) {
                     self.ready_queue.push_back(tid);
+                }
+            }
+        }
+    }
+
+    /// Wakes a high-priority thread (e.g. `cellAudio` notify thread) to the front of the ready queue.
+    pub fn wake_front(&mut self, tid: u64) {
+        if let Some(t) = self.threads.get_mut(&tid) {
+            if matches!(t.status, ThreadStatus::Blocked(_)) {
+                t.status = ThreadStatus::Ready;
+                if self.current != Some(tid) {
+                    self.ready_queue.retain(|&id| id != tid);
+                    self.ready_queue.push_front(tid);
                 }
             }
         }
